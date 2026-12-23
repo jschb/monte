@@ -1779,4 +1779,67 @@ mod tests {
         );
         assert_eq!(book.crossed_liquidity(Side::Sell, 100.5), None);
     }
+
+    #[test]
+    fn power_model_characterization_boundary_and_scale_cases() {
+        // Empty level: ahead stays 0.
+        let mut empty = in_view(0.0, 0.0);
+        empty.on_level(0.0, EXPONENT, None);
+        assert_eq!(empty, in_view(0.0, 0.0));
+
+        // Zero ahead: cancellations never make ahead negative.
+        let mut front = in_view(0.0, 100.0);
+        front.on_level(40.0, EXPONENT, None);
+        assert_eq!(front, in_view(0.0, 40.0));
+
+        // Entire level canceled: ahead drops to 0.
+        let mut wiped = in_view(30.0, 100.0);
+        wiped.on_level(0.0, EXPONENT, None);
+        assert_eq!(wiped, in_view(0.0, 0.0));
+
+        // Scale invariance: multiplying all quantities by 1e6 or 1e-6 preserves relative ahead.
+        for scale in [1e-6, 1.0, 1e6] {
+            let mut pos = in_view(40.0 * scale, 100.0 * scale);
+            pos.on_level(70.0 * scale, EXPONENT, None);
+            // share = 0.4^2 = 0.16; canceled = 30; ahead_next = 40 - 4.8 = 35.2
+            let expected = 35.2 * scale;
+            assert!(
+                (pos.ahead().unwrap() - expected).abs() <= 1e-9 * scale,
+                "scale={scale} got={:?} expected={expected}",
+                pos.ahead()
+            );
+        }
+
+        // Uniform exponent k=1 spreads cancels proportionally.
+        let mut linear = in_view(40.0, 100.0);
+        linear.on_level(70.0, 1.0, None);
+        assert!((linear.ahead().unwrap() - 28.0).abs() < 1e-12);
+    }
+
+    fn bid_image(at: Timestamp, qty: f64) -> BookSnapshot {
+        BookSnapshot::new(
+            at,
+            "HYPERLIQUID.BTCUSDCP",
+            vec![FeedBookLevel::aggregate(100.0, qty)],
+            vec![FeedBookLevel::aggregate(101.0, 1.0)],
+        )
+    }
+
+    #[test]
+    fn power_model_characterization_book_lead_restores_provisional_cancel() {
+        let mut pos = in_view(40.0, 100.0);
+        // Book drops by 20 before the trade arrives: provisional cancel takes 20 * 0.4^2 = 3.2 ahead.
+        let mut book = LevelBook::new(LEADING_IMAGES);
+        let key = LevelKey::new(Side::Buy, 100.0);
+        book.apply_image(&bid_image(0, 100.0));
+        book.apply_image(&bid_image(NS_PER_MS, 80.0));
+        pos.on_level(80.0, EXPONENT, book.pending_drop(key, None, NS_PER_MS));
+        assert!((pos.ahead().unwrap() - 36.8).abs() < 1e-12);
+        // Matching trade of 20 arrives within book_lead_ns: restores 3.2 and takes 20 from front -> 20.0.
+        let (shown, matched) = book.take_shown_drop(2 * NS_PER_MS, key, 20.0, None);
+        assert_eq!(shown, 20.0);
+        let reached = pos.on_trade(shown, Some(matched.unwrap()));
+        assert_eq!(reached, 0.0);
+        assert!((pos.ahead().unwrap() - 20.0).abs() < 1e-12);
+    }
 }
