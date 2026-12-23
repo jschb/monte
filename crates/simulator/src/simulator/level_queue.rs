@@ -380,6 +380,8 @@ impl LevelQueuePosition {
     /// allows: no more than was ahead, and at least what was more than the
     /// quantity behind. A rise is orders joining behind us. Where the book
     /// can lead its trades, group nearby drops for `on_trade`.
+    /// Advance queue estimates from a level quantity change.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(super) fn on_level(
         &mut self,
         quantity: f64,
@@ -387,6 +389,18 @@ impl LevelQueuePosition {
         timestamp: Timestamp,
         feed: LevelFeed,
         batch: Option<Timestamp>,
+    ) {
+        self.on_level_at_cutoff(quantity, exponent, timestamp, feed, batch, 0);
+    }
+
+    pub(super) fn on_level_at_cutoff(
+        &mut self,
+        quantity: f64,
+        exponent: f64,
+        timestamp: Timestamp,
+        feed: LevelFeed,
+        batch: Option<Timestamp>,
+        cutoff_sequence: u64,
     ) {
         let Self::InView {
             ahead: current,
@@ -417,7 +431,15 @@ impl LevelQueuePosition {
         next_ahead = next_ahead.clamp(0.0, quantity);
         joins_behind.fit(quantity - next_ahead);
         if feed.book_lead_ns > 0 && canceled > QTY_EPSILON {
-            drops.record(feed, timestamp, batch, canceled, ahead, next_ahead);
+            drops.record(
+                feed,
+                timestamp,
+                cutoff_sequence,
+                batch,
+                canceled,
+                ahead,
+                next_ahead,
+            );
         }
         *current = next_ahead;
         *held = quantity;
@@ -546,6 +568,10 @@ impl LevelBook {
 
     pub(super) fn feed(&self) -> LevelFeed {
         self.feed
+    }
+
+    pub(super) fn next_order_sequence(&self) -> u64 {
+        self.next_order_sequence
     }
 
     pub(super) fn invalidate(&mut self) {

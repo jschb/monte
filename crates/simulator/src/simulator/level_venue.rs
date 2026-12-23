@@ -162,6 +162,7 @@ impl OrderBookExchangeSimulator {
             // The same price can appear repeatedly. Advance its queue in
             // wire order, then evaluate crosses on the complete message.
             let feed = self.level_book.feed();
+            let cutoff_sequence = self.level_book.next_order_sequence();
             let exponent = self.config.level_cancel_ahead_exponent;
             self.level_book
                 .apply_changes_at(timestamp, changes, batch, |key, size| {
@@ -169,7 +170,14 @@ impl OrderBookExchangeSimulator {
                         if LevelKey::new(order.side, order.queue_price) == key
                             && let Some(position) = order.level_queue.as_mut()
                         {
-                            position.on_level(size, exponent, timestamp, feed, batch);
+                            position.on_level_at_cutoff(
+                                size,
+                                exponent,
+                                timestamp,
+                                feed,
+                                batch,
+                                cutoff_sequence,
+                            );
                         }
                     }
                 });
@@ -183,6 +191,7 @@ impl OrderBookExchangeSimulator {
     pub(super) fn update_level_queues(&mut self, timestamp: Timestamp, batch: Option<Timestamp>) {
         let exponent = self.config.level_cancel_ahead_exponent;
         let feed = self.level_book.feed();
+        let cutoff_sequence = self.level_book.next_order_sequence();
         for order in self.live_orders.values_mut() {
             let Some(position) = order.level_queue.as_mut() else {
                 continue;
@@ -203,7 +212,14 @@ impl OrderBookExchangeSimulator {
                 self.level_book.visible_quantity(key)
             };
             if let Some(quantity) = depth {
-                position.on_level(quantity, exponent, timestamp, feed, batch);
+                position.on_level_at_cutoff(
+                    quantity,
+                    exponent,
+                    timestamp,
+                    feed,
+                    batch,
+                    cutoff_sequence,
+                );
             }
         }
     }
