@@ -8,7 +8,10 @@
 mod reconciliation;
 
 use super::{CrossedRealLiquidity, LevelKey};
-use crate::util::{QTY_EPSILON, side_rank};
+use crate::{
+    LevelQueueModel,
+    util::{QTY_EPSILON, side_rank},
+};
 use monte_core::{Side, Timestamp};
 use monte_engine::{BookSnapshot, SourceExchange};
 use monte_feed::{BookUpdate, CrossingEvidence, FeedBookLevel, evidence_crosses_itself};
@@ -262,6 +265,50 @@ pub(super) fn cancel_share_ahead(ahead_share: f64, exponent: f64) -> f64 {
     libm::pow(ahead_share.clamp(0.0, 1.0), exponent)
 }
 
+/// Symmetric power share: `ahead^exponent / (ahead^exponent + behind^exponent)`,
+/// evaluated via the dimensionless ratio `min(ahead, behind) / max(ahead, behind)`
+/// to preserve scale invariance and avoid overflow or underflow.
+pub(super) fn symmetric_power_cancel_share_ahead(ahead: f64, behind: f64, exponent: f64) -> f64 {
+    if !(ahead > 0.0) {
+        return 0.0;
+    }
+    if !(behind > 0.0) {
+        return 1.0;
+    }
+    if !ahead.is_finite() || !behind.is_finite() {
+        return match (ahead.is_finite(), behind.is_finite()) {
+            (false, true) => 1.0,
+            (true, false) => 0.0,
+            _ => 0.5,
+        };
+    }
+    if ahead <= behind {
+        let r = libm::pow(ahead / behind, exponent);
+        r / (1.0 + r)
+    } else {
+        let r = libm::pow(behind / ahead, exponent);
+        1.0 / (1.0 + r)
+    }
+}
+
+/// The share of an unexplained cancellation attributed ahead of our resting
+/// order under `model`.
+pub(super) fn cancel_share_ahead_for_model(
+    model: LevelQueueModel,
+    ahead: f64,
+    behind: f64,
+    level_quantity: f64,
+    exponent: f64,
+) -> f64 {
+    match model {
+        LevelQueueModel::Power => cancel_share_ahead(ahead / level_quantity, exponent),
+        LevelQueueModel::RiskAverse => 0.0,
+        LevelQueueModel::SymmetricPower => {
+            symmetric_power_cancel_share_ahead(ahead, behind, exponent)
+        }
+    }
+}
+
 /// Where an order of ours stands in its level's queue.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum LevelQueuePosition {
@@ -418,7 +465,13 @@ impl LevelQueuePosition {
     /// allows: no more than was ahead, and at least what was more than the
     /// quantity behind. A rise is orders joining behind us. Where the book
     /// can lead its trades, group nearby drops for `on_trade`.
-    pub(super) fn on_level(&mut self, quantity: f64, exponent: f64, pending: Option<Pending<'_>>) {
+    pub(super) fn on_level(
+        &mut self,
+        quantity: f64,
+        model: LevelQueueModel,
+        exponent: f64,
+        pending: Option<Pending<'_>>,
+    ) {
         let Self::InView {
             ahead: current,
             level_quantity: held,
@@ -435,7 +488,8 @@ impl LevelQueuePosition {
         if canceled > QTY_EPSILON {
             if !joins_behind.take_match(canceled) {
                 let behind = (level_quantity - ahead).max(0.0);
-                let share = cancel_share_ahead(ahead / level_quantity, exponent);
+                let share =
+                    cancel_share_ahead_for_model(model, ahead, behind, level_quantity, exponent);
                 let most = canceled.min(ahead);
                 // `canceled - behind` is `ahead - quantity`, which rounding can
                 // put a hair above `ahead`.
@@ -1411,17 +1465,17 @@ mod tests {
     #[test]
     fn a_cancel_with_nothing_behind_is_all_ahead() {
         let mut position = LevelQueuePosition::joining(Some(100.0));
-        position.on_level(90.0, EXPONENT, None);
+        position.on_level(90.0, LevelQueueModel::Power, EXPONENT, None);
         assert_eq!(position, in_view(90.0, 90.0));
     }
 
     #[test]
     fn a_cancel_splits_by_the_share_ahead() {
         let mut position = LevelQueuePosition::joining(Some(100.0));
-        position.on_level(150.0, EXPONENT, None);
+        position.on_level(150.0, LevelQueueModel::Power, EXPONENT, None);
         assert_eq!(position.ahead(), Some(100.0));
         // 100 of 150 ahead: (2/3)^2 = 4/9 of the 30 canceled was ahead.
-        position.on_level(120.0, EXPONENT, None);
+        position.on_level(120.0, LevelQueueModel::Power, EXPONENT, None);
         let ahead = position.ahead().unwrap();
         assert!((ahead - (100.0 - 30.0 * 4.0 / 9.0)).abs() < 1e-9, "{ahead}");
     }
@@ -1430,7 +1484,7 @@ mod tests {
     #[test]
     fn a_cancel_larger_than_the_quantity_behind_takes_the_rest_from_ahead() {
         let mut position = in_view(100.0, 110.0);
-        position.on_level(50.0, EXPONENT, None);
+        position.on_level(50.0, LevelQueueModel::Power, EXPONENT, None);
         assert_eq!(position, in_view(50.0, 50.0));
     }
 
@@ -1440,7 +1494,7 @@ mod tests {
         let mut position = in_view(40.0, 100.0);
         assert_eq!(position.on_trade(10.0, None), 0.0);
         assert_eq!(position, in_view(30.0, 90.0));
-        position.on_level(90.0, EXPONENT, None);
+        position.on_level(90.0, LevelQueueModel::Power, EXPONENT, None);
         assert_eq!(position, in_view(30.0, 90.0));
     }
 
@@ -1451,16 +1505,16 @@ mod tests {
     #[test]
     fn an_order_that_joined_behind_us_leaves_from_behind() {
         let mut position = LevelQueuePosition::joining(Some(360_000.0));
-        position.on_level(114_000.0, EXPONENT, None);
+        position.on_level(114_000.0, LevelQueueModel::Power, EXPONENT, None);
         assert_eq!(position.ahead(), Some(114_000.0));
         for _ in 0..4 {
-            position.on_level(359_800.0, EXPONENT, None);
-            position.on_level(114_100.0, EXPONENT, None);
+            position.on_level(359_800.0, LevelQueueModel::Power, EXPONENT, None);
+            position.on_level(114_100.0, LevelQueueModel::Power, EXPONENT, None);
             assert_eq!(position.ahead(), Some(114_000.0));
         }
         // A drop no join behind us explains still splits by the share ahead.
-        position.on_level(359_800.0, EXPONENT, None);
-        position.on_level(300_000.0, EXPONENT, None);
+        position.on_level(359_800.0, LevelQueueModel::Power, EXPONENT, None);
+        position.on_level(300_000.0, LevelQueueModel::Power, EXPONENT, None);
         let ahead = position.ahead().unwrap();
         assert!(ahead < 114_000.0 && ahead > 100_000.0, "{ahead}");
     }
@@ -1470,13 +1524,13 @@ mod tests {
     #[test]
     fn joins_behind_fit_in_the_quantity_behind() {
         let mut position = LevelQueuePosition::joining(Some(100.0));
-        position.on_level(150.0, EXPONENT, None);
-        position.on_level(180.0, EXPONENT, None);
+        position.on_level(150.0, LevelQueueModel::Power, EXPONENT, None);
+        position.on_level(180.0, LevelQueueModel::Power, EXPONENT, None);
         // 80 behind, of joins of 50 and 30; then everything behind leaves.
-        position.on_level(100.0, 1e9, None);
+        position.on_level(100.0, LevelQueueModel::Power, 1e9, None);
         assert_eq!(position.ahead(), Some(100.0));
         // No join behind is left to take a drop of 30, so it is from ahead.
-        position.on_level(70.0, EXPONENT, None);
+        position.on_level(70.0, LevelQueueModel::Power, EXPONENT, None);
         assert_eq!(position.ahead(), Some(70.0));
     }
 
@@ -1492,7 +1546,7 @@ mod tests {
     #[test]
     fn an_emptied_level_survives_rounding_in_the_quantity_behind() {
         let mut position = in_view(7e-5, 0.0020300000000000006);
-        position.on_level(0.0, EXPONENT, None);
+        position.on_level(0.0, LevelQueueModel::Power, EXPONENT, None);
         assert_eq!(position, in_view(0.0, 0.0));
     }
 
@@ -1500,7 +1554,7 @@ mod tests {
     fn an_order_out_of_view_joins_the_back_once_its_level_is_shown() {
         let mut position = LevelQueuePosition::joining(None);
         assert_eq!(position.on_trade(5.0, None), 0.0);
-        position.on_level(20.0, EXPONENT, None);
+        position.on_level(20.0, LevelQueueModel::Power, EXPONENT, None);
         assert_eq!(position, in_view(20.0, 20.0));
     }
 
@@ -1784,23 +1838,23 @@ mod tests {
     fn power_model_characterization_boundary_and_scale_cases() {
         // Empty level: ahead stays 0.
         let mut empty = in_view(0.0, 0.0);
-        empty.on_level(0.0, EXPONENT, None);
+        empty.on_level(0.0, LevelQueueModel::Power, EXPONENT, None);
         assert_eq!(empty, in_view(0.0, 0.0));
 
         // Zero ahead: cancellations never make ahead negative.
         let mut front = in_view(0.0, 100.0);
-        front.on_level(40.0, EXPONENT, None);
+        front.on_level(40.0, LevelQueueModel::Power, EXPONENT, None);
         assert_eq!(front, in_view(0.0, 40.0));
 
         // Entire level canceled: ahead drops to 0.
         let mut wiped = in_view(30.0, 100.0);
-        wiped.on_level(0.0, EXPONENT, None);
+        wiped.on_level(0.0, LevelQueueModel::Power, EXPONENT, None);
         assert_eq!(wiped, in_view(0.0, 0.0));
 
         // Scale invariance: multiplying all quantities by 1e6 or 1e-6 preserves relative ahead.
         for scale in [1e-6, 1.0, 1e6] {
             let mut pos = in_view(40.0 * scale, 100.0 * scale);
-            pos.on_level(70.0 * scale, EXPONENT, None);
+            pos.on_level(70.0 * scale, LevelQueueModel::Power, EXPONENT, None);
             // share = 0.4^2 = 0.16; canceled = 30; ahead_next = 40 - 4.8 = 35.2
             let expected = 35.2 * scale;
             assert!(
@@ -1812,7 +1866,7 @@ mod tests {
 
         // Uniform exponent k=1 spreads cancels proportionally.
         let mut linear = in_view(40.0, 100.0);
-        linear.on_level(70.0, 1.0, None);
+        linear.on_level(70.0, LevelQueueModel::Power, 1.0, None);
         assert!((linear.ahead().unwrap() - 28.0).abs() < 1e-12);
     }
 
@@ -1833,7 +1887,12 @@ mod tests {
         let key = LevelKey::new(Side::Buy, 100.0);
         book.apply_image(&bid_image(0, 100.0));
         book.apply_image(&bid_image(NS_PER_MS, 80.0));
-        pos.on_level(80.0, EXPONENT, book.pending_drop(key, None, NS_PER_MS));
+        pos.on_level(
+            80.0,
+            LevelQueueModel::Power,
+            EXPONENT,
+            book.pending_drop(key, None, NS_PER_MS),
+        );
         assert!((pos.ahead().unwrap() - 36.8).abs() < 1e-12);
         // Matching trade of 20 arrives within book_lead_ns: restores 3.2 and takes 20 from front -> 20.0.
         let (shown, matched) = book.take_shown_drop(2 * NS_PER_MS, key, 20.0, None);
@@ -1841,5 +1900,193 @@ mod tests {
         let reached = pos.on_trade(shown, Some(matched.unwrap()));
         assert_eq!(reached, 0.0);
         assert!((pos.ahead().unwrap() - 20.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn risk_averse_model_cancels_behind_first_and_clamps_to_remaining_depth() {
+        // 40 ahead, 60 behind (level=100). Cancel 30 <= 60 behind -> ahead stays 40.
+        let mut pos = in_view(40.0, 100.0);
+        pos.on_level(70.0, LevelQueueModel::RiskAverse, EXPONENT, None);
+        assert_eq!(pos.ahead(), Some(40.0));
+
+        // Cancel another 50 (level 70 -> 20): 30 behind exhausted, 20 taken from ahead -> 20.
+        pos.on_level(20.0, LevelQueueModel::RiskAverse, EXPONENT, None);
+        assert_eq!(pos.ahead(), Some(20.0));
+
+        // Empty level -> ahead drops to 0.
+        pos.on_level(0.0, LevelQueueModel::RiskAverse, EXPONENT, None);
+        assert_eq!(pos.ahead(), Some(0.0));
+
+        // Book-lead reconciliation: drop of 20 with 60 behind leaves ahead=40,
+        // then matching trade of 20 takes from front -> ahead=20.
+        let mut leading = in_view(40.0, 100.0);
+        let mut book = LevelBook::new(LEADING_IMAGES);
+        let key = LevelKey::new(Side::Buy, 100.0);
+        book.apply_image(&bid_image(0, 100.0));
+        book.apply_image(&bid_image(NS_PER_MS, 80.0));
+        leading.on_level(
+            80.0,
+            LevelQueueModel::RiskAverse,
+            EXPONENT,
+            book.pending_drop(key, None, NS_PER_MS),
+        );
+        assert_eq!(leading.ahead(), Some(40.0));
+        let (shown, matched) = book.take_shown_drop(2 * NS_PER_MS, key, 20.0, None);
+        assert_eq!(shown, 20.0);
+        let reached = leading.on_trade(shown, Some(matched.unwrap()));
+        assert_eq!(reached, 0.0);
+        assert_eq!(leading.ahead(), Some(20.0));
+    }
+
+    #[test]
+    fn symmetric_power_model_properties_and_numerical_stability() {
+        // Exact analytical values for k = 2:
+        // ahead=10, behind=90 -> 100 / (100 + 8100) = 1 / 82
+        let s_front = symmetric_power_cancel_share_ahead(10.0, 90.0, 2.0);
+        assert!((s_front - 1.0 / 82.0).abs() < 1e-12);
+        // ahead=50, behind=50 -> 0.5 for any k > 0
+        for k in [0.25, 1.0, 2.0, 5.0, 100.0] {
+            assert!((symmetric_power_cancel_share_ahead(50.0, 50.0, k) - 0.5).abs() < 1e-12);
+        }
+        // Symmetry: p(A, B) + p(B, A) == 1
+        for (a, b, k) in [(1.0, 9.0, 2.0), (3.7, 1.2, 3.5), (1e-8, 3e-8, 5.0)] {
+            let sum = symmetric_power_cancel_share_ahead(a, b, k)
+                + symmetric_power_cancel_share_ahead(b, a, k);
+            assert!((sum - 1.0).abs() < 1e-12, "a={a} b={b} k={k} sum={sum}");
+        }
+        // k = 1 matches linear Power(1)
+        for (a, b) in [(10.0, 90.0), (37.0, 63.0), (80.0, 20.0)] {
+            let sym = symmetric_power_cancel_share_ahead(a, b, 1.0);
+            let lin = cancel_share_ahead(a / (a + b), 1.0);
+            assert!((sym - lin).abs() < 1e-12);
+        }
+        // Scale invariance across 400 orders of magnitude and extreme exponents (no NaN/Inf).
+        for scale in [1e-200, 1e-9, 1.0, 1e9, 1e200] {
+            let s = symmetric_power_cancel_share_ahead(1.0 * scale, 3.0 * scale, 2.0);
+            assert!((s - 0.1).abs() < 1e-12, "scale={scale} s={s}");
+        }
+        for k in [1e-9, 1e6] {
+            let s1 = symmetric_power_cancel_share_ahead(10.0, 20.0, k);
+            let s2 = symmetric_power_cancel_share_ahead(20.0, 10.0, k);
+            assert!(s1.is_finite() && (0.0..=1.0).contains(&s1));
+            assert!(s2.is_finite() && (0.0..=1.0).contains(&s2));
+        }
+        // Boundary and NaN/Inf safety.
+        assert_eq!(symmetric_power_cancel_share_ahead(0.0, 10.0, 2.0), 0.0);
+        assert_eq!(symmetric_power_cancel_share_ahead(10.0, 0.0, 2.0), 1.0);
+        assert_eq!(symmetric_power_cancel_share_ahead(0.0, 0.0, 2.0), 0.0);
+        assert_eq!(symmetric_power_cancel_share_ahead(f64::NAN, 10.0, 2.0), 0.0);
+        assert_eq!(symmetric_power_cancel_share_ahead(10.0, f64::NAN, 2.0), 1.0);
+        assert_eq!(
+            symmetric_power_cancel_share_ahead(f64::INFINITY, f64::INFINITY, 2.0),
+            0.5
+        );
+
+        // Book-lead reconciliation under SymmetricPower(2):
+        // ahead=40, behind=60 (level=100) -> share = 1600 / (1600 + 3600) = 4/13.
+        // Drop of 20 provisionally deducts 80/13 ahead; matching trade of 20 restores
+        // it and consumes 20 from the front -> ahead = 20.0.
+        let mut leading = in_view(40.0, 100.0);
+        let mut book = LevelBook::new(LEADING_IMAGES);
+        let key = LevelKey::new(Side::Buy, 100.0);
+        book.apply_image(&bid_image(0, 100.0));
+        book.apply_image(&bid_image(NS_PER_MS, 80.0));
+        leading.on_level(
+            80.0,
+            LevelQueueModel::SymmetricPower,
+            EXPONENT,
+            book.pending_drop(key, None, NS_PER_MS),
+        );
+        let expected_provisional = 40.0 - 20.0 * (4.0 / 13.0);
+        assert!((leading.ahead().unwrap() - expected_provisional).abs() < 1e-12);
+        let (shown, matched) = book.take_shown_drop(2 * NS_PER_MS, key, 20.0, None);
+        assert_eq!(shown, 20.0);
+        let reached = leading.on_trade(shown, Some(matched.unwrap()));
+        assert_eq!(reached, 0.0);
+        assert!((leading.ahead().unwrap() - 20.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn randomized_level_queue_invariants_hold_for_all_models() {
+        // Deterministic LCG for reproducible randomized fuzzing across all models & exponents.
+        struct Lcg(u64);
+        impl Lcg {
+            fn next_u64(&mut self) -> u64 {
+                self.0 = self
+                    .0
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                self.0
+            }
+            fn next_f64(&mut self) -> f64 {
+                ((self.next_u64() >> 11) as f64) / ((1u64 << 53) as f64)
+            }
+        }
+        let mut rng = Lcg(0x5EED_CAFE_1234_5678);
+
+        let configs = [
+            (LevelQueueModel::Power, 0.5),
+            (LevelQueueModel::Power, 1.0),
+            (LevelQueueModel::Power, 2.0),
+            (LevelQueueModel::Power, 5.0),
+            (LevelQueueModel::RiskAverse, 2.0),
+            (LevelQueueModel::SymmetricPower, 0.5),
+            (LevelQueueModel::SymmetricPower, 1.0),
+            (LevelQueueModel::SymmetricPower, 2.0),
+            (LevelQueueModel::SymmetricPower, 5.0),
+        ];
+
+        for (model, exponent) in configs {
+            for trial in 0..50 {
+                let init_qty = 0.001 + rng.next_f64() * 1000.0;
+                let mut pos = LevelQueuePosition::joining(Some(init_qty));
+                let mut ts = 0u64;
+                let feed = if trial % 2 == 0 {
+                    CHANGES
+                } else {
+                    LEADING_IMAGES
+                };
+                let mut book = LevelBook::new(feed);
+                let key = LevelKey::new(Side::Buy, 100.0);
+                book.apply_image(&bid_image(0, init_qty));
+                for _step in 0..60 {
+                    ts += (rng.next_u64() % 10) * NS_PER_MS;
+                    let prev_ahead = pos.ahead().unwrap();
+                    let action = rng.next_u64() >> 62;
+                    if action == 0 {
+                        // Trade (exercise shown > 0 on book-leading feeds)
+                        let qty = rng.next_f64() * 50.0;
+                        let (shown, matched) = book.take_shown_drop(ts, key, qty, None);
+                        let mut reached = pos.on_trade(shown, matched);
+                        if qty > shown {
+                            book.apply_trade(ts, Side::Buy, 100.0, qty - shown, None);
+                            reached += pos.on_trade(qty - shown, None);
+                        }
+                        let new_ahead = pos.ahead().unwrap();
+                        assert!(reached >= 0.0 && reached.is_finite());
+                        // Restoring a provisional cancel can only move ahead by at most `shown`
+                        // before subtracting `shown`, so `new_ahead <= prev_ahead` still holds.
+                        assert!(new_ahead >= 0.0 && new_ahead <= prev_ahead + 1e-9);
+                    } else {
+                        // Level update (rise, partial cancel, or wipe)
+                        let new_qty = if action == 1 {
+                            0.0
+                        } else {
+                            rng.next_f64() * 1200.0
+                        };
+                        book.apply_image(&bid_image(ts, new_qty));
+                        pos.on_level(new_qty, model, exponent, book.pending_drop(key, None, ts));
+                        let new_ahead = pos.ahead().unwrap();
+                        assert!(
+                            new_ahead.is_finite()
+                                && new_ahead >= 0.0
+                                && new_ahead <= new_qty + 1e-9
+                                && new_ahead <= prev_ahead + 1e-9,
+                            "model={model:?} exp={exponent} prev={prev_ahead} new={new_ahead} qty={new_qty}"
+                        );
+                    }
+                }
+            }
+        }
     }
 }
