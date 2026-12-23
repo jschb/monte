@@ -8,7 +8,7 @@ Live-only level-book and per-fill trade feed for Aster USD-M perpetual futures.
 | **Book** | Incremental level diffs (`<symbol>@depth@100ms`, absolute quantities) seeded from a 1,000-level REST snapshot (`/fapi/v3/depth`) + 1-minute full book images; capped at `max_book_depth_bps` (200 bps default) |
 | **Trades vs. book** | **No local cleaning** — `@trade` and `@depth@100ms` race each other with mixed lead/lag (`p10 = -81.7 ms`, `p50 = -28.8 ms`, `p90 = +24.1 ms` on `BTCUSDT`); the Engine applies only depth updates to the book |
 | **Per-event updates** | **No** for book (`@depth@100ms` conflates changes over 100 ms intervals into `[U, u]` batches); **Yes** for trades (`@trade` emits one row per fill with consecutive trade ID `t` and execution type `X`) |
-| **Same-event correlation** | **Book only** — depth diffs chain via `previousFinalUpdateId == prev sourceSequence` (`pu == prev u`) and carry `firstUpdateId` (`U`) and `sourceSequence` (`u`); trade IDs (`t`) are disjoint from book update IDs |
+| **Same-event correlation** | **Book only** — wire diffs chain via `pu == previous u`. Archived depth rows can skip IDs when a diff produces no visible change. Trade IDs (`t`) are independent. |
 | **Venue time ⇒ distinct event** | **No** — both `@depth@100ms` and `@trade` carry millisecond transaction time `T` that repeats across matching-engine batches and can regress across streams; synthetic minute images use `receivedTimestampNs` |
 | **Clock** | Replay on `receivedTimestampNs`; venue `T` (`timestampNs`) and `E` (`eventTimestampNs`) preserved (`supports_venue_time`: **no**, simulator disabled) |
 | **Seeding & backfill** | Seeds from 1-minute book images (live ≤ 60 s, replay ≤ 15 min lookback); **live-only** (no backfill) |
@@ -20,7 +20,7 @@ Live-only level-book and per-fill trade feed for Aster USD-M perpetual futures.
 ::: warning Watch out
 - **Per-fill `@trade` is undocumented in the futures V3 markdown spec:** Aster's futures V3 documentation lists `<symbol>@aggTrade` and `GET /fapi/v3/trades` (while `<symbol>@trade` is documented under spot). Live observation across 1 hour and 8 perpetuals confirmed `<symbol>@trade` emits unbroken per-fill prints (`9,721` fills, `0` ID gaps, `100%` reconciliation with all `6,543` `@aggTrade` `[f..l]` ranges, `X: "MARKET"`) with `142 ms` lower publish latency (`E - T` p50 `38 ms` vs `180 ms` for `@aggTrade`).
 - **Mixed trade vs. book arrival order:** `@trade` and `@depth@100ms` arrive on separate streams with overlapping receive-time distributions (`p10 = -81.7 ms` to `p90 = +24.1 ms` on `BTCUSDT`), so local trade cleaning and execution simulation remain disabled pending a dedicated fill-timing study.
-- **1,000-level snapshot depth ceiling:** REST `/fapi/v3/depth?limit=1000` bounds initial completeness to 1,000 levels per side. If the touch moves past the initial snapshot's outer edge, the recorder invalidates the book with an empty `Snapshot` and reseeds rather than serving a truncated top of book.
+- **1,000-level snapshot depth ceiling:** REST `/fapi/v3/depth?limit=1000` bounds initial completeness to 1,000 levels per side. For each side that reached the limit, the recorder checks sequencing but excludes changes beyond the snapshot edge from live depth, archives and minute images. If either side runs out of known levels, the recorder emits an empty `Snapshot` and reseeds.
 - **Live-only:** a stopped recorder leaves a permanent gap in the archive.
 :::
 
@@ -38,7 +38,7 @@ Live-only level-book and per-fill trade feed for Aster USD-M perpetual futures.
 - **Stream & snapshot:** one combined WebSocket connection (`wss://fstream.asterdex.com/stream?streams=<sym>@depth@100ms/<sym>@trade/...`, up to 100 markets / 200 streams per process) paired with `GET https://fapi.asterdex.com/fapi/v3/depth?symbol=<SYM>&limit=1000` (REST weight 20; 2,400 weight/min budget).
 - **Synchronization:** incoming diffs are buffered until a REST snapshot bridges the buffer under USD-M rules (`U <= lastUpdateId <= u`, dropping `u < lastUpdateId`). Once linked, every subsequent diff must satisfy `pu == previous u`.
 - **Emission & filtering:** quantities are absolute (`0` removes the level). Changes within a diff are applied sequentially to the local book so duplicate prices in one diff cannot leave stale levels; unchanged levels and deletions of absent levels are filtered out. The initial full book is emitted as a `Snapshot` on the first depth receipt after the chain is linked, and subsequent non-empty diffs emit `L2Update` rows.
-- **Minute images:** while in sync, the recorder writes a full `Snapshot` image every minute so replay can seed close to any start time (`SequencedSource::single("aster", "ASTER")`).
+- **Minute images:** while in sync, the recorder writes a full `Snapshot` image every minute so replay can seed close to any start time (`SequencedSource::single("aster", "ASTER")`). The archive records image creation time. The live image uses the last applied depth receipt so a synthetic image cannot refresh stale prices.
 
 ### Trades and book alignment
 
@@ -49,7 +49,7 @@ Live-only level-book and per-fill trade feed for Aster USD-M perpetual futures.
 ### Clock and latency
 
 - **Replay clock:** `receivedTimestampNs` (recorder socket-read time via `ReadStamped`).
-- **Venue timestamps:** `T` (transaction time, Unix ms → ns) is stored in `timestampNs` and exposed as `venue_timestamp_ns`; `E` (publish time, Unix ms → ns) is stored in `eventTimestampNs` (`null` on synthetic minute images and empty invalidation snapshots).
+- **Venue timestamps:** `T` (transaction time, Unix ms → ns) is stored in `timestampNs` and exposed per update as `venue_timestamp_ns` in live and replay, even for several fills in one socket read; `E` (publish time, Unix ms → ns) is stored in `eventTimestampNs` (`null` on synthetic minute images and empty invalidation snapshots).
 - **Measured clock & delivery delays (2026-12-23, live window across 8 perpetuals):**
   - REST `/fapi/v3/time` offset (`serverTime - local midpoint`): median `+15.8 ms`.
   - Depth `@depth@100ms` `E - T`: p50 `30 ms`, p95 `78 ms`; `recv - T`: p50 `146 ms`, p95 `195 ms`.
@@ -57,7 +57,7 @@ Live-only level-book and per-fill trade feed for Aster USD-M perpetual futures.
 
 ## Gaps and Validity
 
-- **Sequence gaps:** when `pu != previous u`, the recorder clears the local book, emits an empty `Snapshot` (if previously seeded) to invalidate downstream consumers, buffers subsequent diffs, and requests a fresh REST snapshot with exponential backoff (up to 5 consecutive failures before exiting).
+- **Sequence gaps:** when `pu != previous u`, the recorder clears the local book, emits an empty `Snapshot` (if previously seeded) to invalidate downstream consumers, buffers subsequent diffs, and requests a fresh REST snapshot with exponential backoff (up to 5 consecutive failures before exiting). A REST response ahead of the buffered diffs still counts as an attempt until the book seeds.
 - **Book invariants:** an empty side, crossed/locked book (`best_bid >= best_ask`), or 1,000-level snapshot depth exhaustion invalidates the market with an empty `Snapshot` and triggers a clean reseed.
 - **Connection loss & liveness:** the recorder sends WebSocket Pings every 20 s and requires each market's final depth update ID (`u`) to advance within 120 s of connection and at least once every 120 s thereafter. Trades, Pongs, repeated IDs and activity on other markets cannot extend that deadline. A diff with a new ID counts even if it changes no levels. Any WebSocket close frame, transport error, malformed frame, or per-market depth timeout invalidates all seeded books with empty `Snapshot` rows, flushes and finalizes open segments, and exits with an error for the service manager to restart.
 - **Feed validity:** `SourceExchange::feed_waits_for_a_snapshot` is `true`, so live consumers hold the feed invalid until a `Snapshot` arrives.

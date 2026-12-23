@@ -188,7 +188,8 @@ impl Book {
         self.lowest_bid = (bids.len() == LIMIT).then(|| bids[LIMIT - 1].price);
         self.highest_ask = (asks.len() == LIMIT).then(|| asks[LIMIT - 1].price);
         self.levels.reset(&bids, &asks);
-        for changes in replay {
+        for mut changes in replay {
+            changes.retain(|change| self.in_snapshot_range(change));
             self.levels.apply(&changes);
             if let Err(err) = self.check_invariants() {
                 self.sync.reset();
@@ -199,15 +200,20 @@ impl Book {
         Ok(())
     }
 
+    // An isolated update beyond a truncated side cannot establish the
+    // intervening depth. Keep sequencing it, but never offer it to a walk.
+    fn in_snapshot_range(&self, change: &LevelChange) -> bool {
+        match change.side {
+            Side::Buy => self.lowest_bid.is_none_or(|edge| change.price >= edge),
+            Side::Sell => self.highest_ask.is_none_or(|edge| change.price <= edge),
+        }
+    }
+
     fn check_invariants(&self) -> Result<()> {
         let (Some(bid), Some(ask)) = (self.levels.best_bid(), self.levels.best_ask()) else {
             bail!("empty Aster book side");
         };
         ensure!(bid < ask, "crossed or locked Aster book: {bid} / {ask}");
-        ensure!(
-            self.lowest_bid.is_none_or(|p| bid >= p) && self.highest_ask.is_none_or(|p| ask <= p),
-            "Aster snapshot depth exhausted"
-        );
         Ok(())
     }
 
@@ -342,6 +348,9 @@ impl Book {
                         // real transitions.
                         let mut applied = Vec::with_capacity(changes.len());
                         for change in changes {
+                            if !self.in_snapshot_range(&change) {
+                                continue;
+                            }
                             if self.seeded
                                 && self.levels.size_at(change.side, change.price) == change.size
                             {
@@ -382,7 +391,10 @@ impl Book {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::level_events::ArchivedTradeSide;
+    use crate::aster::{LiveBookClock, MAX_SNAPSHOT_FAILURES, SnapshotRequests};
+    use crate::level_events::full_level_updates;
+    use crate::live_consume::parse_market_data_envelope;
+    use crate::live_publish::{LiveEnvelopeMeta, encode_envelope};
     use crate::replay::HistoricalMarketDataReader;
     use apache_avro::{Schema, Writer};
     use monte_core::InstrumentId;
@@ -517,6 +529,72 @@ mod tests {
             .expect("initial snapshot on exact bridge");
         assert!(book.seeded);
         assert!(matches!(row.payload, LevelPayload::Snapshot { .. }));
+    }
+
+    #[test]
+    fn missed_bridges_after_rest_completion_exhaust_the_retry_budget() {
+        let mut book = Book::default();
+        let mut requests = SnapshotRequests::default();
+        book.apply(depth(9, 10, 8, vec![], vec![])).unwrap();
+        for attempt in 0..MAX_SNAPSHOT_FAILURES {
+            assert_eq!(requests.begin(&book, "BTCUSDT").unwrap(), Some(attempt));
+            assert_eq!(requests.begin(&book, "BTCUSDT").unwrap(), None);
+            let id = 11 + i64::from(attempt) * 3;
+            requests.pending = false;
+            book.snapshot(snap(id, &[("100", "1")], &[("102", "1")]))
+                .unwrap();
+            assert_eq!(requests.begin(&book, "BTCUSDT").unwrap(), None);
+            book.apply(depth(id + 1, id + 2, id, vec![], vec![]))
+                .unwrap();
+            assert!(book.needs_snapshot());
+        }
+        assert!(requests.begin(&book, "BTCUSDT").is_err());
+    }
+
+    #[test]
+    fn sparse_updates_outside_a_truncated_side_never_enter_the_book() {
+        let mut book = Book::default();
+        book.apply(depth(9, 11, 8, vec![["999", "5"]], vec![["3002", "5"]]))
+            .unwrap();
+        book.snapshot(Snapshot {
+            id: 10,
+            bids: (0..LIMIT)
+                .map(|i| [(2000 - i).to_string(), "1".into()])
+                .collect(),
+            asks: (0..LIMIT)
+                .map(|i| [(2001 + i).to_string(), "1".into()])
+                .collect(),
+        })
+        .unwrap();
+        let seed = book
+            .apply(depth(12, 12, 11, vec![], vec![]))
+            .unwrap()
+            .unwrap();
+        assert!(matches!(seed.payload, LevelPayload::Snapshot { bids, asks }
+            if bids.len() == LIMIT && asks.len() == LIMIT));
+        let row = book
+            .apply(depth(
+                13,
+                13,
+                12,
+                vec![["999", "2"], ["1001", "3"]],
+                vec![["3000", "3"], ["3002", "2"]],
+            ))
+            .unwrap()
+            .unwrap();
+        assert!(matches!(row.payload, LevelPayload::L2Update { changes }
+            if changes.len() == 2 && changes[0].price == 1001. && changes[1].price == 3000.));
+        assert!(
+            book.apply(depth(14, 14, 13, vec![["998", "1"]], vec![]))
+                .unwrap()
+                .is_none()
+        );
+        let image = book.image();
+        assert_eq!(image.sequence, Some(14));
+        assert!(
+            matches!(image.payload, LevelPayload::Snapshot { bids, asks }
+            if bids.len() == LIMIT && asks.len() == LIMIT)
+        );
     }
 
     #[test]
@@ -776,6 +854,11 @@ mod tests {
             .unwrap()
             .unwrap();
         let r2 = book.apply(trade(42, true)).unwrap().unwrap();
+        let mut second = trade(43, true);
+        if let Event::Trade { time, .. } = &mut second {
+            *time += 1;
+        }
+        let second = book.apply(second).unwrap().unwrap();
         let r3 = book.image(); // synthetic minute image (time = None -> venue_timestamp_ns = None)
         let r4 = book
             .apply(depth(20, 21, 19, vec![], vec![]))
@@ -783,12 +866,46 @@ mod tests {
             .unwrap(); // gap -> empty Snapshot invalidation
 
         let t5 = t4 + 100_000_000;
-        let r5 = book.apply(trade(43, false)).unwrap().unwrap();
-        let rows = [(t0, r0), (t1, r1), (t2, r2), (t3, r3), (t4, r4), (t5, r5)];
-        let live_counts: Vec<usize> = rows
-            .iter()
-            .map(|(_, r)| r.payload.live_updates(ArchivedTradeSide::Aggressor).len())
-            .collect();
+        let r5 = book.apply(trade(44, false)).unwrap().unwrap();
+        let rows = [
+            (t0, r0),
+            (t1, r1),
+            (t2, r2),
+            (t2, second),
+            (t3, r3),
+            (t4, r4),
+            (t5, r5),
+        ];
+        let instrument = InstrumentId::from("ASTER.BTCUSDTP");
+        let mut clock = LiveBookClock::default();
+        let mut live = Vec::new();
+        for group in rows.chunk_by(|a, b| a.0 == b.0) {
+            let mut updates = Vec::new();
+            let mut meta = None;
+            for (ts, row) in group {
+                let received = clock.received(row, *ts).unwrap();
+                let event = row.time.unwrap_or(received);
+                updates.extend(
+                    full_level_updates(&instrument, &row.payload, event, received).unwrap(),
+                );
+                meta = Some(LiveEnvelopeMeta::new(
+                    "ASTER",
+                    "BTCUSDTP",
+                    live.len() as i64,
+                    "test",
+                    event,
+                    received,
+                ));
+            }
+            let bytes = encode_envelope(meta.unwrap(), updates);
+            live.push(
+                parse_market_data_envelope(&bytes)
+                    .unwrap()
+                    .unwrap()
+                    .packet
+                    .unwrap(),
+            );
+        }
 
         let path = dir.join(format!("{t0}_{}.avro", t5 + 1));
         {
@@ -803,14 +920,14 @@ mod tests {
                     r#"{"schema_version":1,"instrument":"ASTER.BTCUSDTP","symbol":"BTCUSDT","base":"BTC","quote":"USDT","tick_size":"0.1","qty_step":"0.001"}"#,
                 )
                 .unwrap();
-            for (seq, (ts, row)) in rows.into_iter().enumerate() {
-                writer.append(row.avro("BTCUSDT", ts, seq as i64)).unwrap();
+            for (ts, row) in rows {
+                let seq = (ts - t0) / 100_000_000;
+                writer.append(row.avro("BTCUSDT", ts, seq)).unwrap();
             }
             writer.flush().unwrap();
         }
 
         let reader = HistoricalMarketDataReader::new(Some(tmp.clone())).unwrap();
-        let instrument = InstrumentId::from("ASTER.BTCUSDTP");
         let packets = reader
             .load_packets(&instrument, t0 as u64, (t5 + 1) as u64)
             .unwrap();
@@ -821,9 +938,22 @@ mod tests {
             MarketDataUpdatePayload::PublicTrade(PublicTradeUpdate::TradeUpdate(t))
                 if t.side == Side::Buy && t.size == 2.5
         ));
+        assert_eq!(live.len(), packets.len());
         for (i, pkt) in packets.iter().enumerate() {
-            assert_eq!(pkt.updates().len(), live_counts[i]);
+            let mut expected = pkt.updates().to_vec();
+            if i == 3 {
+                // The archive uses image time. The live clock must stay at
+                // the last applied depth receipt, even after later trades.
+                assert_eq!(expected[0].header.timestamp_ns, t3 as u64);
+                expected[0].set_timestamp(t1 as u64);
+            }
+            assert_eq!(live[i].updates(), expected, "packet {i}");
         }
+        assert_eq!(live[2].updates().len(), 2);
+        assert_eq!(
+            live[2].updates()[1].header.venue_timestamp_ns,
+            Some(1_700_000_000_151_000_000)
+        );
         assert!(matches!(
             packets[0].updates()[0].payload,
             MarketDataUpdatePayload::Snapshot(SnapshotUpdate::BookSnapshot(_))

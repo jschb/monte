@@ -4,7 +4,7 @@ mod book;
 use book::{Book, Event, LIMIT_STR, Row, Snapshot};
 
 use crate::background_avro_writer::BackgroundAvroWriter;
-use crate::level_events::ArchivedTradeSide;
+use crate::level_events::{LevelPayload, full_level_updates};
 use crate::live_publish::{
     BestEffortNatsPublisher, LiveBatcher, LiveEnvelopeHeader, new_publisher_session_id,
 };
@@ -76,29 +76,80 @@ impl DepthProgress {
     }
 }
 
+#[derive(Default)]
+struct SnapshotRequests {
+    pending: bool,
+    attempts: u32,
+}
+
+impl SnapshotRequests {
+    // A REST response can be ahead of every buffered diff. Count each
+    // request until a depth frame actually seeds the book.
+    fn begin(&mut self, book: &Book, symbol: &str) -> Result<Option<u32>> {
+        if !book.needs_snapshot() || self.pending {
+            return Ok(None);
+        }
+        ensure!(
+            self.attempts < MAX_SNAPSHOT_FAILURES,
+            "Aster {symbol} failed to seed after {MAX_SNAPSHOT_FAILURES} snapshots"
+        );
+        self.pending = true;
+        self.attempts += 1;
+        Ok(Some(self.attempts - 1))
+    }
+}
+
+#[derive(Default)]
+struct LiveBookClock {
+    last_depth: Option<i64>,
+}
+
+impl LiveBookClock {
+    fn received(&mut self, row: &Row, received: i64) -> Result<i64> {
+        match &row.payload {
+            LevelPayload::Trade { .. } => (),
+            LevelPayload::Snapshot { bids, asks } if bids.is_empty() && asks.is_empty() => {
+                self.last_depth = None;
+            }
+            LevelPayload::Snapshot { .. } if row.time.is_none() => {
+                return self
+                    .last_depth
+                    .context("Aster minute image without a depth receipt");
+            }
+            _ => self.last_depth = Some(received),
+        }
+        Ok(received)
+    }
+}
+
 struct Market {
     depth: DepthProgress,
     symbol: Arc<str>,
     book: Book,
-    pending: bool,
-    failures: u32,
+    requests: SnapshotRequests,
+    clock: LiveBookClock,
     next_image: i64,
     live: LiveBatcher,
     writer: BackgroundAvroWriter,
 }
 
 impl Market {
-    fn emit(&mut self, row: Row, received: i64) {
-        let updates = row.payload.live_updates(ArchivedTradeSide::Aggressor);
-        let sequence = self.live.add(
-            row.time.unwrap_or(received),
-            received,
-            row.sequence,
-            updates,
-        );
+    fn emit(&mut self, row: Row, received: i64) -> Result<()> {
+        let live_received = self.clock.received(&row, received)?;
+        let event_time = row.time.unwrap_or(live_received);
+        let updates = full_level_updates(
+            self.live.instrument_id(),
+            &row.payload,
+            event_time,
+            live_received,
+        )?;
+        let sequence = self
+            .live
+            .add(event_time, live_received, row.sequence, updates);
         let symbol = self.symbol.clone();
         self.writer
             .hold_with(received, move || row.avro(&symbol, received, sequence));
+        Ok(())
     }
 
     fn maybe_spawn_snapshot(
@@ -106,16 +157,16 @@ impl Market {
         snapshots: &mut JoinSet<(Arc<str>, Result<Snapshot>)>,
         http: &reqwest::Client,
         depth_url: &str,
-    ) {
-        if self.book.needs_snapshot() && !self.pending {
-            self.pending = true;
+    ) -> Result<()> {
+        if let Some(failures) = self.requests.begin(&self.book, &self.symbol)? {
             snapshots.spawn(fetch(
                 http.clone(),
                 depth_url.to_owned(),
                 self.symbol.clone(),
-                self.failures,
+                failures,
             ));
         }
+        Ok(())
     }
 }
 
@@ -184,8 +235,8 @@ pub async fn run_from_env() -> Result<()> {
                 depth: DepthProgress::default(),
                 symbol: def.symbol.into(),
                 book: Book::default(),
-                pending: false,
-                failures: 0,
+                requests: SnapshotRequests::default(),
+                clock: LiveBookClock::default(),
                 next_image: next_image_ns(recording_start_ns),
                 live,
                 writer,
@@ -206,7 +257,9 @@ pub async fn run_from_env() -> Result<()> {
         // on this socket before finalizing the interrupted segments.
         for market in markets.values_mut().filter(|m| m.book.seeded) {
             market.book = Book::default();
-            market.emit(market.book.image(), now);
+            if let Err(err) = market.emit(market.book.image(), now) {
+                eprintln!("Aster {} invalidation failed: {err:#}", market.symbol);
+            }
         }
     }
     let flush = recorder_output::flush_all(&mut markets, |m| (&mut m.live, &mut m.writer));
@@ -263,25 +316,15 @@ async fn record(
                 let market = markets
                     .get_mut(symbol.as_ref())
                     .context("unexpected Aster snapshot")?;
-                market.pending = false;
+                market.requests.pending = false;
                 let applied = match snapshot_result {
                     Ok(snapshot) => market.book.snapshot(snapshot),
                     Err(err) => Err(err),
                 };
                 if let Err(err) = applied {
                     eprintln!("Aster {symbol} snapshot failed: {err:#}");
-                    market.failures += 1;
-                    ensure!(
-                        market.failures < MAX_SNAPSHOT_FAILURES,
-                        "Aster {symbol} snapshot failed {MAX_SNAPSHOT_FAILURES} times: {err:#}"
-                    );
-                } else if market.book.needs_snapshot() {
-                    market.failures += 1;
-                    ensure!(
-                        market.failures < MAX_SNAPSHOT_FAILURES,
-                        "Aster {symbol} cannot bridge REST snapshots"
-                    );
                 }
+                market.maybe_spawn_snapshot(&mut snapshots, http, depth_url)?;
             }
             message = ws.next() => {
                 drain_ready_frames(&mut ws, &clock, message, "Aster", |text, received| {
@@ -292,15 +335,13 @@ async fn record(
                     market.depth.observe(&data, Instant::now());
                     let was_seeded = market.book.seeded;
                     if let Some(row) = market.book.apply(data)? {
-                        if market.book.seeded {
-                            market.failures = 0;
-                            if !was_seeded {
-                                market.next_image = next_image_ns(received);
-                            }
+                        if market.book.seeded && !was_seeded {
+                            market.requests.attempts = 0;
+                            market.next_image = next_image_ns(received);
                         }
-                        market.emit(row, received);
+                        market.emit(row, received)?;
                     }
-                    market.maybe_spawn_snapshot(&mut snapshots, http, depth_url);
+                    market.maybe_spawn_snapshot(&mut snapshots, http, depth_url)?;
                     Ok(())
                 }).await?;
             }
@@ -317,9 +358,9 @@ async fn record(
                 }
                 let now = now_timestamp_ns()?;
                 for market in markets.values_mut() {
-                    market.maybe_spawn_snapshot(&mut snapshots, http, depth_url);
+                    market.maybe_spawn_snapshot(&mut snapshots, http, depth_url)?;
                     if periodic_images_enabled() && now >= market.next_image && market.book.seeded {
-                        market.emit(market.book.image(), now);
+                        market.emit(market.book.image(), now)?;
                         market.next_image = next_image_ns(now);
                     }
                 }
