@@ -106,6 +106,16 @@ fn independent_depth(instrument: &InstrumentId) -> bool {
     )
 }
 
+// External scalar-only channels can share a venue instrument ID. They
+// establish freshness from scalar packets and never receive depth.
+fn tracks_depth_freshness(market_data: &MarketDataEngine, instrument: &InstrumentId) -> bool {
+    independent_depth(instrument)
+        && !market_data
+            .feeds
+            .get(instrument)
+            .is_some_and(monte_feed::Feed::seed_on_scalar)
+}
+
 /// Mark the packet's feed stale or fresh by how old its data is on arrival:
 /// wall clock minus the time the data describes. That is the recorder's
 /// receive time, the packet's timestamp, for off-chain venues, and the
@@ -126,7 +136,8 @@ pub(crate) fn update_feed_age(
     let stale = if market_data.feed_is_stale(&instrument) {
         // Overdue trades can make a feed stale, but only fresh depth
         // can establish that the book has caught up.
-        if independent_depth(&instrument) && !packet.updates_book_for(&instrument) {
+        if tracks_depth_freshness(market_data, &instrument) && !packet.updates_book_for(&instrument)
+        {
             return None;
         }
         age_ns >= fresh_limit_ns
@@ -546,7 +557,7 @@ impl FeedSilence {
         // First contact starts the silence timer even for a trade-only
         // subscriber. Only depth may reset it or advance the watermark
         // used to check a delayed image's age.
-        let tracks_depth = independent_depth(instrument);
+        let tracks_depth = tracks_depth_freshness(market_data, instrument);
         let without_depth = tracks_depth
             && !envelope
                 .packet
@@ -577,9 +588,16 @@ impl FeedSilence {
                 feed.session = session.map(str::to_owned);
                 feed.last_packet_ts_ns = None;
             }
-            // Trade-only contact can create this entry before the first
-            // depth image. Anchor that image exactly as on a book-first join.
-            let first_depth = tracks_depth && feed.last_packet_ts_ns.is_none();
+            // A join or recovery image can arrive long after the depth it
+            // describes. Only the remaining silence interval is available.
+            let use_depth_time = tracks_depth
+                && (feed.last_packet_ts_ns.is_none()
+                    || envelope.packet.as_ref().is_some_and(|packet| {
+                        packet
+                            .updates()
+                            .iter()
+                            .any(MarketDataUpdate::is_recorder_book_snapshot)
+                    }));
             if let Some(ts) = packet_ts_ns {
                 if let Some(prev) = feed.last_packet_ts_ns {
                     match ts.cmp(&prev) {
@@ -597,7 +615,7 @@ impl FeedSilence {
                 feed.last_packet_ts_ns = Some(ts);
             }
             feed.last_packet_order = PacketTimeOrder::New;
-            feed.last_heard_ns = if first_depth {
+            feed.last_heard_ns = if use_depth_time {
                 now_ns.min(packet_ts_ns.unwrap_or(now_ns))
             } else {
                 now_ns

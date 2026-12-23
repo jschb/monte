@@ -1092,10 +1092,10 @@ fn aster_keeps_unchanged_depth_when_the_midpoint_moves() {
 }
 
 #[test]
-fn first_depth_has_the_same_silence_deadline_with_or_without_a_prior_trade() {
+fn recorder_image_silence_deadline_uses_depth_time_on_join_and_gap_recovery() {
     for symbol in ["ASTER.BTCUSDTP", "KALSHI.TEST", "KALSHI.PERP.XRPUSDP"] {
         let id = InstrumentId::from(symbol);
-        for trade_first in [false, true] {
+        for (trade_first, recovering) in [(false, false), (true, false), (true, true)] {
             let mut md = MarketDataEngine::from_signal_configs(
                 &[],
                 [id.clone()],
@@ -1103,8 +1103,20 @@ fn first_depth_has_the_same_silence_deadline_with_or_without_a_prior_trade() {
             )
             .unwrap();
             let mut health = LiveFeedHealth::new(Default::default(), &BTreeMap::new(), 10 * SECOND);
+            if recovering {
+                // Miss sequence 100, then discover the gap on a trade.
+                let ts = 30 * SECOND + SECOND / 2;
+                deliver_envelope(
+                    &mut health,
+                    &mut md,
+                    make_meta(symbol, ts, 99, "s"),
+                    Some(snapshot_packet(symbol, ts, 0.49, 0.60)),
+                    ts,
+                );
+                assert!(md.feed_is_valid(&id));
+            }
             if trade_first {
-                let ts = 59 * SECOND;
+                let ts = if recovering { 32 } else { 59 } * SECOND;
                 let trade = MarketDataPacket::trade_update(
                     id.clone(),
                     monte_feed::TradeUpdate::new(ts, monte_core::Side::Buy, 0.60, 1.),
@@ -1117,6 +1129,7 @@ fn first_depth_has_the_same_silence_deadline_with_or_without_a_prior_trade() {
                     ts,
                 );
             }
+            assert_eq!(md.feed_is_gapped(&id), recovering);
             // The image has only one second of freshness left on arrival.
             let depth = 31 * SECOND;
             deliver_envelope(
@@ -1126,6 +1139,7 @@ fn first_depth_has_the_same_silence_deadline_with_or_without_a_prior_trade() {
                 Some(recorder_snapshot_packet(symbol, depth, 0.50, 0.60)),
                 60 * SECOND,
             );
+            health.release_expired_holds(&mut md, 60 * SECOND);
             assert!(md.feed_is_valid(&id));
             assert_eq!(health.next_silence_check_ns(), Some(61 * SECOND + 1));
             health.hold_silent_feeds(&mut md, 62 * SECOND);
@@ -1180,5 +1194,44 @@ fn overdue_trades_can_trip_the_stale_hold_but_only_depth_can_clear_it() {
             ts,
         );
         assert!(md.feed_is_valid(&id));
+    }
+}
+
+#[test]
+fn scalar_only_channels_on_depth_venues_refresh_and_recover_after_silence() {
+    for symbol in ["ASTER.BTCUSDTP", "KALSHI.TEST", "KALSHI.PERP.XRPUSDP"] {
+        let id = InstrumentId::from(symbol);
+        let config = serde_json::from_value(json!({
+            "id": "ExternalScalar:fair", "type": "ExternalScalar",
+            "instrument": symbol, "key": "fair"
+        }))
+        .unwrap();
+        let mut md = MarketDataEngine::from_signal_configs(
+            &[config],
+            [id.clone()],
+            &SignalRegistry::with_builtins(),
+        )
+        .unwrap();
+        let mut health = LiveFeedHealth::new(Default::default(), &BTreeMap::new(), 10 * SECOND);
+        for (seq, seconds) in [(0, 1), (1, 20), (2, 35), (3, 70)] {
+            let ts = seconds * SECOND;
+            health.hold_silent_feeds(&mut md, ts);
+            assert_eq!(md.feed_is_stale(&id), seconds == 70);
+            let scalar = MarketDataPacket::scalar_update(monte_feed::ScalarUpdate::new(
+                ts,
+                id.clone(),
+                "fair",
+                Some(10.5),
+            ));
+            deliver_envelope(
+                &mut health,
+                &mut md,
+                make_meta(symbol, ts, seq, "s"),
+                Some(scalar),
+                ts,
+            );
+            assert!(md.feed_is_valid(&id));
+            assert_eq!(health.next_silence_check_ns(), Some(ts + 30 * SECOND + 1));
+        }
     }
 }
