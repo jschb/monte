@@ -219,7 +219,7 @@ impl Book {
 
     /// Clear local book state and reset sequencing. Returns an empty `Snapshot`
     /// invalidation row if the book was previously seeded.
-    fn invalidate(&mut self) -> Option<Row> {
+    pub(super) fn invalidate(&mut self) -> Option<Row> {
         let was_seeded = self.seeded;
         self.sync.reset();
         self.clear_local();
@@ -392,7 +392,6 @@ impl Book {
 mod tests {
     use super::*;
     use crate::aster::{LiveBookClock, MAX_SNAPSHOT_FAILURES, SnapshotRequests};
-    use crate::level_events::full_level_updates;
     use crate::live_consume::parse_market_data_envelope;
     use crate::live_publish::{LiveEnvelopeMeta, encode_envelope};
     use crate::replay::HistoricalMarketDataReader;
@@ -883,11 +882,8 @@ mod tests {
             let mut updates = Vec::new();
             let mut meta = None;
             for (ts, row) in group {
-                let received = clock.received(row, *ts).unwrap();
-                let event = row.time.unwrap_or(received);
-                updates.extend(
-                    full_level_updates(&instrument, &row.payload, event, received).unwrap(),
-                );
+                let (event, received, normalized) = clock.prepare(&instrument, row, *ts).unwrap();
+                updates.extend(normalized);
                 meta = Some(LiveEnvelopeMeta::new(
                     "ASTER",
                     "BTCUSDTP",
@@ -945,7 +941,12 @@ mod tests {
                 // The archive uses image time. The live clock must stay at
                 // the last applied depth receipt, even after later trades.
                 assert_eq!(expected[0].header.timestamp_ns, t3 as u64);
+                assert!(!expected[0].is_recorder_book_snapshot());
+                assert!(live[i].updates()[0].is_recorder_book_snapshot());
                 expected[0].set_timestamp(t1 as u64);
+                expected[0] = monte_feed::MarketDataUpdate::recorder_book_snapshot(
+                    expected[0].as_book_snapshot().unwrap().clone(),
+                );
             }
             assert_eq!(live[i].updates(), expected, "packet {i}");
         }

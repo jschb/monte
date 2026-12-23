@@ -1,12 +1,15 @@
 //! Aster USD-M perpetual depth and per-fill trades recorder.
 
 mod book;
+#[cfg(test)]
+mod session_tests;
 use book::{Book, Event, LIMIT_STR, Row, Snapshot};
 
 use crate::background_avro_writer::BackgroundAvroWriter;
 use crate::level_events::{LevelPayload, full_level_updates};
 use crate::live_publish::{
-    BestEffortNatsPublisher, LiveBatcher, LiveEnvelopeHeader, new_publisher_session_id,
+    BestEffortNatsPublisher, LiveBatcher, LiveEnvelopeHeader, LiveMarketDataUpdate,
+    new_publisher_session_id,
 };
 use crate::recorder_common::{
     AvroCodecChoice, IMAGE_TICK, ShutdownSignal, env_var_any, market_data_root_env, next_image_ns,
@@ -18,6 +21,8 @@ use crate::rotating_writer::{RotatingAvroWriter, RotatingWriterSpec};
 use anyhow::{Context, Result, ensure};
 use apache_avro::Schema;
 use futures_util::{SinkExt, StreamExt};
+use monte_core::InstrumentId;
+use monte_feed::{BookSnapshot, FeedBookLevel, MarketDataUpdate};
 use monte_venues::aster::{self, MarketId};
 use serde::Deserialize;
 use std::{
@@ -105,20 +110,45 @@ struct LiveBookClock {
 }
 
 impl LiveBookClock {
-    fn received(&mut self, row: &Row, received: i64) -> Result<i64> {
+    fn prepare(
+        &mut self,
+        instrument: &InstrumentId,
+        row: &Row,
+        received: i64,
+    ) -> Result<(i64, i64, Vec<LiveMarketDataUpdate>)> {
         match &row.payload {
             LevelPayload::Trade { .. } => (),
+            // An empty marker must reach even a seeded consumer.
             LevelPayload::Snapshot { bids, asks } if bids.is_empty() && asks.is_empty() => {
                 self.last_depth = None;
             }
-            LevelPayload::Snapshot { .. } if row.time.is_none() => {
-                return self
+            LevelPayload::Snapshot { bids, asks } if row.time.is_none() => {
+                let last = self
                     .last_depth
-                    .context("Aster minute image without a depth receipt");
+                    .context("Aster minute image without a depth receipt")?;
+                let levels = |side: &[crate::level_events::Level]| {
+                    side.iter()
+                        .map(|l| FeedBookLevel::aggregate(l.price, l.size))
+                        .collect::<Vec<_>>()
+                };
+                let snapshot = BookSnapshot::new(
+                    last.try_into()?,
+                    instrument.clone(),
+                    levels(bids),
+                    levels(asks),
+                );
+                let update = MarketDataUpdate::recorder_book_snapshot(snapshot);
+                return Ok((
+                    last,
+                    last,
+                    vec![LiveMarketDataUpdate::Update(Box::new(update))],
+                ));
             }
             _ => self.last_depth = Some(received),
         }
-        Ok(received)
+        let event = row.time.unwrap_or(received);
+        let updates = full_level_updates(instrument, &row.payload, event, received)?;
+        Ok((event, received, updates))
     }
 }
 
@@ -128,6 +158,7 @@ struct Market {
     book: Book,
     requests: SnapshotRequests,
     clock: LiveBookClock,
+    first_row: bool,
     next_image: i64,
     live: LiveBatcher,
     writer: BackgroundAvroWriter,
@@ -135,14 +166,19 @@ struct Market {
 
 impl Market {
     fn emit(&mut self, row: Row, received: i64) -> Result<()> {
-        let live_received = self.clock.received(&row, received)?;
-        let event_time = row.time.unwrap_or(live_received);
-        let updates = full_level_updates(
-            self.live.instrument_id(),
-            &row.payload,
-            event_time,
-            live_received,
-        )?;
+        // The previous process may have crashed with a valid book. Put
+        // the marker and first trade in the same live and replay packet.
+        if self.first_row && matches!(row.payload, LevelPayload::Trade { .. }) {
+            self.emit_row(Book::default().image(), received)?;
+        }
+        self.first_row = false;
+        self.emit_row(row, received)
+    }
+
+    fn emit_row(&mut self, row: Row, received: i64) -> Result<()> {
+        let (event_time, live_received, updates) =
+            self.clock
+                .prepare(self.live.instrument_id(), &row, received)?;
         let sequence = self
             .live
             .add(event_time, live_received, row.sequence, updates);
@@ -237,6 +273,7 @@ pub async fn run_from_env() -> Result<()> {
                 book: Book::default(),
                 requests: SnapshotRequests::default(),
                 clock: LiveBookClock::default(),
+                first_row: true,
                 next_image: next_image_ns(recording_start_ns),
                 live,
                 writer,
@@ -250,21 +287,18 @@ pub async fn run_from_env() -> Result<()> {
     );
     let depth_url = format!("{}/fapi/v3/depth", rest.trim_end_matches('/'));
     let result = record(&mut markets, &mut shutdown, &http, &depth_url, &url).await;
-    if result.is_err()
-        && let Ok(now) = now_timestamp_ns()
-    {
-        // A supervisor will open a new connection. Invalidate every book
-        // on this socket before finalizing the interrupted segments.
-        for market in markets.values_mut().filter(|m| m.book.seeded) {
-            market.book = Book::default();
-            if let Err(err) = market.emit(market.book.image(), now) {
-                eprintln!("Aster {} invalidation failed: {err:#}", market.symbol);
+    // A clean stop also ends book continuity across archive segments.
+    let invalidate = now_timestamp_ns().and_then(|now| {
+        for market in markets.values_mut() {
+            if let Some(marker) = market.book.invalidate() {
+                market.emit(marker, now)?;
             }
         }
-    }
+        Ok(())
+    });
     let flush = recorder_output::flush_all(&mut markets, |m| (&mut m.live, &mut m.writer));
     let close = recorder_output::close(markets.values_mut().map(|m| &mut m.writer));
-    result.and(flush).and(close)
+    result.and(invalidate).and(flush).and(close)
 }
 
 async fn fetch(
