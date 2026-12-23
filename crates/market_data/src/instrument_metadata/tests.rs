@@ -38,6 +38,7 @@ fn venues_resolving_base_unit_markets_need_no_entry() {
     .unwrap();
     for instrument in [
         "HYPERLIQUID.XYZ.TSLAUSDCP",
+        "ASTER.BTCUSDTP",
         "BASED.BTCUSDTP",
         "BASED.BTCUSDT",
         "BINANCE.DOGEUSDTP",

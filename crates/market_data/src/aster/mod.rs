@@ -1,0 +1,305 @@
+//! Aster USD-M perpetual depth and per-fill trades recorder.
+
+mod book;
+use book::{Book, Event, LIMIT_STR, Row, Snapshot};
+
+use crate::background_avro_writer::BackgroundAvroWriter;
+use crate::level_events::ArchivedTradeSide;
+use crate::live_publish::{
+    BestEffortNatsPublisher, LiveBatcher, LiveEnvelopeHeader, new_publisher_session_id,
+};
+use crate::recorder_common::{
+    AvroCodecChoice, IMAGE_TICK, ShutdownSignal, env_var_any, market_data_root_env, next_image_ns,
+    now_timestamp_ns, parse_segment_duration_env, periodic_images_enabled, run_seconds_env,
+};
+use crate::recorder_output;
+use crate::recorder_websocket::{connect_websocket, drain_ready_frames, skip_interval};
+use crate::rotating_writer::{RotatingAvroWriter, RotatingWriterSpec};
+use anyhow::{Context, Result, ensure};
+use apache_avro::Schema;
+use futures_util::{SinkExt, StreamExt};
+use monte_venues::aster::{self, MarketId};
+use serde::Deserialize;
+use std::{
+    collections::HashMap,
+    sync::{Arc, OnceLock},
+};
+use tokio::{
+    task::JoinSet,
+    time::{Duration, Instant, sleep_until},
+};
+use tokio_tungstenite::tungstenite::Message;
+
+const MAX_SNAPSHOT_FAILURES: u32 = 5;
+const HEARTBEAT_PERIOD: Duration = Duration::from_secs(20);
+const SOCKET_SILENCE_LIMIT: Duration = Duration::from_secs(120);
+
+fn avro_schema() -> Result<&'static Schema> {
+    static SCHEMA: OnceLock<Schema> = OnceLock::new();
+    if let Some(schema) = SCHEMA.get() {
+        return Ok(schema);
+    }
+    let parsed = Schema::parse_str(include_str!("../../schemas/aster_market_event.avsc"))?;
+    Ok(SCHEMA.get_or_init(|| parsed))
+}
+
+#[derive(Deserialize)]
+struct Frame<'a> {
+    #[serde(borrow)]
+    data: Event<'a>,
+}
+
+struct Market {
+    symbol: Arc<str>,
+    book: Book,
+    pending: bool,
+    failures: u32,
+    next_image: i64,
+    live: LiveBatcher,
+    writer: BackgroundAvroWriter,
+}
+
+impl Market {
+    fn emit(&mut self, row: Row, received: i64) {
+        let updates = row.payload.live_updates(ArchivedTradeSide::Aggressor);
+        let sequence = self.live.add(
+            row.time.unwrap_or(received),
+            received,
+            row.sequence,
+            updates,
+        );
+        let symbol = self.symbol.clone();
+        self.writer
+            .hold_with(received, move || row.avro(&symbol, received, sequence));
+    }
+
+    fn maybe_spawn_snapshot(
+        &mut self,
+        snapshots: &mut JoinSet<(Arc<str>, Result<Snapshot>)>,
+        http: &reqwest::Client,
+        depth_url: &str,
+    ) {
+        if self.book.needs_snapshot() && !self.pending {
+            self.pending = true;
+            snapshots.spawn(fetch(
+                http.clone(),
+                depth_url.to_owned(),
+                self.symbol.clone(),
+                self.failures,
+            ));
+        }
+    }
+}
+
+pub async fn run_from_env() -> Result<()> {
+    dotenvy::dotenv().ok();
+    crate::avro_files::require_segment_spool()?;
+    let ids = crate::recorded_instruments::load_recorded::<MarketId>()?;
+    ensure!(
+        !ids.is_empty(),
+        "MARKET_DATA_RECORDED_INSTRUMENTS must list at least one Aster market"
+    );
+    ensure!(ids.len() <= 100, "Aster allows 200 streams, two per market");
+    let root = market_data_root_env().join("aster");
+    crate::archive_lock::claim(&root)?;
+    let rest = env_var_any(&["ASTER_REST_URL"]).unwrap_or_else(|| aster::DEFAULT_REST_URL.into());
+    let ws = env_var_any(&["ASTER_WS_URL"]).unwrap_or_else(|| "wss://fstream.asterdex.com".into());
+    let http = crate::binance::depth_snapshot::http_client_for_venue("Aster")?;
+    let definitions = aster::fetch_markets(&http, &rest, &ids)
+        .await
+        .map_err(anyhow::Error::msg)?;
+    let mut shutdown = ShutdownSignal::new()?;
+    let publisher = BestEffortNatsPublisher::from_env("aster-recorder");
+    let session = new_publisher_session_id("aster");
+    let schema = avro_schema()?;
+    let recording_start_ns = now_timestamp_ns()?;
+    let codec = AvroCodecChoice::from_env()?;
+    let segment_duration = parse_segment_duration_env()?;
+    let mut markets = HashMap::new();
+    let mut streams = Vec::new();
+    for def in definitions {
+        let symbol = def.symbol.to_ascii_lowercase();
+        streams.push(format!("{symbol}@depth@100ms/{symbol}@trade"));
+        let live = LiveBatcher::new(
+            publisher.clone(),
+            LiveEnvelopeHeader::for_market(
+                aster::VENUE,
+                def.instrument_symbol(),
+                Some("perp"),
+                &session,
+            ),
+        );
+        let writer = RotatingAvroWriter::spawn(
+            "aster-avro-writer",
+            RotatingWriterSpec {
+                schema,
+                codec: codec.codec(),
+                dataset_dir: root.join("events"),
+                market_dir: def.symbol.clone(),
+                metadata: vec![
+                    ("dataset_kind".into(), "events".into()),
+                    ("exchange".into(), "aster".into()),
+                    ("venue_symbol".into(), def.symbol.clone()),
+                    ("symbol".into(), def.instrument_symbol().into()),
+                    ("instrument".into(), def.instrument.clone()),
+                    ("market_definition".into(), serde_json::to_string(&def)?),
+                    ("schema_version".into(), "v1".into()),
+                ],
+                recording_start_ns,
+                segment_duration,
+                label: "Aster",
+            },
+        )?;
+        markets.insert(
+            def.symbol.clone(),
+            Market {
+                symbol: def.symbol.into(),
+                book: Book::default(),
+                pending: false,
+                failures: 0,
+                next_image: next_image_ns(recording_start_ns),
+                live,
+                writer,
+            },
+        );
+    }
+    let url = format!(
+        "{}/stream?streams={}",
+        ws.trim_end_matches('/'),
+        streams.join("/")
+    );
+    let depth_url = format!("{}/fapi/v3/depth", rest.trim_end_matches('/'));
+    let result = record(&mut markets, &mut shutdown, &http, &depth_url, &url).await;
+    if result.is_err()
+        && let Ok(now) = now_timestamp_ns()
+    {
+        // A supervisor will open a new connection. Invalidate every book
+        // on this socket before finalizing the interrupted segments.
+        for market in markets.values_mut().filter(|m| m.book.seeded) {
+            market.book = Book::default();
+            market.emit(market.book.image(), now);
+        }
+    }
+    let flush = recorder_output::flush_all(&mut markets, |m| (&mut m.live, &mut m.writer));
+    let close = recorder_output::close(markets.values_mut().map(|m| &mut m.writer));
+    result.and(flush).and(close)
+}
+
+async fn fetch(
+    http: reqwest::Client,
+    url: String,
+    symbol: Arc<str>,
+    failures: u32,
+) -> (Arc<str>, Result<Snapshot>) {
+    if failures > 0 {
+        let secs = 1_u64.checked_shl(failures - 1).unwrap_or(16).min(16);
+        tokio::time::sleep(Duration::from_secs(secs)).await;
+    }
+    let result = async {
+        let response = http
+            .get(&url)
+            .query(&[("symbol", symbol.as_ref()), ("limit", LIMIT_STR)])
+            .send()
+            .await?
+            .error_for_status()?;
+        Ok(response.json().await?)
+    }
+    .await;
+    (symbol, result)
+}
+
+async fn record(
+    markets: &mut HashMap<String, Market>,
+    shutdown: &mut ShutdownSignal,
+    http: &reqwest::Client,
+    depth_url: &str,
+    url: &str,
+) -> Result<()> {
+    let stop = run_seconds_env()?.map(|duration| Instant::now() + duration);
+    let (mut ws, clock) = tokio::select! {
+        _ = shutdown.recv() => return Ok(()),
+        _ = sleep_until(stop.unwrap_or_else(Instant::now)), if stop.is_some() => return Ok(()),
+        result = tokio::time::timeout(Duration::from_secs(15), connect_websocket(url)) => result??,
+    };
+    let mut snapshots = JoinSet::new();
+    let mut tick = skip_interval(IMAGE_TICK);
+    let mut heartbeat = skip_interval(HEARTBEAT_PERIOD);
+    let mut last_message = Instant::now();
+    loop {
+        tokio::select! {
+            _ = shutdown.recv() => return Ok(()),
+            _ = sleep_until(stop.unwrap_or_else(Instant::now)), if stop.is_some() => return Ok(()),
+            Some(result) = snapshots.join_next() => {
+                let (symbol, snapshot_result): (Arc<str>, Result<Snapshot>) = result?;
+                let market = markets
+                    .get_mut(symbol.as_ref())
+                    .context("unexpected Aster snapshot")?;
+                market.pending = false;
+                let applied = match snapshot_result {
+                    Ok(snapshot) => market.book.snapshot(snapshot),
+                    Err(err) => Err(err),
+                };
+                if let Err(err) = applied {
+                    eprintln!("Aster {symbol} snapshot failed: {err:#}");
+                    market.failures += 1;
+                    ensure!(
+                        market.failures < MAX_SNAPSHOT_FAILURES,
+                        "Aster {symbol} snapshot failed {MAX_SNAPSHOT_FAILURES} times: {err:#}"
+                    );
+                } else if market.book.needs_snapshot() {
+                    market.failures += 1;
+                    ensure!(
+                        market.failures < MAX_SNAPSHOT_FAILURES,
+                        "Aster {symbol} cannot bridge REST snapshots"
+                    );
+                }
+            }
+            message = ws.next() => {
+                last_message = Instant::now();
+                drain_ready_frames(&mut ws, &clock, message, "Aster", |text, received| {
+                    let Frame { data } = serde_json::from_str(text).context("invalid Aster frame")?;
+                    let market = markets
+                        .get_mut(data.symbol())
+                        .context("unknown Aster symbol")?;
+                    let was_seeded = market.book.seeded;
+                    if let Some(row) = market.book.apply(data)? {
+                        if market.book.seeded {
+                            market.failures = 0;
+                            if !was_seeded {
+                                market.next_image = next_image_ns(received);
+                            }
+                        }
+                        market.emit(row, received);
+                    }
+                    market.maybe_spawn_snapshot(&mut snapshots, http, depth_url);
+                    Ok(())
+                }).await?;
+            }
+            _ = heartbeat.tick() => {
+                ws.send(Message::Ping(Vec::new().into()))
+                    .await
+                    .context("failed to send Aster websocket ping")?;
+            }
+            _ = tick.tick() => {
+                ensure!(
+                    last_message.elapsed() < SOCKET_SILENCE_LIMIT,
+                    "Aster websocket silent for {}s",
+                    SOCKET_SILENCE_LIMIT.as_secs()
+                );
+                let now = now_timestamp_ns()?;
+                for market in markets.values_mut() {
+                    market.maybe_spawn_snapshot(&mut snapshots, http, depth_url);
+                    if periodic_images_enabled() && now >= market.next_image && market.book.seeded {
+                        market.emit(market.book.image(), now);
+                        market.next_image = next_image_ns(now);
+                    }
+                }
+                // Publish minute images to NATS before releasing/closing segments.
+                recorder_output::flush_all(markets, |m| (&mut m.live, &mut m.writer))?;
+                recorder_output::close_expired(markets.values_mut().map(|m| &mut m.writer), now)?;
+                continue;
+            }
+        }
+        recorder_output::flush_all(markets, |m| (&mut m.live, &mut m.writer))?;
+    }
+}

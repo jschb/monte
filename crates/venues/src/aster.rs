@@ -1,5 +1,5 @@
 //! Aster USD-M perpetual futures. Native IDs and archive directories retain
-//! the exchange symbol. Monte appends P to distinguish perpetuals from spot.
+//! the venue symbol. Monte appends P to distinguish perpetuals from spot.
 use crate::binance_compat::{Listing, trading_filters};
 use crate::market_rest::{DistinctNames, get_json, parse_positive_decimal, validate_symbol};
 use serde::{Deserialize, Serialize};
