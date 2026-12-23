@@ -303,7 +303,14 @@ pub async fn run_from_env() -> Result<()> {
     });
     let flush = recorder_output::flush_all(&mut markets, |m| (&mut m.live, &mut m.writer));
     let close = recorder_output::close(markets.values_mut().map(|m| &mut m.writer));
-    result.and(invalidate).and(flush).and(close)
+    // A snapshot task can be cancelled while saving a throttle response.
+    // Persist any observed deadline before the supervisor can restart us.
+    let budget_flush = client.budget.flush().await;
+    result
+        .and(invalidate)
+        .and(flush)
+        .and(close)
+        .and(budget_flush)
 }
 
 #[derive(Clone)]

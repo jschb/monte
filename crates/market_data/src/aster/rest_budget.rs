@@ -5,10 +5,10 @@ use std::{
     collections::VecDeque,
     fs,
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, Mutex},
     time::{Duration, SystemTime},
 };
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard};
 
 // Allow 110 full snapshots plus the listing, leaving headroom below 2,400.
 const CAP: u32 = 2_201;
@@ -20,10 +20,11 @@ pub(super) const DEPTH: u32 = 20;
 pub(super) struct RestBudget {
     path: PathBuf,
     window: Arc<Mutex<Window>>,
+    writer: Arc<AsyncMutex<()>>,
 }
 
 // Wall-clock timestamps survive process restarts. The archive lock gives
-// this file a single writer, and the mutex serializes all request tasks.
+// this file a single writer. Never hold the window lock during file I/O.
 #[derive(Default, Serialize, Deserialize)]
 struct Window {
     sent: VecDeque<(SystemTime, u32)>,
@@ -31,9 +32,16 @@ struct Window {
 }
 
 impl Window {
+    fn cooldown(&self, now: SystemTime) -> Option<Duration> {
+        self.blocked_until
+            .filter(|until| *until > now)?
+            .duration_since(now)
+            .ok()
+    }
+
     fn reserve(&mut self, now: SystemTime, weight: u32) -> Option<Duration> {
-        if let Some(until) = self.blocked_until.filter(|until| *until > now) {
-            return until.duration_since(now).ok();
+        if let Some(wait) = self.cooldown(now) {
+            return Some(wait);
         }
         self.sent
             .retain(|(t, _)| now.duration_since(*t).unwrap_or_default() < WINDOW);
@@ -61,16 +69,20 @@ impl RestBudget {
         Ok(Self {
             path,
             window: Arc::new(Mutex::new(window)),
+            writer: Arc::default(),
         })
     }
 
     // Transfer the guard to the blocking task so cancellation can't let an
     // older write race a newer one. Publish the reservation before sending.
-    async fn save(&self, window: tokio::sync::OwnedMutexGuard<Window>) -> Result<()> {
+    async fn save(&self, writer: OwnedMutexGuard<()>) -> Result<()> {
+        let window = self.window.clone();
         let path = self.path.clone();
         tokio::task::spawn_blocking(move || -> Result<()> {
+            let _writer = writer;
+            let data = serde_json::to_vec(&*window.lock().unwrap())?;
             let tmp = path.with_extension("tmp");
-            fs::write(&tmp, serde_json::to_vec(&*window)?)?;
+            fs::write(&tmp, data)?;
             fs::rename(tmp, path)?;
             Ok(())
         })
@@ -78,15 +90,36 @@ impl RestBudget {
         .context("saving Aster REST budget")
     }
 
+    pub(super) async fn flush(&self) -> Result<()> {
+        self.save(self.writer.clone().lock_owned().await).await
+    }
+
+    async fn pause(&self, until: SystemTime) -> Result<()> {
+        // Publish the deadline before waiting behind queued reservations.
+        self.window.lock().unwrap().pause(until);
+        self.flush().await
+    }
+
     async fn acquire(&self, weight: u32) -> Result<()> {
         loop {
-            let mut window = self.window.clone().lock_owned().await;
-            match window.reserve(SystemTime::now(), weight) {
-                None => return self.save(window).await,
-                Some(wait) => {
-                    drop(window);
-                    tokio::time::sleep(wait).await;
-                }
+            let writer = self.writer.clone().lock_owned().await;
+            let wait = self
+                .window
+                .lock()
+                .unwrap()
+                .reserve(SystemTime::now(), weight);
+            if let Some(wait) = wait {
+                drop(writer);
+                tokio::time::sleep(wait).await;
+                continue;
+            }
+            self.save(writer).await?;
+            // A response can impose a cooldown while the reservation is
+            // being written. Keep that charge and re-reserve after the wait.
+            let wait = self.window.lock().unwrap().cooldown(SystemTime::now());
+            match wait {
+                Some(wait) => tokio::time::sleep(wait).await,
+                None => return Ok(()),
             }
         }
     }
@@ -107,9 +140,7 @@ impl RestBudget {
                 .and_then(retry_delay)
                 .and_then(|delay| now.checked_add(delay))
                 .unwrap_or(now + WINDOW);
-            let mut window = self.window.clone().lock_owned().await;
-            window.pause(until);
-            self.save(window).await?;
+            self.pause(until).await?;
         }
         Ok(response.error_for_status()?)
     }
@@ -155,7 +186,7 @@ mod tests {
         }
         drop(initial);
         let restarted = RestBudget::open(&root).unwrap();
-        let mut window = restarted.window.lock().await;
+        let mut window = restarted.window.lock().unwrap();
         let start = window.sent.back().unwrap().0;
         let later = start + Duration::from_secs(5);
         assert_eq!(window.reserve(later, LISTING), None);
@@ -171,6 +202,59 @@ mod tests {
             window.reserve(start + WINDOW, DEPTH),
             Some(Duration::from_secs(5))
         );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn cooldown_preempts_queued_reservations_and_survives_task_cancellation() {
+        let root = std::env::temp_dir().join(format!("aster-queued-{}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        let budget = RestBudget::open(&root).unwrap();
+        let writer = budget.writer.lock().await;
+        // Queue the next request before the throttle handler gets to run.
+        let mut queued = Box::pin(budget.acquire(DEPTH));
+        assert!(futures_util::poll!(&mut queued).is_pending());
+        let until = SystemTime::now() + WINDOW;
+        let mut throttle = Box::pin(budget.pause(until));
+        assert!(futures_util::poll!(&mut throttle).is_pending());
+        drop(writer);
+        assert!(futures_util::poll!(&mut queued).is_pending());
+        assert!(budget.window.lock().unwrap().sent.is_empty());
+
+        // Dropping the recorder's JoinSet can cancel the save on disconnect.
+        drop(throttle);
+        drop(queued);
+        budget.flush().await.unwrap();
+        let restarted = RestBudget::open(&root).unwrap();
+        assert_eq!(restarted.window.lock().unwrap().blocked_until, Some(until));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn cooldown_during_save_stops_an_already_reserved_request() {
+        let root = std::env::temp_dir().join(format!("aster-saving-{}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        let budget = RestBudget::open(&root).unwrap();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            // Hold the sole file worker until the throttle has arrived.
+            let (release, held) = std::sync::mpsc::channel();
+            let worker = tokio::task::spawn_blocking(move || held.recv());
+            let mut request = Box::pin(budget.acquire(DEPTH));
+            assert!(futures_util::poll!(&mut request).is_pending());
+            assert_eq!(budget.window.lock().unwrap().sent.len(), 1);
+            let mut throttle = Box::pin(budget.pause(SystemTime::now() + WINDOW));
+            assert!(futures_util::poll!(&mut throttle).is_pending());
+            release.send(()).unwrap();
+            worker.await.unwrap().unwrap();
+            throttle.await.unwrap();
+            // The original save has completed, but the request must still wait.
+            assert!(futures_util::poll!(&mut request).is_pending());
+        });
         fs::remove_dir_all(root).unwrap();
     }
 
@@ -200,7 +284,7 @@ mod tests {
                 assert!(result.unwrap_err().to_string().contains("429"));
                 runtime.block_on(server).unwrap();
                 let restarted = RestBudget::open(&root.join("market_data/aster")).unwrap();
-                let mut window = restarted.window.blocking_lock();
+                let mut window = restarted.window.lock().unwrap();
                 let (sent, weight) = window.sent[0];
                 assert_eq!(weight, LISTING);
                 for cost in [LISTING, DEPTH] {
