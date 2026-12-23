@@ -1090,3 +1090,95 @@ fn aster_keeps_unchanged_depth_when_the_midpoint_moves() {
         assert_eq!(bids.back().unwrap().price, 98.);
     }
 }
+
+#[test]
+fn first_depth_has_the_same_silence_deadline_with_or_without_a_prior_trade() {
+    for symbol in ["ASTER.BTCUSDTP", "KALSHI.TEST", "KALSHI.PERP.XRPUSDP"] {
+        let id = InstrumentId::from(symbol);
+        for trade_first in [false, true] {
+            let mut md = MarketDataEngine::from_signal_configs(
+                &[],
+                [id.clone()],
+                &SignalRegistry::with_builtins(),
+            )
+            .unwrap();
+            let mut health = LiveFeedHealth::new(Default::default(), &BTreeMap::new(), 10 * SECOND);
+            if trade_first {
+                let ts = 59 * SECOND;
+                let trade = MarketDataPacket::trade_update(
+                    id.clone(),
+                    monte_feed::TradeUpdate::new(ts, monte_core::Side::Buy, 0.60, 1.),
+                );
+                deliver_envelope(
+                    &mut health,
+                    &mut md,
+                    make_meta(symbol, ts, 101, "s"),
+                    Some(trade),
+                    ts,
+                );
+            }
+            // The image has only one second of freshness left on arrival.
+            let depth = 31 * SECOND;
+            deliver_envelope(
+                &mut health,
+                &mut md,
+                make_meta(symbol, depth, 102, "s"),
+                Some(recorder_snapshot_packet(symbol, depth, 0.50, 0.60)),
+                60 * SECOND,
+            );
+            assert!(md.feed_is_valid(&id));
+            assert_eq!(health.next_silence_check_ns(), Some(61 * SECOND + 1));
+            health.hold_silent_feeds(&mut md, 62 * SECOND);
+            assert!(md.feed_is_stale(&id));
+        }
+    }
+}
+
+#[test]
+fn overdue_trades_can_trip_the_stale_hold_but_only_depth_can_clear_it() {
+    for symbol in ["ASTER.BTCUSDTP", "KALSHI.TEST", "KALSHI.PERP.XRPUSDP"] {
+        let id = InstrumentId::from(symbol);
+        let mut md = MarketDataEngine::from_signal_configs(
+            &[],
+            [id.clone()],
+            &SignalRegistry::with_builtins(),
+        )
+        .unwrap();
+        let mut health = LiveFeedHealth::new(Default::default(), &BTreeMap::new(), 10 * SECOND);
+        for (seq, ts, now) in [(0, SECOND, SECOND), (1, 2 * SECOND, 31 * SECOND)] {
+            deliver_envelope(
+                &mut health,
+                &mut md,
+                make_meta(symbol, ts, seq, "s"),
+                Some(snapshot_packet(symbol, ts, 0.50, 0.60)),
+                now,
+            );
+        }
+        assert!(md.feed_is_valid(&id));
+        let deadline = health.next_silence_check_ns();
+        for (seq, ts, now) in [(2, 3 * SECOND, 34 * SECOND), (3, 35 * SECOND, 35 * SECOND)] {
+            let trade = MarketDataPacket::trade_update(
+                id.clone(),
+                monte_feed::TradeUpdate::new(ts, monte_core::Side::Buy, 0.60, 1.),
+            );
+            deliver_envelope(
+                &mut health,
+                &mut md,
+                make_meta(symbol, ts, seq, "s"),
+                Some(trade),
+                now,
+            );
+            assert!(md.feed_is_stale(&id));
+            assert_eq!(health.next_silence_check_ns(), deadline);
+        }
+        let ts = 36 * SECOND;
+        deliver_envelope(
+            &mut health,
+            &mut md,
+            make_meta(symbol, ts, 4, "s"),
+            Some(snapshot_packet(symbol, ts, 0.50, 0.60)),
+            ts,
+        );
+        assert!(md.feed_is_valid(&id));
+    }
+}

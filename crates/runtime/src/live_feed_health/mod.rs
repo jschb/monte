@@ -118,15 +118,17 @@ pub(crate) fn update_feed_age(
     policy: &FeedAgePolicy,
 ) -> Option<FeedAgeChange> {
     let instrument = packet.instrument().clone();
-    if independent_depth(&instrument) && !packet.updates_book_for(&instrument) {
-        return None;
-    }
     let block_ns = envelope
         .filter(|_| SourceExchange::from_instrument(&instrument).is_onchain())
         .and_then(|meta| meta.event_ts_ns);
     let age_ns = now_ns.saturating_sub(block_ns.unwrap_or(packet.timestamp()));
     let (stale_limit_ns, fresh_limit_ns) = policy.stale_and_fresh_limits_ns(&instrument);
     let stale = if market_data.feed_is_stale(&instrument) {
+        // Overdue trades can make a feed stale, but only fresh depth
+        // can establish that the book has caught up.
+        if independent_depth(&instrument) && !packet.updates_book_for(&instrument) {
+            return None;
+        }
         age_ns >= fresh_limit_ns
     } else {
         age_ns > stale_limit_ns
@@ -544,7 +546,8 @@ impl FeedSilence {
         // First contact starts the silence timer even for a trade-only
         // subscriber. Only depth may reset it or advance the watermark
         // used to check a delayed image's age.
-        let without_depth = independent_depth(instrument)
+        let tracks_depth = independent_depth(instrument);
+        let without_depth = tracks_depth
             && !envelope
                 .packet
                 .as_ref()
@@ -574,6 +577,9 @@ impl FeedSilence {
                 feed.session = session.map(str::to_owned);
                 feed.last_packet_ts_ns = None;
             }
+            // Trade-only contact can create this entry before the first
+            // depth image. Anchor that image exactly as on a book-first join.
+            let first_depth = tracks_depth && feed.last_packet_ts_ns.is_none();
             if let Some(ts) = packet_ts_ns {
                 if let Some(prev) = feed.last_packet_ts_ns {
                     match ts.cmp(&prev) {
@@ -591,7 +597,11 @@ impl FeedSilence {
                 feed.last_packet_ts_ns = Some(ts);
             }
             feed.last_packet_order = PacketTimeOrder::New;
-            feed.last_heard_ns = now_ns;
+            feed.last_heard_ns = if first_depth {
+                now_ns.min(packet_ts_ns.unwrap_or(now_ns))
+            } else {
+                now_ns
+            };
             feed.silent = false;
             return;
         }
