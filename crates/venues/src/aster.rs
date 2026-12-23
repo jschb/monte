@@ -1,7 +1,7 @@
 //! Aster USD-M perpetual futures. Native IDs and archive directories retain
 //! the venue symbol. Monte appends P to distinguish perpetuals from spot.
 use crate::binance_compat::{Listing, trading_filters};
-use crate::market_rest::{DistinctNames, get_json, parse_positive_decimal, validate_symbol};
+use crate::market_rest::{DistinctNames, parse_positive_decimal, validate_symbol};
 use serde::{Deserialize, Serialize};
 
 pub const VENUE: &str = "ASTER";
@@ -102,13 +102,10 @@ fn resolve(ids: &[MarketId], info: &ExchangeInfo) -> Result<Vec<MarketDefinition
 }
 
 /// Resolve the configured markets in order from a single public listing.
-pub async fn fetch_markets(
-    http: &reqwest::Client,
-    rest_url: &str,
-    ids: &[MarketId],
-) -> Result<Vec<MarketDefinition>, String> {
-    let url = format!("{}/fapi/v3/exchangeInfo", rest_url.trim_end_matches('/'));
-    resolve(ids, &get_json(http, VENUE, &url).await?)
+pub fn resolve_markets(ids: &[MarketId], body: &[u8]) -> Result<Vec<MarketDefinition>, String> {
+    let info =
+        serde_json::from_slice(body).map_err(|err| format!("bad Aster exchangeInfo: {err}"))?;
+    resolve(ids, &info)
 }
 
 #[cfg(test)]

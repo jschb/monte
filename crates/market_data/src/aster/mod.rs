@@ -1,12 +1,11 @@
 //! Aster USD-M perpetual depth and per-fill trades recorder.
 
 mod book;
-mod snapshot_budget;
-
-use snapshot_budget::SnapshotBudget;
+mod rest_budget;
 #[cfg(test)]
 mod session_tests;
 use book::{Book, Event, LIMIT_STR, Row, Snapshot};
+use rest_budget::RestBudget;
 
 use crate::background_avro_writer::BackgroundAvroWriter;
 use crate::level_events::{LevelPayload, full_level_updates};
@@ -217,9 +216,14 @@ pub async fn run_from_env() -> Result<()> {
     let rest = env_var_any(&["ASTER_REST_URL"]).unwrap_or_else(|| aster::DEFAULT_REST_URL.into());
     let ws = env_var_any(&["ASTER_WS_URL"]).unwrap_or_else(|| "wss://fstream.asterdex.com".into());
     let http = crate::binance::depth_snapshot::http_client_for_venue("Aster")?;
-    let definitions = aster::fetch_markets(&http, &rest, &ids)
-        .await
-        .map_err(anyhow::Error::msg)?;
+    let budget = RestBudget::open(&root)?;
+    let rest = rest.trim_end_matches('/');
+    let listing = http
+        .get(format!("{rest}/fapi/v3/exchangeInfo"))
+        .header(reqwest::header::USER_AGENT, "monte-market-data");
+    let response = budget.send(listing, rest_budget::LISTING).await?;
+    let definitions =
+        aster::resolve_markets(&ids, &response.bytes().await?).map_err(anyhow::Error::msg)?;
     let mut shutdown = ShutdownSignal::new()?;
     let publisher = BestEffortNatsPublisher::from_env("aster-recorder");
     let session = new_publisher_session_id("aster");
@@ -282,8 +286,12 @@ pub async fn run_from_env() -> Result<()> {
         ws.trim_end_matches('/'),
         streams.join("/")
     );
-    let depth_url = format!("{}/fapi/v3/depth", rest.trim_end_matches('/'));
-    let result = record(&mut markets, &mut shutdown, &http, &depth_url, &url).await;
+    let client = SnapshotClient {
+        http,
+        url: format!("{rest}/fapi/v3/depth"),
+        budget,
+    };
+    let result = record(&mut markets, &mut shutdown, &client, &url).await;
     // A clean stop also ends book continuity across archive segments.
     let invalidate = now_timestamp_ns().and_then(|now| {
         for market in markets.values_mut() {
@@ -302,7 +310,7 @@ pub async fn run_from_env() -> Result<()> {
 struct SnapshotClient {
     http: reqwest::Client,
     url: String,
-    budget: Arc<SnapshotBudget>,
+    budget: RestBudget,
 }
 
 async fn fetch(
@@ -315,15 +323,11 @@ async fn fetch(
         tokio::time::sleep(Duration::from_secs(secs)).await;
     }
     let result = async {
-        client.budget.acquire().await;
-        let response = client
+        let request = client
             .http
             .get(&client.url)
-            .query(&[("symbol", symbol.as_ref()), ("limit", LIMIT_STR)])
-            .send()
-            .await?;
-        client.budget.observe(&response).await;
-        let response = response.error_for_status()?;
+            .query(&[("symbol", symbol.as_ref()), ("limit", LIMIT_STR)]);
+        let response = client.budget.send(request, rest_budget::DEPTH).await?;
         Ok(response.json().await?)
     }
     .await;
@@ -333,8 +337,7 @@ async fn fetch(
 async fn record(
     markets: &mut HashMap<String, Market>,
     shutdown: &mut ShutdownSignal,
-    http: &reqwest::Client,
-    depth_url: &str,
+    client: &SnapshotClient,
     url: &str,
 ) -> Result<()> {
     let stop = run_seconds_env()?.map(|duration| Instant::now() + duration);
@@ -342,11 +345,6 @@ async fn record(
         _ = shutdown.recv() => return Ok(()),
         _ = sleep_until(stop.unwrap_or_else(Instant::now)), if stop.is_some() => return Ok(()),
         result = tokio::time::timeout(Duration::from_secs(15), connect_websocket(url)) => result??,
-    };
-    let client = SnapshotClient {
-        http: http.clone(),
-        url: depth_url.to_owned(),
-        budget: Arc::default(),
     };
     let mut snapshots = JoinSet::new();
     let mut tick = skip_interval(IMAGE_TICK);
@@ -369,7 +367,7 @@ async fn record(
                 if let Err(err) = applied {
                     eprintln!("Aster {symbol} snapshot failed: {err:#}");
                 }
-                market.maybe_spawn_snapshot(&mut snapshots, &client)?;
+                market.maybe_spawn_snapshot(&mut snapshots, client)?;
             }
             message = ws.next() => {
                 drain_ready_frames(&mut ws, &clock, message, "Aster", |text, received| {
@@ -386,7 +384,7 @@ async fn record(
                         }
                         market.emit(row, received)?;
                     }
-                    market.maybe_spawn_snapshot(&mut snapshots, &client)?;
+                    market.maybe_spawn_snapshot(&mut snapshots, client)?;
                     Ok(())
                 }).await?;
             }
@@ -403,7 +401,7 @@ async fn record(
                 }
                 let now = now_timestamp_ns()?;
                 for market in markets.values_mut() {
-                    market.maybe_spawn_snapshot(&mut snapshots, &client)?;
+                    market.maybe_spawn_snapshot(&mut snapshots, client)?;
                     if periodic_images_enabled() && now >= market.next_image && market.book.seeded {
                         market.emit(market.book.image(), now)?;
                         market.next_image = next_image_ns(now);
