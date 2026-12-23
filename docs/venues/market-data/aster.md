@@ -5,7 +5,7 @@ Live-only level-book and per-fill trade feed for Aster USD-M perpetual futures.
 | | |
 | --- | --- |
 | **Products & IDs** | USD-M perpetuals (`ASTER.BTCUSDTP`) |
-| **Book** | Incremental level diffs (`<symbol>@depth@100ms`, absolute quantities) seeded from a 1,000-level REST snapshot (`/fapi/v3/depth`) + 1-minute full book images; capped at `max_book_depth_bps` (200 bps default) |
+| **Book** | Incremental level diffs (`<symbol>@depth@100ms`, absolute quantities) seeded from a 1,000-level REST snapshot (`/fapi/v3/depth`) + 1-minute full book images. The Engine retains all published depth by default |
 | **Trades vs. book** | **No local cleaning** — `@trade` and `@depth@100ms` race each other with mixed lead/lag (`p10 = -81.7 ms`, `p50 = -28.8 ms`, `p90 = +24.1 ms` on `BTCUSDT`); the Engine applies only depth updates to the book |
 | **Per-event updates** | **No** for book (`@depth@100ms` conflates changes over 100 ms intervals into `[U, u]` batches); **Yes** for trades (`@trade` emits one row per fill with consecutive trade ID `t` and execution type `X`) |
 | **Same-event correlation** | **Book only** — wire diffs chain via `pu == previous u`. Archived depth rows can skip IDs when a diff produces no visible change. Trade IDs (`t`) are independent. |
@@ -38,6 +38,7 @@ Live-only level-book and per-fill trade feed for Aster USD-M perpetual futures.
 - **Stream & snapshot:** one combined WebSocket connection (`wss://fstream.asterdex.com/stream?streams=<sym>@depth@100ms/<sym>@trade/...`, up to 100 markets / 200 streams per process) paired with `GET https://fapi.asterdex.com/fapi/v3/depth?symbol=<SYM>&limit=1000` (REST weight 20; 2,400 weight/min budget).
 - **Synchronization:** incoming diffs are buffered until a REST snapshot bridges the buffer under USD-M rules (`U <= lastUpdateId <= u`, dropping `u < lastUpdateId`). Once linked, every subsequent diff must satisfy `pu == previous u`.
 - **Emission & filtering:** quantities are absolute (`0` removes the level). Changes within a diff are applied sequentially to the local book so duplicate prices in one diff cannot leave stale levels; unchanged levels and deletions of absent levels are filtered out. The initial full book is emitted as a `Snapshot` on the first depth receipt after the chain is linked, and subsequent non-empty diffs emit `L2Update` rows.
+- The recorder retains changes within the known range of each truncated snapshot side. The Engine keeps that depth by default because a resting level can move closer to the midpoint without receiving a new update. Trimming it could leave a valid live feed missing a level that replay restores from a minute image.
 - **Minute images:** while in sync, the recorder writes a full `Snapshot` image every minute so replay can seed close to any start time (`SequencedSource::single("aster", "ASTER")`). The archive records image creation time. On the live stream, only these periodic images carry the `RecorderBookSnapshot` source event type. They use the last applied depth receipt so an image cannot refresh stale prices. A consumer with a valid book skips these images during normal operation. Initial seeds, recovery snapshots and empty invalidation markers use `BookSnapshot`.
 
 ### Trades and book alignment
@@ -58,7 +59,7 @@ Live-only level-book and per-fill trade feed for Aster USD-M perpetual futures.
 ## Gaps and Validity
 
 - **Sequence gaps:** when `pu != previous u`, the recorder clears the local book, emits an empty `Snapshot` (if previously seeded) to invalidate downstream consumers, buffers subsequent diffs, and requests a fresh REST snapshot with exponential backoff (up to 5 consecutive failures before exiting). A REST response ahead of the buffered diffs still counts as an attempt until the book seeds. The recorder ignores consecutive repeats of the same final depth ID even while buffering the initial or recovery bridge.
-- **REST quota**. Initial snapshots and retries across all markets in one recorder share a limit of 110 requests per rolling minute. At weight 20 each, that leaves 200 of the 2,400 weight per minute for other requests. HTTP 429 and 418 pause new snapshots across the recorder for `Retry-After` (60 seconds if unavailable). Separate processes sharing an IP must budget their combined traffic.
+- The recorder budgets 2,201 of the 2,400 request weight per rolling minute across `exchangeInfo` (1), snapshots (20 each) and retries. HTTP 429 and 418 pause both endpoints for `Retry-After` (60 seconds if unavailable). The recorder saves reservations and cooldowns in `$MARKET_DATA_ROOT/aster/.rest-budget.json` so a supervisor restart preserves them. Other processes sharing an IP must account for their combined traffic.
 - **Book invariants:** an empty side, crossed/locked book (`best_bid >= best_ask`), or 1,000-level snapshot depth exhaustion invalidates the market with an empty `Snapshot` and triggers a clean reseed.
 - **Connection loss & liveness:** the recorder sends WebSocket Pings every 20 s and requires each market's final depth update ID (`u`) to advance within 120 s of connection and at least once every 120 s thereafter. Trades, Pongs, repeated IDs and activity on other markets cannot extend that deadline. A diff with a new ID counts even if it changes no levels. Any WebSocket close frame, transport error, malformed frame, or per-market depth timeout invalidates all seeded books with empty `Snapshot` rows, flushes and finalizes open segments, and exits with an error for the service manager to restart.
 - **Session boundaries:** on orderly shutdown the recorder also writes and publishes an empty snapshot for each seeded book. If a session starts with a trade, the recorder puts an empty snapshot immediately before that trade in the same packet. This clears any book left by a crashed publisher in live and replay.
@@ -74,7 +75,7 @@ On `BTCUSDT`, `@trade` and `@depth@100ms` arrive with overlapping receive-time d
 
 ### Configuration
 
-Add a recorder entry under `recorders[]` in `production-services.json`:
+Deployment validation and the recorder both enforce a maximum of 100 markets per Aster service. Add one entry under `recorders[]` in `production-services.json`.
 
 ```json
 {
