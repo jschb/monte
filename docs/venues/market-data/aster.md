@@ -43,7 +43,7 @@ Live-only level-book and per-fill trade feed for Aster USD-M perpetual futures.
 ### Trades and book alignment
 
 - **Per-fill trades (`<symbol>@trade`):** each message carries consecutive per-symbol trade ID `t`, price `p`, quantity `q`, execution type `X` (archived as `tradeType`), transaction time `T`, publish time `E`, and `m` (buyer is maker → `Sell` aggressor when `true`, `Buy` when `false`). We subscribe to `@trade` rather than `@aggTrade` to preserve per-fill granularity (21.3% of `@aggTrade` messages compress multiple fills), unbroken trade IDs, execution type `X`, and ~142 ms lower publish latency.
-- **Filtering & deduplication:** non-book execution types (`X` other than `"MARKET"`, checked via `level_events::is_book_trade_type`) and duplicate/stale trade IDs (`t <= last`) are dropped. Forward ID jumps (`t > last + 1`) are logged and preserved. Trades arriving before the book is seeded are dropped.
+- **Filtering & deduplication:** non-book execution types (`X` other than `"MARKET"`, checked via `level_events::is_book_trade_type`) and duplicate/stale trade IDs (`t <= last`) are dropped. Forward ID jumps (`t > last + 1`) are logged and preserved. The recorder archives and publishes valid trades during startup and book recovery. Trade IDs remain deduplicated across book resets. Only a nonempty snapshot can seed the book.
 - **Empirical trade vs. book timing:** on `BTCUSDT`, matched `@trade` vs. `@depth@100ms` receive times showed `trade_first = 91`, `depth_first = 59` (`p10 = -81.7 ms`, `p50 = -28.8 ms`, `p90 = +24.1 ms`). Because depth frequently arrives before the trade print, `SourceExchange::trades_lead_the_book` is `false`.
 
 ### Clock and latency
@@ -59,7 +59,7 @@ Live-only level-book and per-fill trade feed for Aster USD-M perpetual futures.
 
 - **Sequence gaps:** when `pu != previous u`, the recorder clears the local book, emits an empty `Snapshot` (if previously seeded) to invalidate downstream consumers, buffers subsequent diffs, and requests a fresh REST snapshot with exponential backoff (up to 5 consecutive failures before exiting).
 - **Book invariants:** an empty side, crossed/locked book (`best_bid >= best_ask`), or 1,000-level snapshot depth exhaustion invalidates the market with an empty `Snapshot` and triggers a clean reseed.
-- **Connection loss & liveness:** the recorder sends WebSocket Pings every 20 s and treats 120 s of socket silence as a lost connection. Any WebSocket close frame, transport error, malformed frame, or silence timeout invalidates all seeded books with empty `Snapshot` rows, flushes and finalizes open segments, and exits with an error for the service manager to restart.
+- **Connection loss & liveness:** the recorder sends WebSocket Pings every 20 s and requires each market's final depth update ID (`u`) to advance within 120 s of connection and at least once every 120 s thereafter. Trades, Pongs, repeated IDs and activity on other markets cannot extend that deadline. A diff with a new ID counts even if it changes no levels. Any WebSocket close frame, transport error, malformed frame, or per-market depth timeout invalidates all seeded books with empty `Snapshot` rows, flushes and finalizes open segments, and exits with an error for the service manager to restart.
 - **Feed validity:** `SourceExchange::feed_waits_for_a_snapshot` is `true`, so live consumers hold the feed invalid until a `Snapshot` arrives.
 
 ## Simulation

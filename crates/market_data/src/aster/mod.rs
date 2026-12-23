@@ -32,7 +32,7 @@ use tokio_tungstenite::tungstenite::Message;
 
 const MAX_SNAPSHOT_FAILURES: u32 = 5;
 const HEARTBEAT_PERIOD: Duration = Duration::from_secs(20);
-const SOCKET_SILENCE_LIMIT: Duration = Duration::from_secs(120);
+const DEPTH_SILENCE_LIMIT: Duration = Duration::from_secs(120);
 
 fn avro_schema() -> Result<&'static Schema> {
     static SCHEMA: OnceLock<Schema> = OnceLock::new();
@@ -49,7 +49,35 @@ struct Frame<'a> {
     data: Event<'a>,
 }
 
+/// One clock per subscription. Even a diff with no changed levels can
+/// advance the sequence, while a repeated frame cannot prove freshness.
+#[derive(Default)]
+struct DepthProgress {
+    latest: Option<(i64, Instant)>,
+}
+
+impl DepthProgress {
+    fn observe(&mut self, data: &Event<'_>, now: Instant) {
+        if let Event::Depth { u, .. } = data
+            && self.latest.is_none_or(|(last, _)| *u > last)
+        {
+            self.latest = Some((*u, now));
+        }
+    }
+
+    fn check(&self, symbol: &str, connected: Instant, now: Instant) -> Result<()> {
+        let since = self.latest.map_or(connected, |(_, time)| time);
+        ensure!(
+            now.duration_since(since) < DEPTH_SILENCE_LIMIT,
+            "Aster {symbol} depth has not advanced for {}s",
+            DEPTH_SILENCE_LIMIT.as_secs()
+        );
+        Ok(())
+    }
+}
+
 struct Market {
+    depth: DepthProgress,
     symbol: Arc<str>,
     book: Book,
     pending: bool,
@@ -153,6 +181,7 @@ pub async fn run_from_env() -> Result<()> {
         markets.insert(
             def.symbol.clone(),
             Market {
+                depth: DepthProgress::default(),
                 symbol: def.symbol.into(),
                 book: Book::default(),
                 pending: false,
@@ -224,7 +253,7 @@ async fn record(
     let mut snapshots = JoinSet::new();
     let mut tick = skip_interval(IMAGE_TICK);
     let mut heartbeat = skip_interval(HEARTBEAT_PERIOD);
-    let mut last_message = Instant::now();
+    let connected = Instant::now();
     loop {
         tokio::select! {
             _ = shutdown.recv() => return Ok(()),
@@ -255,12 +284,12 @@ async fn record(
                 }
             }
             message = ws.next() => {
-                last_message = Instant::now();
                 drain_ready_frames(&mut ws, &clock, message, "Aster", |text, received| {
                     let Frame { data } = serde_json::from_str(text).context("invalid Aster frame")?;
                     let market = markets
                         .get_mut(data.symbol())
                         .context("unknown Aster symbol")?;
+                    market.depth.observe(&data, Instant::now());
                     let was_seeded = market.book.seeded;
                     if let Some(row) = market.book.apply(data)? {
                         if market.book.seeded {
@@ -281,11 +310,11 @@ async fn record(
                     .context("failed to send Aster websocket ping")?;
             }
             _ = tick.tick() => {
-                ensure!(
-                    last_message.elapsed() < SOCKET_SILENCE_LIMIT,
-                    "Aster websocket silent for {}s",
-                    SOCKET_SILENCE_LIMIT.as_secs()
-                );
+                // Check all subscriptions before publishing any minute images.
+                let tick_time = Instant::now();
+                for market in markets.values() {
+                    market.depth.check(&market.symbol, connected, tick_time)?;
+                }
                 let now = now_timestamp_ns()?;
                 for market in markets.values_mut() {
                     market.maybe_spawn_snapshot(&mut snapshots, http, depth_url);
@@ -301,5 +330,40 @@ async fn record(
             }
         }
         recorder_output::flush_all(markets, |m| (&mut m.live, &mut m.writer))?;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_advancing_depth_keeps_each_subscription_alive() {
+        let connected = Instant::now();
+        let deadline = connected + DEPTH_SILENCE_LIMIT;
+        let mut btc = DepthProgress::default();
+        let mut eth = DepthProgress::default();
+        let trade: Frame = serde_json::from_str(
+            r#"{"data":{"e":"trade","s":"BTCUSDT","E":1,"T":1,"t":1,"p":"100","q":"1","m":true}}"#,
+        )
+        .unwrap();
+        let depth: Frame = serde_json::from_str(
+            r#"{"data":{"e":"depthUpdate","s":"ETHUSDT","E":1,"T":1,"U":9,"u":10,"pu":8,"b":[],"a":[]}}"#,
+        ).unwrap();
+        let later = connected + Duration::from_secs(10);
+        btc.observe(&trade.data, later);
+        eth.observe(&depth.data, later);
+        assert!(btc.check("BTCUSDT", connected, later).is_ok());
+        assert!(btc.check("BTCUSDT", connected, deadline).is_err());
+        assert!(eth.check("ETHUSDT", connected, deadline).is_ok());
+
+        eth.observe(&depth.data, deadline);
+        let expires = later + DEPTH_SILENCE_LIMIT;
+        assert!(eth.check("ETHUSDT", connected, expires).is_err());
+        let next: Frame = serde_json::from_str(
+            r#"{"data":{"e":"depthUpdate","s":"ETHUSDT","E":2,"T":2,"U":11,"u":11,"pu":10,"b":[],"a":[]}}"#,
+        ).unwrap();
+        eth.observe(&next.data, expires);
+        assert!(eth.check("ETHUSDT", connected, expires).is_ok());
     }
 }

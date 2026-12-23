@@ -267,9 +267,7 @@ impl Book {
                     }
                 }
                 self.last_trade = Some(t);
-                if !self.seeded {
-                    return Ok(None);
-                }
+                // Trade IDs are independent of depth. A print never seeds the book.
                 Ok(Some(Row {
                     payload: LevelPayload::Trade {
                         side: if m { Side::Sell } else { Side::Buy },
@@ -463,13 +461,17 @@ mod tests {
     }
 
     #[test]
-    fn seeds_from_bridging_snapshot_and_drops_pre_seed_trades() {
+    fn seeds_from_bridging_snapshot_and_preserves_pre_seed_trades() {
         let mut book = Book::default();
         assert!(
             book.apply(depth(8, 9, 7, vec![["100", "2"]], vec![]))
                 .unwrap()
                 .is_none()
         );
+        let print = book.apply(trade(1, true)).unwrap().unwrap();
+        assert!(matches!(print.payload, LevelPayload::Trade { .. }));
+        assert!(!book.seeded);
+        assert!(book.needs_snapshot());
         assert!(book.apply(trade(1, true)).unwrap().is_none());
         book.snapshot(snap(9, &[("100", "1")], &[("102", "5")]))
             .unwrap();
@@ -532,6 +534,10 @@ mod tests {
             }
             _ => panic!("expected empty Snapshot invalidation"),
         }
+        let print = book.apply(trade(42, false)).unwrap().unwrap();
+        assert!(matches!(print.payload, LevelPayload::Trade { .. }));
+        assert!(!book.seeded);
+        assert!(book.needs_snapshot());
         // Reseed cleanly.
         book.snapshot(snap(13, &[("100", "4")], &[("102", "5")]))
             .unwrap();
@@ -541,6 +547,7 @@ mod tests {
             .expect("reseeded snapshot");
         assert!(book.seeded);
         assert!(matches!(reseeded.payload, LevelPayload::Snapshot { .. }));
+        assert!(book.apply(trade(42, false)).unwrap().is_none());
     }
 
     #[test]
@@ -775,13 +782,15 @@ mod tests {
             .unwrap()
             .unwrap(); // gap -> empty Snapshot invalidation
 
-        let rows = [(t0, r0), (t1, r1), (t2, r2), (t3, r3), (t4, r4)];
+        let t5 = t4 + 100_000_000;
+        let r5 = book.apply(trade(43, false)).unwrap().unwrap();
+        let rows = [(t0, r0), (t1, r1), (t2, r2), (t3, r3), (t4, r4), (t5, r5)];
         let live_counts: Vec<usize> = rows
             .iter()
             .map(|(_, r)| r.payload.live_updates(ArchivedTradeSide::Aggressor).len())
             .collect();
 
-        let path = dir.join(format!("{t0}_{}.avro", t4 + 1));
+        let path = dir.join(format!("{t0}_{}.avro", t5 + 1));
         {
             let file = std::fs::File::create(&path).unwrap();
             let mut writer = Writer::new(&schema, file);
@@ -803,10 +812,15 @@ mod tests {
         let reader = HistoricalMarketDataReader::new(Some(tmp.clone())).unwrap();
         let instrument = InstrumentId::from("ASTER.BTCUSDTP");
         let packets = reader
-            .load_packets(&instrument, t0 as u64, (t4 + 1) as u64)
+            .load_packets(&instrument, t0 as u64, (t5 + 1) as u64)
             .unwrap();
         let _ = std::fs::remove_dir_all(&tmp);
-        assert_eq!(packets.len(), 5);
+        assert_eq!(packets.len(), 6);
+        assert!(matches!(
+            &packets[5].updates()[0].payload,
+            MarketDataUpdatePayload::PublicTrade(PublicTradeUpdate::TradeUpdate(t))
+                if t.side == Side::Buy && t.size == 2.5
+        ));
         for (i, pkt) in packets.iter().enumerate() {
             assert_eq!(pkt.updates().len(), live_counts[i]);
         }
