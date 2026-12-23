@@ -97,6 +97,15 @@ pub(crate) enum FeedAgeChange {
     },
 }
 
+// These feeds publish independent trades and incremental depth. Only depth
+// establishes book freshness, and only a full image repairs a missed level.
+fn independent_depth(instrument: &InstrumentId) -> bool {
+    matches!(
+        SourceExchange::from_instrument(instrument),
+        SourceExchange::Kalshi | SourceExchange::Aster
+    )
+}
+
 /// Mark the packet's feed stale or fresh by how old its data is on arrival:
 /// wall clock minus the time the data describes. That is the recorder's
 /// receive time, the packet's timestamp, for off-chain venues, and the
@@ -109,6 +118,9 @@ pub(crate) fn update_feed_age(
     policy: &FeedAgePolicy,
 ) -> Option<FeedAgeChange> {
     let instrument = packet.instrument().clone();
+    if independent_depth(&instrument) && !packet.updates_book_for(&instrument) {
+        return None;
+    }
     let block_ns = envelope
         .filter(|_| SourceExchange::from_instrument(&instrument).is_onchain())
         .and_then(|meta| meta.event_ts_ns);
@@ -255,12 +267,10 @@ impl FeedSequences {
         tracked.last_sequence = sequence;
         let feed = market_data.feeds.get(instrument)?;
         if missing == 0 {
-            // A missed Kalshi deletion can be at any price. Once valid, the
+            // A missed deletion can be at any price. Once valid, the
             // feed skips minute images, so keep accepting them until a full
             // book has repaired the gap.
-            tracked.recovery = if tracked.awaiting_book
-                && SourceExchange::from_instrument(instrument) == SourceExchange::Kalshi
-            {
+            tracked.recovery = if tracked.awaiting_book && independent_depth(instrument) {
                 BookRecovery::SnapshotOnly
             } else {
                 BookRecovery::AnyBookUpdate
@@ -531,10 +541,17 @@ impl FeedSilence {
         now_ns: u64,
     ) {
         let instrument = &envelope.meta.instrument;
-        if envelope
-            .packet
-            .as_ref()
-            .is_some_and(|packet| is_unexpected_snapshot(packet, market_data))
+        // A trade arriving before a delayed image must not advance the
+        // watermark and cause the image to bypass its age check.
+        if (independent_depth(instrument)
+            && !envelope
+                .packet
+                .as_ref()
+                .is_some_and(|p| p.updates_book_for(instrument)))
+            || envelope
+                .packet
+                .as_ref()
+                .is_some_and(|packet| is_unexpected_snapshot(packet, market_data))
         {
             if let Some(feed) = self.feeds.get_mut(instrument) {
                 feed.last_packet_order = PacketTimeOrder::New;

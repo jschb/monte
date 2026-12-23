@@ -432,8 +432,8 @@ fn scalar_only_gap_hold_expires_on_timer_while_mixed_feed_waits_for_book() {
 }
 
 #[test]
-fn kalshi_gap_waits_for_a_full_book_before_releasing_the_hold() {
-    for symbol in ["KALSHI.TEST", "KALSHI.PERP.XRPUSDP"] {
+fn incremental_depth_gap_waits_for_a_full_book_before_releasing_the_hold() {
+    for symbol in ["ASTER.BTCUSDTP", "KALSHI.TEST", "KALSHI.PERP.XRPUSDP"] {
         let id = InstrumentId::from(symbol);
         let mut md = MarketDataEngine::from_signal_configs(
             &[],
@@ -928,4 +928,79 @@ fn kraken_futures_restart_gap_outlives_the_timer_until_a_snapshot() {
     );
     health.release_expired_holds(&mut md, ts);
     assert!(md.feed_is_valid(&id));
+}
+
+#[test]
+fn trades_cannot_refresh_silent_depth_or_mask_an_old_join_image() {
+    for symbol in ["ASTER.BTCUSDTP", "KALSHI.TEST"] {
+        let id = InstrumentId::from(symbol);
+        let setup = || {
+            (
+                MarketDataEngine::from_signal_configs(
+                    &[],
+                    [id.clone()],
+                    &SignalRegistry::with_builtins(),
+                )
+                .unwrap(),
+                LiveFeedHealth::new(Default::default(), &BTreeMap::new(), 10 * SECOND),
+            )
+        };
+        let trade = |ts| {
+            MarketDataPacket::trade_update(
+                id.clone(),
+                monte_feed::TradeUpdate::new(ts, monte_core::Side::Buy, 0.60, 1.0),
+            )
+        };
+        let (mut md, mut h) = setup();
+        deliver_envelope(
+            &mut h,
+            &mut md,
+            make_meta(symbol, SECOND, 0, "s"),
+            Some(snapshot_packet(symbol, SECOND, 0.50, 0.60)),
+            SECOND,
+        );
+        deliver_envelope(
+            &mut h,
+            &mut md,
+            make_meta(symbol, 25 * SECOND, 1, "s"),
+            Some(trade(25 * SECOND)),
+            25 * SECOND,
+        );
+        h.hold_silent_feeds(&mut md, 32 * SECOND);
+        assert!(md.feed_is_stale(&id));
+        deliver_envelope(
+            &mut h,
+            &mut md,
+            make_meta(symbol, 33 * SECOND, 2, "s"),
+            Some(trade(33 * SECOND)),
+            33 * SECOND,
+        );
+        assert!(md.feed_is_stale(&id));
+        deliver_envelope(
+            &mut h,
+            &mut md,
+            make_meta(symbol, 34 * SECOND, 3, "s"),
+            Some(snapshot_packet(symbol, 34 * SECOND, 0.50, 0.60)),
+            34 * SECOND,
+        );
+        assert!(md.feed_is_valid(&id));
+        let (mut md, mut h) = setup();
+        deliver_envelope(
+            &mut h,
+            &mut md,
+            make_meta(symbol, 59 * SECOND, 101, "s"),
+            Some(trade(59 * SECOND)),
+            59 * SECOND,
+        );
+        assert!(!md.feed_is_valid(&id));
+        deliver_envelope(
+            &mut h,
+            &mut md,
+            make_meta(symbol, SECOND, 102, "s"),
+            Some(recorder_snapshot_packet(symbol, SECOND, 0.50, 0.60)),
+            60 * SECOND,
+        );
+        assert!(md.feed_is_stale(&id));
+        assert!(!md.feed_is_valid(&id));
+    }
 }
