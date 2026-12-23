@@ -984,6 +984,31 @@ fn trades_cannot_refresh_silent_depth_or_mask_an_old_join_image() {
             34 * SECOND,
         );
         assert!(md.feed_is_valid(&id));
+        // A subscriber joining mid-session may see only trades before
+        // the publisher disappears. The first trade starts the timer.
+        let (mut md, mut h) = setup();
+        for (seq, ts) in [(101, SECOND), (102, 25 * SECOND)] {
+            deliver_envelope(
+                &mut h,
+                &mut md,
+                make_meta(symbol, ts, seq, "s"),
+                Some(trade(ts)),
+                ts,
+            );
+            assert_eq!(h.next_silence_check_ns(), Some(31 * SECOND + 1));
+            assert!(!md.feed_is_stale(&id));
+        }
+        h.hold_silent_feeds(&mut md, 32 * SECOND);
+        assert!(md.feed_is_stale(&id));
+        deliver_envelope(
+            &mut h,
+            &mut md,
+            make_meta(symbol, 33 * SECOND, 103, "s"),
+            Some(snapshot_packet(symbol, 33 * SECOND, 0.50, 0.60)),
+            33 * SECOND,
+        );
+        assert!(md.feed_is_valid(&id));
+
         let (mut md, mut h) = setup();
         deliver_envelope(
             &mut h,

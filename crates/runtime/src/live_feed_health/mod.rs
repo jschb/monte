@@ -541,17 +541,18 @@ impl FeedSilence {
         now_ns: u64,
     ) {
         let instrument = &envelope.meta.instrument;
-        // A trade arriving before a delayed image must not advance the
-        // watermark and cause the image to bypass its age check.
-        if (independent_depth(instrument)
+        // First contact starts the silence timer even for a trade-only
+        // subscriber. Only depth may reset it or advance the watermark
+        // used to check a delayed image's age.
+        let without_depth = independent_depth(instrument)
             && !envelope
                 .packet
                 .as_ref()
-                .is_some_and(|p| p.updates_book_for(instrument)))
-            || envelope
-                .packet
-                .as_ref()
-                .is_some_and(|packet| is_unexpected_snapshot(packet, market_data))
+                .is_some_and(|p| p.updates_book_for(instrument));
+        if envelope
+            .packet
+            .as_ref()
+            .is_some_and(|packet| is_unexpected_snapshot(packet, market_data))
         {
             if let Some(feed) = self.feeds.get_mut(instrument) {
                 feed.last_packet_order = PacketTimeOrder::New;
@@ -562,9 +563,13 @@ impl FeedSilence {
         let packet_ts_ns = envelope
             .packet
             .as_ref()
-            .filter(|_| !SourceExchange::from_instrument(instrument).is_onchain())
+            .filter(|_| !without_depth && !SourceExchange::from_instrument(instrument).is_onchain())
             .map(MarketDataPacket::timestamp);
         if let Some(feed) = self.feeds.get_mut(instrument) {
+            if without_depth {
+                feed.last_packet_order = PacketTimeOrder::New;
+                return;
+            }
             if feed.session.as_deref() != session {
                 feed.session = session.map(str::to_owned);
                 feed.last_packet_ts_ns = None;
