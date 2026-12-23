@@ -361,6 +361,7 @@ def validate_deployment(
         seen_units.add(service.unit_name)
 
         venue = {
+            "aster_recorder": "ASTER",
             "pendle_lob_recorder": "PENDLELOB",
             "kraken_futures_recorder": "KRAKEN",
         }.get(service.binary)
