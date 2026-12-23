@@ -1,6 +1,9 @@
 //! Aster USD-M perpetual depth and per-fill trades recorder.
 
 mod book;
+mod snapshot_budget;
+
+use snapshot_budget::SnapshotBudget;
 #[cfg(test)]
 mod session_tests;
 use book::{Book, Event, LIMIT_STR, Row, Snapshot};
@@ -191,16 +194,10 @@ impl Market {
     fn maybe_spawn_snapshot(
         &mut self,
         snapshots: &mut JoinSet<(Arc<str>, Result<Snapshot>)>,
-        http: &reqwest::Client,
-        depth_url: &str,
+        client: &SnapshotClient,
     ) -> Result<()> {
         if let Some(failures) = self.requests.begin(&self.book, &self.symbol)? {
-            snapshots.spawn(fetch(
-                http.clone(),
-                depth_url.to_owned(),
-                self.symbol.clone(),
-                failures,
-            ));
+            snapshots.spawn(fetch(client.clone(), self.symbol.clone(), failures));
         }
         Ok(())
     }
@@ -301,9 +298,15 @@ pub async fn run_from_env() -> Result<()> {
     result.and(invalidate).and(flush).and(close)
 }
 
-async fn fetch(
+#[derive(Clone)]
+struct SnapshotClient {
     http: reqwest::Client,
     url: String,
+    budget: Arc<SnapshotBudget>,
+}
+
+async fn fetch(
+    client: SnapshotClient,
     symbol: Arc<str>,
     failures: u32,
 ) -> (Arc<str>, Result<Snapshot>) {
@@ -312,12 +315,15 @@ async fn fetch(
         tokio::time::sleep(Duration::from_secs(secs)).await;
     }
     let result = async {
-        let response = http
-            .get(&url)
+        client.budget.acquire().await;
+        let response = client
+            .http
+            .get(&client.url)
             .query(&[("symbol", symbol.as_ref()), ("limit", LIMIT_STR)])
             .send()
-            .await?
-            .error_for_status()?;
+            .await?;
+        client.budget.observe(&response).await;
+        let response = response.error_for_status()?;
         Ok(response.json().await?)
     }
     .await;
@@ -336,6 +342,11 @@ async fn record(
         _ = shutdown.recv() => return Ok(()),
         _ = sleep_until(stop.unwrap_or_else(Instant::now)), if stop.is_some() => return Ok(()),
         result = tokio::time::timeout(Duration::from_secs(15), connect_websocket(url)) => result??,
+    };
+    let client = SnapshotClient {
+        http: http.clone(),
+        url: depth_url.to_owned(),
+        budget: Arc::default(),
     };
     let mut snapshots = JoinSet::new();
     let mut tick = skip_interval(IMAGE_TICK);
@@ -358,7 +369,7 @@ async fn record(
                 if let Err(err) = applied {
                     eprintln!("Aster {symbol} snapshot failed: {err:#}");
                 }
-                market.maybe_spawn_snapshot(&mut snapshots, http, depth_url)?;
+                market.maybe_spawn_snapshot(&mut snapshots, &client)?;
             }
             message = ws.next() => {
                 drain_ready_frames(&mut ws, &clock, message, "Aster", |text, received| {
@@ -375,7 +386,7 @@ async fn record(
                         }
                         market.emit(row, received)?;
                     }
-                    market.maybe_spawn_snapshot(&mut snapshots, http, depth_url)?;
+                    market.maybe_spawn_snapshot(&mut snapshots, &client)?;
                     Ok(())
                 }).await?;
             }
@@ -392,7 +403,7 @@ async fn record(
                 }
                 let now = now_timestamp_ns()?;
                 for market in markets.values_mut() {
-                    market.maybe_spawn_snapshot(&mut snapshots, http, depth_url)?;
+                    market.maybe_spawn_snapshot(&mut snapshots, &client)?;
                     if periodic_images_enabled() && now >= market.next_image && market.book.seeded {
                         market.emit(market.book.image(), now)?;
                         market.next_image = next_image_ns(now);

@@ -318,7 +318,11 @@ impl Book {
                         });
                     }
                 }
-                if self.sync.linked() && self.sync.last_update_id() == Some(u) {
+                // A replay of the bridge would fail the next pu check. The
+                // REST id alone is not a diff and must still be bridged.
+                if self.sync.last_buffered_update_id() == Some(u)
+                    || (self.sync.linked() && self.sync.last_update_id() == Some(u))
+                {
                     return Ok(None);
                 }
                 let outcome = self.sync.handle_diff(DepthDiff {
@@ -625,6 +629,26 @@ mod tests {
         assert!(book.seeded);
         assert!(matches!(reseeded.payload, LevelPayload::Snapshot { .. }));
         assert!(book.apply(trade(42, false)).unwrap().is_none());
+    }
+
+    #[test]
+    fn repeated_bridge_while_waiting_for_rest_seeds_once() {
+        for mut book in [Book::default(), seeded_book()] {
+            for _ in 0..2 {
+                book.apply(depth(12, 13, 11, vec![["100", "4"]], vec![]))
+                    .unwrap();
+            }
+            assert!(book.needs_snapshot());
+            book.snapshot(snap(13, &[("100", "4")], &[("102", "5")]))
+                .unwrap();
+            let row = book
+                .apply(depth(14, 15, 13, vec![["100", "5"]], vec![]))
+                .unwrap()
+                .unwrap();
+            assert!(matches!(row.payload, LevelPayload::Snapshot { .. }));
+            assert!(book.seeded);
+            assert!(!book.needs_snapshot());
+        }
     }
 
     #[test]
