@@ -6918,3 +6918,44 @@ fn check_shared_level_book(pair: &str) {
         }
     }
 }
+
+#[test]
+fn split_print_prior_fills_debt_preserves_same_price_fifo_for_late_joiner() {
+    let mut sim = level_simulator(COINBASE);
+    level_changes(
+        &mut sim,
+        MS,
+        &[
+            (Side::Buy, 99., 10.),
+            (Side::Buy, 100., 10.),
+            (Side::Sell, 102., 100.),
+        ],
+    );
+    sim.submit_order(2 * MS, GenericOrder::new("o1_better", Side::Buy, 101., 10.))
+        .unwrap();
+    sim.submit_order(
+        2 * MS,
+        GenericOrder::new("o2_earlier", Side::Buy, 100., 10.),
+    )
+    .unwrap();
+    level_changes(&mut sim, 3 * MS, &[(Side::Buy, 100., 0.)]);
+    sim.submit_order(4 * MS, GenericOrder::new("o3_later", Side::Buy, 100., 10.))
+        .unwrap();
+    level_trade(&mut sim, 5 * MS, Side::Sell, 100., 20.);
+
+    let fills = filled_quantities(&sim.poll_events());
+    let o2: f64 = fills
+        .iter()
+        .filter(|(id, _)| id == "o2_earlier")
+        .map(|(_, q)| *q)
+        .sum();
+    let o3: f64 = fills
+        .iter()
+        .filter(|(id, _)| id == "o3_later")
+        .map(|(_, q)| *q)
+        .sum();
+    assert!(
+        o3 <= 1e-9 || o2 >= 10.0 - 1e-9,
+        "later same-price order o3_later must not leapfrog unfilled o2_earlier: {fills:?}"
+    );
+}

@@ -414,6 +414,7 @@ impl OrderBookExchangeSimulator {
             let part = if cutoff.is_some() { shown } else { remaining };
             let mut filled =
                 self.fill_through_levels(timestamp, resting_side, price, part, cutoff, batch);
+            let mut max_prior_fills = 0.0_f64;
             for (sequence, id, prior_fills, limit_price) in &mut at_price {
                 if cutoff.is_some_and(|limit| *sequence >= limit) {
                     continue;
@@ -441,8 +442,13 @@ impl OrderBookExchangeSimulator {
                 let reached = position.on_trade(part, shown, timestamp, book_lead_ns, batch);
                 // Queue depth counts only real orders. If earlier fills of
                 // ours exceed the volume reaching this order, deduct the
-                // difference from later parts of this same print.
-                let available = reached.min(part) - (*prior_fills + filled);
+                // difference from later parts of this same print. Carry the
+                // highest prior-fill debt forward across same-price orders in
+                // priority order so a later joiner cannot leapfrog an earlier
+                // order that absorbed prior fills in an earlier cutoff.
+                let effective_prior = f64::max(*prior_fills, max_prior_fills);
+                max_prior_fills = effective_prior;
+                let available = reached.min(part) - (effective_prior + filled);
                 *prior_fills = (-available).max(0.0);
                 let fill_price = match self.queue_model {
                     QueueModel::PendleLob(_) => order_price,
