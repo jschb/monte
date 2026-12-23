@@ -9,8 +9,8 @@
 - **A drop no trade explains is a cancel,** split between ahead of and behind
   our order according to `level_queue_model` (default `"power"` with share
   ahead `(ahead / level) ^ level_cancel_ahead_exponent`, default exponent 2;
-  also `"risk_averse"` and `"symmetric_power"`). A drop the size of an order
-  that joined behind ours is that order leaving again, from behind.
+  or `"risk_averse"`). A drop the size of an order that joined behind ours is
+  that order leaving again, from behind.
 - **A book message showing the other side through a resting order of ours
   fills it,** at its own price, from only what those levels hold. A crossed
   book message fills nothing, and on Lighter neither does one crossing an
@@ -113,14 +113,6 @@ The share of an unexplained cancel allocated ahead of our order is selected by
 - **`"risk_averse"`:** conservative allocation (`share = 0`). Cancels come
   strictly from behind first; `ahead` shrinks only when the remaining displayed
   quantity drops below `ahead`. Does not accept `level_cancel_ahead_exponent`.
-- **`"symmetric_power"`:** `ahead^k / (ahead^k + behind^k)`, evaluated in a
-  scale-invariant ratio form with `k = level_cancel_ahead_exponent` (default 2).
-  Symmetric around the queue midpoint (`0.5` when `ahead == behind`), matching
-  uniform allocation at `k = 1`. Note that for `k > 1`, because the slope at
-  the midpoint is `k > 1`, a single large cancel (`canceled / level > 1 / k`)
-  can advance a later resting order's estimate ahead of an earlier order's
-  estimate at the same price; `"power"` (`k >= 1`) and `"risk_averse"` preserve
-  FIFO ordering.
 - **Bounded by the queue:** for every model, the quantity canceled ahead is
   clamped to `[max(0, canceled - behind), min(canceled, ahead)]`: no more than
   was ahead, and at least whatever exceeded the quantity behind. A cancel with

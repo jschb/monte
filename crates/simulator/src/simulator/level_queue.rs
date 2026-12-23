@@ -265,47 +265,17 @@ pub(super) fn cancel_share_ahead(ahead_share: f64, exponent: f64) -> f64 {
     libm::pow(ahead_share.clamp(0.0, 1.0), exponent)
 }
 
-/// Symmetric power share: `ahead^exponent / (ahead^exponent + behind^exponent)`,
-/// evaluated via the dimensionless ratio `min(ahead, behind) / max(ahead, behind)`
-/// to preserve scale invariance and avoid overflow or underflow.
-pub(super) fn symmetric_power_cancel_share_ahead(ahead: f64, behind: f64, exponent: f64) -> f64 {
-    if !(ahead > 0.0) {
-        return 0.0;
-    }
-    if !(behind > 0.0) {
-        return 1.0;
-    }
-    if !ahead.is_finite() || !behind.is_finite() {
-        return match (ahead.is_finite(), behind.is_finite()) {
-            (false, true) => 1.0,
-            (true, false) => 0.0,
-            _ => 0.5,
-        };
-    }
-    if ahead <= behind {
-        let r = libm::pow(ahead / behind, exponent);
-        r / (1.0 + r)
-    } else {
-        let r = libm::pow(behind / ahead, exponent);
-        1.0 / (1.0 + r)
-    }
-}
-
 /// The share of an unexplained cancellation attributed ahead of our resting
 /// order under `model`.
 pub(super) fn cancel_share_ahead_for_model(
     model: LevelQueueModel,
     ahead: f64,
-    behind: f64,
     level_quantity: f64,
     exponent: f64,
 ) -> f64 {
     match model {
         LevelQueueModel::Power => cancel_share_ahead(ahead / level_quantity, exponent),
         LevelQueueModel::RiskAverse => 0.0,
-        LevelQueueModel::SymmetricPower => {
-            symmetric_power_cancel_share_ahead(ahead, behind, exponent)
-        }
     }
 }
 
@@ -461,10 +431,11 @@ impl LevelQueuePosition {
     /// The level now shows `quantity`. A drop the trades since did not
     /// explain was canceled. One the size of an order that joined behind us
     /// is that order leaving again, from behind. Otherwise
-    /// `cancel_share_ahead` of it was ahead of us, within what the queue
-    /// allows: no more than was ahead, and at least what was more than the
-    /// quantity behind. A rise is orders joining behind us. Where the book
-    /// can lead its trades, group nearby drops for `on_trade`.
+    /// `cancel_share_ahead_for_model` determines how much of it was ahead of
+    /// us, within what the queue allows: no more than was ahead, and at least
+    /// what was more than the quantity behind. A rise is orders joining behind
+    /// us. Where the book can lead its trades, group nearby drops for
+    /// `on_trade`.
     pub(super) fn on_level(
         &mut self,
         quantity: f64,
@@ -488,8 +459,7 @@ impl LevelQueuePosition {
         if canceled > QTY_EPSILON {
             if !joins_behind.take_match(canceled) {
                 let behind = (level_quantity - ahead).max(0.0);
-                let share =
-                    cancel_share_ahead_for_model(model, ahead, behind, level_quantity, exponent);
+                let share = cancel_share_ahead_for_model(model, ahead, level_quantity, exponent);
                 let most = canceled.min(ahead);
                 // `canceled - behind` is `ahead - quantity`, which rounding can
                 // put a hair above `ahead`.
@@ -1939,71 +1909,23 @@ mod tests {
     }
 
     #[test]
-    fn symmetric_power_model_properties_and_numerical_stability() {
-        // Exact analytical values for k = 2:
-        // ahead=10, behind=90 -> 100 / (100 + 8100) = 1 / 82
-        let s_front = symmetric_power_cancel_share_ahead(10.0, 90.0, 2.0);
-        assert!((s_front - 1.0 / 82.0).abs() < 1e-12);
-        // ahead=50, behind=50 -> 0.5 for any k > 0
-        for k in [0.25, 1.0, 2.0, 5.0, 100.0] {
-            assert!((symmetric_power_cancel_share_ahead(50.0, 50.0, k) - 0.5).abs() < 1e-12);
+    fn risk_averse_preserves_multi_order_fifo_across_cancels_and_joins() {
+        // Two resting orders at the same price with different join histories:
+        // RiskAverse always satisfies ahead_1 <= ahead_2 even across JoinsBehind
+        // 1%-tolerance matches and arbitrary cancel sizes.
+        let mut o1 = LevelQueuePosition::joining(Some(40.0));
+        o1.on_level(60.0, LevelQueueModel::RiskAverse, EXPONENT, None);
+        let mut o2 = LevelQueuePosition::joining(Some(60.0));
+        for (ts, qty) in [(2, 100.0), (3, 30.0), (4, 80.0), (5, 25.0), (6, 0.0)] {
+            o1.on_level(qty, LevelQueueModel::RiskAverse, EXPONENT, None);
+            o2.on_level(qty, LevelQueueModel::RiskAverse, EXPONENT, None);
+            assert!(
+                o1.ahead().unwrap() <= o2.ahead().unwrap() + 1e-12,
+                "ts={ts} qty={qty} o1={:?} o2={:?}",
+                o1.ahead(),
+                o2.ahead()
+            );
         }
-        // Symmetry: p(A, B) + p(B, A) == 1
-        for (a, b, k) in [(1.0, 9.0, 2.0), (3.7, 1.2, 3.5), (1e-8, 3e-8, 5.0)] {
-            let sum = symmetric_power_cancel_share_ahead(a, b, k)
-                + symmetric_power_cancel_share_ahead(b, a, k);
-            assert!((sum - 1.0).abs() < 1e-12, "a={a} b={b} k={k} sum={sum}");
-        }
-        // k = 1 matches linear Power(1)
-        for (a, b) in [(10.0, 90.0), (37.0, 63.0), (80.0, 20.0)] {
-            let sym = symmetric_power_cancel_share_ahead(a, b, 1.0);
-            let lin = cancel_share_ahead(a / (a + b), 1.0);
-            assert!((sym - lin).abs() < 1e-12);
-        }
-        // Scale invariance across 400 orders of magnitude and extreme exponents (no NaN/Inf).
-        for scale in [1e-200, 1e-9, 1.0, 1e9, 1e200] {
-            let s = symmetric_power_cancel_share_ahead(1.0 * scale, 3.0 * scale, 2.0);
-            assert!((s - 0.1).abs() < 1e-12, "scale={scale} s={s}");
-        }
-        for k in [1e-9, 1e6] {
-            let s1 = symmetric_power_cancel_share_ahead(10.0, 20.0, k);
-            let s2 = symmetric_power_cancel_share_ahead(20.0, 10.0, k);
-            assert!(s1.is_finite() && (0.0..=1.0).contains(&s1));
-            assert!(s2.is_finite() && (0.0..=1.0).contains(&s2));
-        }
-        // Boundary and NaN/Inf safety.
-        assert_eq!(symmetric_power_cancel_share_ahead(0.0, 10.0, 2.0), 0.0);
-        assert_eq!(symmetric_power_cancel_share_ahead(10.0, 0.0, 2.0), 1.0);
-        assert_eq!(symmetric_power_cancel_share_ahead(0.0, 0.0, 2.0), 0.0);
-        assert_eq!(symmetric_power_cancel_share_ahead(f64::NAN, 10.0, 2.0), 0.0);
-        assert_eq!(symmetric_power_cancel_share_ahead(10.0, f64::NAN, 2.0), 1.0);
-        assert_eq!(
-            symmetric_power_cancel_share_ahead(f64::INFINITY, f64::INFINITY, 2.0),
-            0.5
-        );
-
-        // Book-lead reconciliation under SymmetricPower(2):
-        // ahead=40, behind=60 (level=100) -> share = 1600 / (1600 + 3600) = 4/13.
-        // Drop of 20 provisionally deducts 80/13 ahead; matching trade of 20 restores
-        // it and consumes 20 from the front -> ahead = 20.0.
-        let mut leading = in_view(40.0, 100.0);
-        let mut book = LevelBook::new(LEADING_IMAGES);
-        let key = LevelKey::new(Side::Buy, 100.0);
-        book.apply_image(&bid_image(0, 100.0));
-        book.apply_image(&bid_image(NS_PER_MS, 80.0));
-        leading.on_level(
-            80.0,
-            LevelQueueModel::SymmetricPower,
-            EXPONENT,
-            book.pending_drop(key, None, NS_PER_MS),
-        );
-        let expected_provisional = 40.0 - 20.0 * (4.0 / 13.0);
-        assert!((leading.ahead().unwrap() - expected_provisional).abs() < 1e-12);
-        let (shown, matched) = book.take_shown_drop(2 * NS_PER_MS, key, 20.0, None);
-        assert_eq!(shown, 20.0);
-        let reached = leading.on_trade(shown, Some(matched.unwrap()));
-        assert_eq!(reached, 0.0);
-        assert!((leading.ahead().unwrap() - 20.0).abs() < 1e-12);
     }
 
     #[test]
@@ -2030,10 +1952,6 @@ mod tests {
             (LevelQueueModel::Power, 2.0),
             (LevelQueueModel::Power, 5.0),
             (LevelQueueModel::RiskAverse, 2.0),
-            (LevelQueueModel::SymmetricPower, 0.5),
-            (LevelQueueModel::SymmetricPower, 1.0),
-            (LevelQueueModel::SymmetricPower, 2.0),
-            (LevelQueueModel::SymmetricPower, 5.0),
         ];
 
         for (model, exponent) in configs {

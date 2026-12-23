@@ -1613,7 +1613,7 @@ fn live_sim_config_accepts_level_queue_models_and_rejects_contradictions() {
             }"#,
         ),
     );
-    // Valid symmetric_power with explicit exponent.
+    // Valid explicit power with custom exponent.
     let _runtime = build_sim_runtime(
         lighter_runtime_config_json(),
         Some(
@@ -1622,7 +1622,7 @@ fn live_sim_config_accepts_level_queue_models_and_rejects_contradictions() {
                     "instrument": "LIGHTER.ETHUSDCP",
                     "submit_latency_ms": 10,
                     "cancel_latency_ms": 10,
-                    "level_queue_model": "symmetric_power",
+                    "level_queue_model": "power",
                     "level_cancel_ahead_exponent": 3.0
                 }]
             }"#,

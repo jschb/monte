@@ -658,7 +658,6 @@ pub(crate) enum LevelQueueModelSpec {
     #[default]
     Power,
     RiskAverse,
-    SymmetricPower,
 }
 
 impl From<LevelQueueModelSpec> for monte_simulator::LevelQueueModel {
@@ -666,7 +665,6 @@ impl From<LevelQueueModelSpec> for monte_simulator::LevelQueueModel {
         match model {
             LevelQueueModelSpec::Power => Self::Power,
             LevelQueueModelSpec::RiskAverse => Self::RiskAverse,
-            LevelQueueModelSpec::SymmetricPower => Self::SymmetricPower,
         }
     }
 }
@@ -791,19 +789,19 @@ mod tests {
             monte_simulator::LevelQueueModel::RiskAverse
         );
 
-        let sym: SimulatorSpec = serde_json::from_value(serde_json::json!({
+        let power_explicit: SimulatorSpec = serde_json::from_value(serde_json::json!({
             "instrument": "BYBIT.BTCUSDTP",
             "submit_latency_ms": 0,
             "cancel_latency_ms": 0,
-            "level_queue_model": "symmetric_power",
+            "level_queue_model": "power",
             "level_cancel_ahead_exponent": 3.0
         }))
         .unwrap();
         assert_eq!(
-            sym.timing.level_queue_model,
-            monte_simulator::LevelQueueModel::SymmetricPower
+            power_explicit.timing.level_queue_model,
+            monte_simulator::LevelQueueModel::Power
         );
-        assert_eq!(sym.timing.level_cancel_ahead_exponent, 3.0);
+        assert_eq!(power_explicit.timing.level_cancel_ahead_exponent, 3.0);
 
         // Reject explicit exponent alongside risk_averse.
         let err = serde_json::from_value::<SimulatorSpec>(serde_json::json!({

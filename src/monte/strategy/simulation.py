@@ -29,11 +29,11 @@ class SimulatorConfig:
     # Reject old positional modify delays instead of shifting them into fill delta.
     _: KW_ONLY
     fill_delta_vs_md_ms: int = 0
-    # Level (L2) queue cancellation allocation model: "power" (default),
-    # "risk_averse", or "symmetric_power". None keeps the simulator default ("power").
-    level_queue_model: Literal["power", "risk_averse", "symmetric_power"] | None = None
-    # On a level venue, the exponent k used by "power" ((ahead / level) ** k)
-    # and "symmetric_power" (ahead**k / (ahead**k + behind**k)); None keeps 2.
+    # Level venue queue cancellation allocation model: "power" (default) or
+    # "risk_averse". None keeps the simulator default ("power").
+    level_queue_model: Literal["power", "risk_averse"] | None = None
+    # On a level venue, the exponent k used by "power" ((ahead / level) ** k);
+    # None keeps the simulator default (2).
     level_cancel_ahead_exponent: float | None = None
     # "receive" matches on the recorder's receive time, as the strategy runs.
     # "venue" matches on the venue's own time on each update: request
@@ -79,11 +79,10 @@ class SimulatorConfig:
         if self.level_queue_model is not None and self.level_queue_model not in (
             "power",
             "risk_averse",
-            "symmetric_power",
         ):
             raise ValueError(
                 f"{self.instrument}: unknown level_queue_model {self.level_queue_model!r}; "
-                "expected 'power', 'risk_averse', or 'symmetric_power'"
+                "expected 'power' or 'risk_averse'"
             )
         if self.level_cancel_ahead_exponent is not None:
             if (

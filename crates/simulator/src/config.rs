@@ -24,17 +24,6 @@ pub enum LevelQueueModel {
     /// advancing `ahead` only when the remaining displayed quantity drops
     /// below it. Does not use `level_cancel_ahead_exponent`.
     RiskAverse,
-    /// Symmetric power allocation: share ahead is
-    /// `ahead^k / (ahead^k + behind^k)`, evaluated in a scale-invariant ratio
-    /// form using `level_cancel_ahead_exponent` as `k`.
-    ///
-    /// Note: unlike [`Self::Power`] (`k >= 1`) and [`Self::RiskAverse`], which
-    /// provably preserve FIFO ordering between multiple resting orders at the
-    /// same price level, `SymmetricPower` with `k > 1` has slope `k > 1` at the
-    /// midpoint (`ahead == behind`), so a single large cancel (`C / L > 1 / k`)
-    /// can advance a later order's independent estimate ahead of an earlier
-    /// order's estimate.
-    SymmetricPower,
 }
 
 /// The clock a simulator matches on. See "Venue Time" in
@@ -134,9 +123,9 @@ pub struct OrderBookExchangeSimulatorConfig {
     /// behind a simulated resting order. Defaults to [`LevelQueueModel::Power`].
     pub level_queue_model: LevelQueueModel,
     /// On a level venue, the exponent `k` used by [`LevelQueueModel::Power`]
-    /// (`(ahead / level) ^ k`) and [`LevelQueueModel::SymmetricPower`]
-    /// (`ahead^k / (ahead^k + behind^k)`). 1 spreads cancels evenly through
-    /// the queue. See `docs/concepts/simulator-fill-model/level-venues.md`.
+    /// (`(ahead / level) ^ k`). 1 spreads cancels evenly through the queue;
+    /// above 1 puts them toward the back.
+    /// See `docs/concepts/simulator-fill-model/level-venues.md`.
     pub level_cancel_ahead_exponent: f64,
     /// The fees each fill pays.
     pub fees: FeeBps,

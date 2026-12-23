@@ -331,7 +331,7 @@ class StrategySimulationTests(unittest.TestCase):
                 "BYBIT.BTCUSDTP",
                 0,
                 0,
-                level_queue_model="symmetric_power",
+                level_queue_model="power",
                 level_cancel_ahead_exponent=3.0,
             ).to_dict(),
             {
@@ -339,7 +339,7 @@ class StrategySimulationTests(unittest.TestCase):
                 "submit_latency_to_md_ms": 0,
                 "cancel_latency_to_md_ms": 0,
                 "fill_delta_vs_md_ms": 0,
-                "level_queue_model": "symmetric_power",
+                "level_queue_model": "power",
                 "level_cancel_ahead_exponent": 3.0,
             },
         )
