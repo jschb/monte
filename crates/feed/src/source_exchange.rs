@@ -215,8 +215,7 @@ impl SourceExchange {
     /// but `MIN_RETAINED_LEVELS` never cuts it, so it does nothing there.
     pub fn caps_book_depth(&self) -> bool {
         match self {
-            Self::Aster
-            | Self::Atlas
+            Self::Atlas
             | Self::Based
             | Self::Binance
             | Self::Bitget
@@ -236,7 +235,10 @@ impl SourceExchange {
             | Self::Univ3
             | Self::Univ4
             | Self::Slipstream => true,
-            Self::AftermathPerps
+            // Aster consumers skip periodic images. A trimmed level can
+            // move back inside the cap without receiving another delta.
+            Self::Aster
+            | Self::AftermathPerps
             | Self::Hyperliquid
             | Self::Kalshi
             | Self::Kuru

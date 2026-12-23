@@ -1454,7 +1454,7 @@ mod tests {
         assert_eq!(aster, SourceExchange::Aster);
         assert!(!aster.is_onchain());
         assert!(!aster.is_order_by_order());
-        assert!(aster.caps_book_depth());
+        assert!(!aster.caps_book_depth());
         assert!(aster.feed_waits_for_a_snapshot());
         assert!(!aster.trades_lead_the_book());
         assert!(!aster.trades_lead_the_book_by_sequence());

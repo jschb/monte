@@ -1004,3 +1004,64 @@ fn trades_cannot_refresh_silent_depth_or_mask_an_old_join_image() {
         assert!(!md.feed_is_valid(&id));
     }
 }
+
+#[test]
+fn aster_keeps_unchanged_depth_when_the_midpoint_moves() {
+    let symbol = "ASTER.BTCUSDTP";
+    let id = InstrumentId::from(symbol);
+    let engine = || {
+        MarketDataEngine::from_signal_configs(&[], [id.clone()], &SignalRegistry::with_builtins())
+            .unwrap()
+    };
+    let image = |ts, start| {
+        BookSnapshot::new(
+            ts,
+            id.clone(),
+            (start..=20)
+                .map(|i| FeedBookLevel::aggregate(100.0 - f64::from(i) / 10., 1.))
+                .collect::<Vec<_>>(),
+            vec![FeedBookLevel::aggregate(100.1, 1.)],
+        )
+    };
+    let mut live = engine();
+    let mut replay = engine();
+    let mut health = LiveFeedHealth::new(Default::default(), &BTreeMap::new(), 10 * SECOND);
+    let mut send = |seq, update| {
+        let ts = (seq + 1) * SECOND;
+        deliver_envelope(
+            &mut health,
+            &mut live,
+            make_meta(symbol, ts, seq, "s"),
+            Some(MarketDataPacket::single(update)),
+            ts,
+        );
+    };
+    send(0, MarketDataUpdate::book_snapshot(image(SECOND, 0)));
+    // The unchanged 98 bid moves from 205 to 195 bps from the midpoint.
+    for (seq, price) in [(1, 100.), (2, 99.9)] {
+        send(
+            seq,
+            MarketDataUpdate::book_update(
+                symbol,
+                monte_feed::BookUpdate::new(
+                    (seq + 1) * SECOND,
+                    monte_core::Side::Buy,
+                    price,
+                    1.,
+                    0.,
+                ),
+            ),
+        );
+    }
+    send(
+        3,
+        MarketDataUpdate::recorder_book_snapshot(image(3 * SECOND, 2)),
+    );
+    replay.on_book_snapshot(image(4 * SECOND, 2));
+    for md in [&live, &replay] {
+        assert!(md.feed_is_valid(&id));
+        let bids = md.feeds.get(&id).unwrap().buy_book().levels();
+        assert_eq!(bids.len(), 19);
+        assert_eq!(bids.back().unwrap().price, 98.);
+    }
+}
