@@ -1,6 +1,7 @@
 from __future__ import annotations
 
-from dataclasses import KW_ONLY, dataclass, field
+from dataclasses import KW_ONLY, dataclass, field, fields
+import csv
 import json
 import os
 from pathlib import Path
@@ -17,6 +18,47 @@ from monte.market_data.venue_names import canonicalize_payload
 from .strategies import Strategy
 
 JsonObject = dict[str, Any]
+
+
+@dataclass(frozen=True)
+class LatencyTrace:
+    """Recorded order latency, to simulate in place of fixed values.
+
+    Each sample is ``(departure, latency)`` in integer nanoseconds, in time
+    order. A request departs when the strategy sends it and arrives when the
+    venue stamps it. A response departs when the venue stamps it and arrives
+    when the strategy receives it. Submit samples include any venue speed bump.
+    """
+
+    alo_submit: Sequence[tuple[int, int]] = ()
+    non_alo_submit: Sequence[tuple[int, int]] = ()
+    cancel: Sequence[tuple[int, int]] = ()
+    response: Sequence[tuple[int, int]] = ()
+
+    @classmethod
+    def from_csv(cls, path: Path) -> LatencyTrace:
+        """Read rows of ``leg,departure_ns,latency_ns``, in any order."""
+        legs: dict[str, list[tuple[int, int]]] = {item.name: [] for item in fields(cls)}
+        with open(path, newline="", encoding="utf-8") as file:
+            reader = csv.DictReader(file)
+            columns = ["leg", "departure_ns", "latency_ns"]
+            if reader.fieldnames != columns:
+                raise ValueError(f"{path}: columns must be {','.join(columns)}")
+            for row in reader:
+                if row["leg"] not in legs:
+                    raise ValueError(
+                        f"{path}:{reader.line_num}: leg must be one of {', '.join(legs)}, "
+                        f"not {row['leg']!r}"
+                    )
+                legs[row["leg"]].append((int(row["departure_ns"]), int(row["latency_ns"])))
+        return cls(**{leg: sorted(samples) for leg, samples in legs.items()})
+
+    def to_dict(self) -> JsonObject:
+        return {
+            item.name: [list(sample) for sample in getattr(self, item.name)]
+            for item in fields(self)
+            if getattr(self, item.name)
+        }
 
 
 @dataclass(frozen=True)
@@ -51,6 +93,9 @@ class SimulatorConfig:
     alo_submit_latency_ms: int | None = None
     non_alo_submit_latency_ms: int | None = None
     cancel_latency_ms: int | None = None
+    # Venue time only: recorded latency in place of the fixed values, which
+    # still time any leg without samples.
+    latency_trace: LatencyTrace | None = None
 
     def __post_init__(self) -> None:
         for action in ("submit", "cancel"):
@@ -96,6 +141,8 @@ class SimulatorConfig:
             payload["order_entry_mode"] = self.order_entry_mode
         if self.account_type is not None:
             payload["account_type"] = self.account_type
+        if self.latency_trace is not None:
+            payload["latency_trace"] = self.latency_trace.to_dict()
         return payload
 
 

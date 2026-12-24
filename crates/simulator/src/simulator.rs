@@ -6,6 +6,7 @@ mod traits;
 
 use crate::{
     config::{LighterAccountType, OrderBookExchangeSimulatorConfig},
+    latency_trace::{LatencyLeg, LatencyTrace},
     orders::{
         SimulatedCancelRequest, SimulatedExchangeOrder, SimulatedOrder, SimulatedReplaceRequest,
     },
@@ -33,6 +34,7 @@ use level_queue::{LevelBook, LevelFeed, QueueModel};
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
     ops::Bound,
+    sync::Arc,
 };
 
 #[derive(Clone, Debug)]
@@ -167,6 +169,8 @@ enum CrossedRealLiquidity {
 pub struct OrderBookExchangeSimulator {
     instrument: InstrumentId,
     config: OrderBookExchangeSimulatorConfig,
+    /// Recorded latency, in place of the config's for the legs it samples.
+    latency_trace: Option<Arc<LatencyTrace>>,
     /// What the instrument's venue does with modifies, from the venue
     /// capability table, so a simulated venue answers as the live one does.
     capabilities: VenueCapabilities,
@@ -244,6 +248,7 @@ impl OrderBookExchangeSimulator {
             pendle_amm: pendle_amm::PendleAmmState::default(),
             instrument,
             config,
+            latency_trace: None,
             next_request_sequence: 1,
             next_exchange_order_sequence: 1,
             next_order_sequence: 1,
@@ -266,6 +271,13 @@ impl OrderBookExchangeSimulator {
             order_log: Vec::new(),
             fill_log: Vec::new(),
         }
+    }
+
+    /// Replay recorded latency in place of the config's fixed values. Only on
+    /// venue time, whose stamps are what a request's latency was recorded to.
+    pub(crate) fn set_latency_trace(&mut self, trace: Arc<LatencyTrace>) {
+        assert_eq!(self.config.clock, crate::SimulatorClock::Venue);
+        self.latency_trace = Some(trace);
     }
 
     /// Whether the simulator can place an order of ours in this
@@ -335,20 +347,54 @@ impl OrderBookExchangeSimulator {
         self.submit_with_mode(timestamp, order, true, false)
     }
 
-    fn schedule_visible_timestamp(
-        &mut self,
-        timestamp: Timestamp,
-        latency_ns: Timestamp,
-        post_only: bool,
-    ) -> Timestamp {
-        let raw = timestamp.saturating_add(latency_ns);
+    fn submit_arrival(&self, sent: Timestamp, post_only: bool) -> Timestamp {
+        let leg = if post_only {
+            LatencyLeg::AloSubmit
+        } else {
+            LatencyLeg::NonAloSubmit
+        };
+        let fixed_ns = self
+            .config
+            .submit_latency_ns(post_only, self.lighter_account_type);
+        arrival(self.latency_trace.as_deref(), leg, sent, fixed_ns)
+    }
+
+    fn cancel_arrival(&self, sent: Timestamp) -> Timestamp {
+        let fixed_ns = self.config.cancel_latency_ns(self.lighter_account_type);
+        arrival(
+            self.latency_trace.as_deref(),
+            LatencyLeg::Cancel,
+            sent,
+            fixed_ns,
+        )
+    }
+
+    /// A modify takes the longer of its submit and its cancel.
+    pub(crate) fn modify_arrival(&self, sent: Timestamp, post_only: bool) -> Timestamp {
+        self.submit_arrival(sent, post_only)
+            .max(self.cancel_arrival(sent))
+    }
+
+    /// When the strategy receives a response the venue stamped at `stamped`.
+    fn response_arrival(&self, stamped: Timestamp) -> Timestamp {
+        arrival(
+            self.latency_trace.as_deref(),
+            LatencyLeg::Response,
+            stamped,
+            self.config.response_latency_ns(),
+        )
+    }
+
+    /// `arrival` at the venue, held behind earlier requests on the same
+    /// Lighter key.
+    fn schedule_visible_timestamp(&mut self, arrival: Timestamp, post_only: bool) -> Timestamp {
         if self.lighter_account_type.is_some() {
             let key = usize::from(self.config.split_maker_taker && !post_only);
             let last = &mut self.last_fifo_visible_timestamp[key];
-            *last = raw.max(*last);
+            *last = arrival.max(*last);
             *last
         } else {
-            raw
+            arrival
         }
     }
 
@@ -362,11 +408,8 @@ impl OrderBookExchangeSimulator {
         validate_positive_finite("price", order.price)?;
         validate_positive_finite("size", order.size)?;
         order.price = self.level_book.feed().matching_price(order.price);
-        let visible_timestamp = self.schedule_visible_timestamp(
-            timestamp,
-            self.config.submit_latency_ns(post_only, self.lighter_account_type),
-            post_only,
-        );
+        let visible_timestamp =
+            self.schedule_visible_timestamp(self.submit_arrival(timestamp, post_only), post_only);
         let exchange_order = SimulatedExchangeOrder {
             timestamp,
             visible_timestamp,
@@ -401,7 +444,7 @@ impl OrderBookExchangeSimulator {
         timestamp: Timestamp,
         cancel: GenericCancel,
     ) -> Result<SimulatedCancelRequest, ExecutionError> {
-        let latency_ns = self.config.cancel_latency_ns(self.lighter_account_type);
+        let arrival = self.cancel_arrival(timestamp);
         let route = self.order_post_only(&cancel.local_order_id);
         let reaches_venue = route.is_some()
             || (self.lighter_account_type.is_none()
@@ -409,9 +452,9 @@ impl OrderBookExchangeSimulator {
                     .unreported_order_event(&cancel.local_order_id)
                     .is_some());
         let visible_timestamp = if let Some(post_only) = route {
-            self.schedule_visible_timestamp(timestamp, latency_ns, post_only)
+            self.schedule_visible_timestamp(arrival, post_only)
         } else {
-            timestamp.saturating_add(latency_ns)
+            arrival
         };
         let request = SimulatedCancelRequest {
             timestamp,
@@ -474,7 +517,7 @@ impl OrderBookExchangeSimulator {
         replace.order.price = self.level_book.feed().matching_price(replace.order.price);
         // A replace submits a new order, so it counts like any other submit.
         self.submitted_order_count += 1;
-        let latency_ns = self.config.modify_latency_ns(post_only, self.lighter_account_type);
+        let arrival = self.modify_arrival(timestamp, post_only);
         if self.config.split_maker_taker
             && self
                 .order_post_only(&replace.parent.local_order_id)
@@ -499,10 +542,10 @@ impl OrderBookExchangeSimulator {
                 .unreported_order_event(&replace.parent.local_order_id)
                 .is_some();
         let visible_timestamp = if can_replace {
-            self.schedule_visible_timestamp(timestamp, latency_ns, post_only)
+            self.schedule_visible_timestamp(arrival, post_only)
                 .max(parent_visible.unwrap_or_default())
         } else {
-            timestamp.saturating_add(latency_ns)
+            arrival
         };
         let request = SimulatedReplaceRequest {
             timestamp,
@@ -621,11 +664,9 @@ impl OrderBookExchangeSimulator {
     /// Every event emitted so far, each stamped when the strategy receives
     /// it.
     pub fn poll_events(&mut self) -> Vec<OrderEvent> {
-        let delay = self.config.response_latency_ns();
-        self.events
-            .drain(..)
-            .map(|queued| received_after(queued.event, delay))
-            .collect()
+        let mut events: Vec<_> = self.events.drain(..).map(|queued| queued.event).collect();
+        self.mark_received(&mut events);
+        events
     }
 
     /// Whether `poll_events` has anything to return.
@@ -636,22 +677,17 @@ impl OrderBookExchangeSimulator {
     /// Whether polling at this cutoff would deliver an event. A later
     /// response may be queued before an earlier one, so check the whole queue.
     pub(crate) fn has_events_until(&self, timestamp: Timestamp) -> bool {
-        if self.events.is_empty() {
-            return false;
-        }
-        let delay = self.config.response_latency_ns();
         self.events
             .iter()
-            .any(|queued| queued.event.timestamp().saturating_add(delay) <= timestamp)
+            .any(|queued| self.response_arrival(queued.event.timestamp()) <= timestamp)
     }
 
     /// First activation or response delivery. Responses can be queued out of order.
     pub(crate) fn next_work_timestamp(&self) -> Option<Timestamp> {
-        let delay = self.config.response_latency_ns();
         let activation = self.next_due_action(Timestamp::MAX).map(|(_, (ts, _))| ts);
         self.events
             .iter()
-            .map(|queued| queued.event.timestamp().saturating_add(delay))
+            .map(|queued| self.response_arrival(queued.event.timestamp()))
             .chain(activation)
             .min()
     }
@@ -665,22 +701,33 @@ impl OrderBookExchangeSimulator {
     }
 
     /// The events the strategy has received by `timestamp`, each stamped
-    /// when it was received: on venue time, `response_latency_ms` after the
-    /// venue stamped it.
+    /// when it was received: on venue time, a response latency after the
+    /// venue stamped it. Events received together keep the venue's order.
     pub fn poll_events_until(&mut self, timestamp: Timestamp) -> Vec<OrderEvent> {
-        let delay = self.config.response_latency_ns();
         let mut due = Vec::new();
         let mut pending = VecDeque::new();
         while let Some(queued) = self.events.pop_front() {
-            if queued.event.timestamp().saturating_add(delay) <= timestamp {
-                due.push(received_after(queued.event, delay));
+            if self.response_arrival(queued.event.timestamp()) <= timestamp {
+                due.push(queued.event);
             } else {
                 pending.push_back(queued);
             }
         }
         self.events = pending;
         due.sort_by_key(OrderEvent::timestamp);
+        self.mark_received(&mut due);
         due
+    }
+
+    /// Restamp events with when the strategy receives them.
+    fn mark_received(&self, events: &mut [OrderEvent]) {
+        for event in events {
+            let stamped = event.timestamp();
+            let received = self.response_arrival(stamped);
+            if received != stamped {
+                event.set_timestamp(received);
+            }
+        }
     }
 
     pub fn advance_to(&mut self, timestamp: Timestamp) {
@@ -1425,7 +1472,12 @@ impl OrderBookExchangeSimulator {
                         *remaining -= fill_quantity;
                     }
                 }
-                let received = visible_timestamp.saturating_add(self.config.response_latency_ns());
+                let received = arrival(
+                    self.latency_trace.as_deref(),
+                    LatencyLeg::Response,
+                    visible_timestamp,
+                    self.config.response_latency_ns(),
+                );
                 if received > timestamp {
                     order.unreported_fills.retain(|(at, _)| *at > timestamp);
                     order.unreported_fills.push((received, fill_quantity));
@@ -2339,6 +2391,19 @@ impl OrderBookExchangeSimulator {
     }
 }
 
+/// When a message of `leg` departing at `departed` arrives: from the recorded
+/// latency if `trace` samples the leg, else after `fixed_ns`.
+fn arrival(
+    trace: Option<&LatencyTrace>,
+    leg: LatencyLeg,
+    departed: Timestamp,
+    fixed_ns: Timestamp,
+) -> Timestamp {
+    trace
+        .and_then(|trace| trace.arrival(leg, departed))
+        .unwrap_or_else(|| departed.saturating_add(fixed_ns))
+}
+
 fn next_due<T>(
     items: &[T],
     timestamp: Timestamp,
@@ -2350,13 +2415,6 @@ fn next_due<T>(
         .map(|(index, item)| (index, key(item)))
         .filter(|(_, (visible, _))| *visible <= timestamp)
         .min_by_key(|(_, key)| *key)
-}
-
-fn received_after(mut event: OrderEvent, delay: Timestamp) -> OrderEvent {
-    if delay > 0 {
-        event.set_timestamp(event.timestamp().saturating_add(delay));
-    }
-    event
 }
 
 fn post_only_reject_reason(crossed_liquidity: CrossedRealLiquidity) -> RejectReason {

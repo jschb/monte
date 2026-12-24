@@ -107,6 +107,7 @@ delay, after applying any venue speed bumps. There is no separate modify setting
 | `level_cancel_ahead_exponent` | `2` | On a level venue, the share of a level's cancel taken from ahead of a simulated order is `(ahead / level) ^ exponent`. See [fills](#submit-cancel-modify-and-fill-behavior). |
 | `clock` | `"receive"` | The clock the simulator matches on: `"receive"`, the recorder's receive time, or `"venue"`, the venue's own time. See [Venue Time](#venue-time). |
 | `response_latency_ms` | `0` | Venue time only: delay from the venue stamping a response (an ack, reject, cancel response, or fill) to the Strategy receiving it. |
+| `latency_trace` | none | Venue time only: recorded latency in place of the fixed values. See [Recorded Latency](#recorded-latency). |
 | `account_type` | `"premium"` (Lighter only) | Sets the default fee tier and automatic speed bumps. Explicit ALO and non-ALO timings already include speed bumps. |
 | `order_entry_mode` | `"single_key"` | Use `"split_maker_taker"` on Lighter Premium to simulate separate API keys. |
 
@@ -142,6 +143,66 @@ IOC. Cancels of non-ALO orders still queue behind them.
 Default fees also follow the tier (`0.4 bps maker / 2.8 bps taker`
 for `"premium"`, `0 / 0 bps` for `"standard"`, `1.5 / 1.5 bps` for `"plus"`)
 unless `fees_bps` overrides them.
+
+### Recorded Latency
+
+A fixed latency treats every moment alike, but real latency often spikes when
+a market gets busy. That is also when a resting order is most likely to be
+filled at a price the Strategy was trying to leave. Suppose a Quoter sends a
+cancel and a trade reaches its price 50 ms later. At a fixed 20 ms the cancel
+wins. If the cancel took 80 ms at that moment, the order fills.
+
+Set `latency_trace` to replay latency that varies over the run. It takes
+samples for any of four legs:
+
+| Leg | Sample time | Latency |
+| --- | --- | --- |
+| `alo_submit` | The Strategy sends a post-only submit | Until the venue stamps it |
+| `non_alo_submit` | The Strategy sends an IOC or other submit | Until the venue stamps it |
+| `cancel` | The Strategy sends a cancel | Until the venue stamps it |
+| `response` | The venue stamps an ack, reject, cancel response, or fill | Until the Strategy receives it |
+
+```python
+from pathlib import Path
+
+from monte.strategy import LatencyTrace, SimulatorConfig
+
+SimulatorConfig(
+    "BYBIT.BTCUSDTP",
+    submit_latency_ms=45,
+    cancel_latency_ms=45,
+    response_latency_ms=5,
+    clock="venue",
+    latency_trace=LatencyTrace.from_csv(Path("latency.csv")),
+)
+```
+
+The CSV has one row per sample, with times and latencies in nanoseconds:
+
+```text
+leg,departure_ns,latency_ns
+cancel,1792981820000000000,45000000
+cancel,1792981821000000000,80000000
+response,1792981820045000000,5000000
+```
+
+- **Between samples, latency is interpolated.** Before the first sample and
+  after the last, the nearest one holds.
+- **A message never overtakes an earlier one of its leg.** If latency falls
+  from 100 ms to 5 ms within 10 ms, the later message arrives with the earlier
+  one. Different legs can pass each other, as with fixed latencies.
+- **The fixed latencies stay required** and time any leg without samples.
+- **Samples are totals.** On Lighter they must include any speed bump, which
+  Monte adds only to a fixed `submit_latency_ms`.
+- **Each sampled leg needs a sample between `start_ns` and `end_ns`,** so a
+  trace of another session is refused.
+- **`clock: "venue"` is required,** because samples run to and from the
+  venue's stamps. Any offset between the host's clock and the venue's is part
+  of the latency, as for fixed values.
+- **A modify** takes the longer of its submit and its cancel, as with fixed
+  latencies.
+
+### Fill Timing On Receive Time
 
 `fill_delta_vs_md_ms`:
 
@@ -187,7 +248,8 @@ the simulator matches as the venue did:
   updates the venue stamped either side of it. The same goes for cancels and
   modifies. Our clock is taken to agree with the venue's, so any steady
   offset between them is part of the latency.
-- **Every response reaches the Strategy `response_latency_ms` after the venue
+- **Every response reaches the Strategy `response_latency_ms` (or its
+  [recorded latency](#recorded-latency)) after the venue
   stamps it.** A fill is stamped when the venue's trade was, so with a
   response latency shorter than the market data's delay the Strategy hears
   of its fill before the public trade, and can requote on a book that does

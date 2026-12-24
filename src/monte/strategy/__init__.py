@@ -5,6 +5,7 @@ from .projectors import GlobalPositionProjector, LinearProjector
 from .simulation import (
     SIMULATION_CSVS,
     SUMMARY_JSON,
+    LatencyTrace,
     SimulationBatchResult,
     SimulationCase,
     SimulationOutput,
@@ -21,6 +22,7 @@ __all__ = [
     "Actor",
     "Aggressor",
     "GlobalPositionProjector",
+    "LatencyTrace",
     "LinearProjector",
     "Quoter",
     "SimulationBatchResult",

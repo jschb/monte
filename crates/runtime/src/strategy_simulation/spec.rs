@@ -9,7 +9,8 @@ use monte_market_data::replay::{
     size_units_for_step,
 };
 use monte_simulator::{
-    KrakenFuturesRules, LighterAccountType, OrderBookExchangeSimulator,
+    KrakenFuturesRules, LatencyLeg, LatencySample, LatencyTrace, LighterAccountType,
+    OrderBookExchangeSimulator,
     OrderBookExchangeSimulatorConfig, SimulatorClock, SubmitLatency, supports_venue_time,
 };
 use monte_strategy::OrderSizeRules;
@@ -23,6 +24,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
     path::{Path, PathBuf},
+    sync::Arc,
 };
 
 #[derive(Clone, Debug, Deserialize)]
@@ -388,6 +390,9 @@ impl SimulationSpec {
                 simulator.instrument
             );
         }
+        for simulator in &self.simulators {
+            simulator.validate_latency_trace(self.start_ns, self.end_ns)?;
+        }
         if let Some(simulator) = self.simulators.iter().find(|simulator| {
             simulator.order_entry_mode == OrderEntryMode::SplitMakerTaker
                 && (SourceExchange::from_instrument(&simulator.instrument)
@@ -574,6 +579,70 @@ pub(crate) struct SimulatorSpec {
     pub(crate) timing: OrderBookExchangeSimulatorConfig,
     pub(crate) account_type: Option<AccountTypeSpec>,
     pub(crate) order_entry_mode: OrderEntryMode,
+    pub(crate) latency_trace: Option<Arc<LatencyTrace>>,
+}
+
+impl SimulatorSpec {
+    /// A leg with no sample in the run would be timed by one sample from
+    /// outside it throughout, as a trace of another session would be.
+    fn validate_latency_trace(&self, start_ns: Timestamp, end_ns: Timestamp) -> Result<()> {
+        let Some(trace) = &self.latency_trace else {
+            return Ok(());
+        };
+        if self.timing.clock != SimulatorClock::Venue {
+            bail!("latency_trace on {} requires clock \"venue\"", self.instrument);
+        }
+        for leg in LatencyLeg::ALL {
+            if let Some((first, last)) = trace.span(leg)
+                && !trace.covers(leg, start_ns, end_ns)
+            {
+                bail!(
+                    "latency_trace.{} on {} has no sample from start_ns {start_ns} to end_ns \
+                     {end_ns}; its samples run from {first} to {last}",
+                    leg.name(),
+                    self.instrument
+                );
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Each leg's samples as `[departure ns, latency ns]`.
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct LatencyTraceSpec {
+    alo_submit: Vec<(Timestamp, Timestamp)>,
+    non_alo_submit: Vec<(Timestamp, Timestamp)>,
+    cancel: Vec<(Timestamp, Timestamp)>,
+    response: Vec<(Timestamp, Timestamp)>,
+}
+
+impl TryFrom<LatencyTraceSpec> for LatencyTrace {
+    type Error = String;
+
+    fn try_from(spec: LatencyTraceSpec) -> Result<Self, String> {
+        let legs = [
+            (LatencyLeg::AloSubmit, spec.alo_submit),
+            (LatencyLeg::NonAloSubmit, spec.non_alo_submit),
+            (LatencyLeg::Cancel, spec.cancel),
+            (LatencyLeg::Response, spec.response),
+        ];
+        if legs.iter().all(|(_, samples)| samples.is_empty()) {
+            return Err("latency_trace has no samples".to_owned());
+        }
+        legs.into_iter()
+            .try_fold(Self::default(), |trace, (leg, samples)| {
+                let samples = samples
+                    .into_iter()
+                    .map(|(departed, latency_ns)| LatencySample {
+                        departed,
+                        latency_ns,
+                    });
+                trace.with_leg(leg, samples)
+            })
+            .map_err(|error| error.to_string())
+    }
 }
 
 #[derive(Deserialize)]
@@ -604,6 +673,10 @@ struct RawSimulatorSpec {
     account_type: Option<AccountTypeSpec>,
     #[serde(default)]
     order_entry_mode: OrderEntryMode,
+    /// On venue time, recorded latency in place of the fixed values, which
+    /// still time any leg without samples.
+    #[serde(default)]
+    latency_trace: Option<LatencyTraceSpec>,
 }
 
 impl TryFrom<RawSimulatorSpec> for SimulatorSpec {
@@ -617,6 +690,12 @@ impl TryFrom<RawSimulatorSpec> for SimulatorSpec {
         )
         .map_err(|error| format!("{}: {error}", raw.instrument))?;
         let timing = OrderBookExchangeSimulatorConfig::with_latencies(submit, raw.cancel_latency_ms);
+        let latency_trace = raw
+            .latency_trace
+            .map(LatencyTrace::try_from)
+            .transpose()
+            .map_err(|error| format!("{}: {error}", raw.instrument))?
+            .map(Arc::new);
         Ok(Self {
             instrument: raw.instrument,
             timing: OrderBookExchangeSimulatorConfig {
@@ -630,6 +709,7 @@ impl TryFrom<RawSimulatorSpec> for SimulatorSpec {
             },
             account_type: raw.account_type,
             order_entry_mode: raw.order_entry_mode,
+            latency_trace,
         })
     }
 }
@@ -1413,6 +1493,34 @@ mod tests {
                 venue_err.contains(&format!("cannot simulate {instrument} on venue time")),
                 "{venue_err}"
             );
+        }
+    }
+
+    #[test]
+    fn a_latency_trace_needs_venue_time_and_samples_in_the_run() {
+        // The run is from 1 to 2 ns.
+        let with = |fields: &str| simulation_spec_with("BYBIT.BTCUSDTP", fields);
+        let on_venue_time =
+            |trace: &str| with(&format!(r#""clock": "venue", "latency_trace": {trace}"#));
+        let spec = on_venue_time(r#"{"cancel": [[0, 5], [2, 7]], "response": []}"#).unwrap();
+        let trace = spec.simulators[1].latency_trace.as_ref().unwrap();
+        assert_eq!(trace.span(LatencyLeg::Cancel), Some((0, 2)));
+        assert_eq!(trace.span(LatencyLeg::Response), None);
+        assert!(spec.simulators[0].latency_trace.is_none());
+
+        for (result, expected) in [
+            (with(r#""latency_trace": {"cancel": [[1, 5]]}"#), "requires clock"),
+            (on_venue_time("{}"), "latency_trace has no samples"),
+            (on_venue_time(r#"{"cancel": [[2, 5], [1, 5]]}"#), "sorted by time"),
+            (on_venue_time(r#"{"cancel": [[1, -5]]}"#), "failed to parse"),
+            (on_venue_time(r#"{"modify": [[1, 5]]}"#), "failed to parse"),
+            (
+                on_venue_time(r#"{"alo_submit": [[1, 5]], "cancel": [[3, 5]]}"#),
+                "latency_trace.cancel on BYBIT.BTCUSDTP has no sample from start_ns 1 to end_ns 2",
+            ),
+        ] {
+            let error = format!("{:#}", result.unwrap_err());
+            assert!(error.contains(expected), "{error}");
         }
     }
 

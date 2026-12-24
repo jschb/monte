@@ -338,15 +338,6 @@ impl OrderBookExchangeSimulatorConfig {
             .saturating_mul(NS_PER_MS)
     }
 
-    pub(crate) fn modify_latency_ns(
-        self,
-        post_only: bool,
-        tier: Option<LighterAccountType>,
-    ) -> Timestamp {
-        self.submit_latency_ns(post_only, tier)
-            .max(self.cancel_latency_ns(tier))
-    }
-
     pub(crate) fn fill_visible_timestamp(self, timestamp: Timestamp) -> Timestamp {
         let delta_ns = self.fill_delta_vs_md_ms.saturating_mul(NS_PER_MS as i64);
         if delta_ns >= 0 {

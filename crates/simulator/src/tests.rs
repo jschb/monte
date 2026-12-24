@@ -1,4 +1,5 @@
 mod delayed_trade_reference;
+mod latency_trace;
 mod matching_clocks;
 mod shuffled_trades;
 
@@ -5935,24 +5936,32 @@ fn a_faster_alo_modify_waits_for_its_non_alo_parent() {
 
 #[test]
 fn modify_uses_the_slower_effective_submit_or_cancel_delay() {
+    let modify_latency = |config, post_only, lighter_account_type: Option<_>| {
+        let instrument = lighter_account_type.map_or("BYBIT.BTCUSDTP", |_| "LIGHTER.BTCUSDCP");
+        let config = OrderBookExchangeSimulatorConfig {
+            lighter_account_type,
+            ..config
+        };
+        OrderBookExchangeSimulator::new(instrument, config).modify_arrival(0, post_only)
+    };
     let explicit = explicit_latencies(3, 50, 10);
     for tier in [None, Some(LighterAccountType::Standard)] {
-        assert_eq!(explicit.modify_latency_ns(true, tier), 10 * MS);
-        assert_eq!(explicit.modify_latency_ns(false, tier), 50 * MS);
+        assert_eq!(modify_latency(explicit, true, tier), 10 * MS);
+        assert_eq!(modify_latency(explicit, false, tier), 50 * MS);
     }
 
     let shared = OrderBookExchangeSimulatorConfig::new(12, 5);
     let premium = Some(LighterAccountType::Premium);
     let standard = Some(LighterAccountType::Standard);
-    assert_eq!(shared.modify_latency_ns(true, None), 12 * MS);
-    assert_eq!(shared.modify_latency_ns(false, None), 12 * MS);
-    assert_eq!(shared.modify_latency_ns(true, premium), 12 * MS);
-    assert_eq!(shared.modify_latency_ns(false, premium), 152 * MS);
-    assert_eq!(shared.modify_latency_ns(true, standard), 305 * MS);
-    assert_eq!(shared.modify_latency_ns(false, standard), 312 * MS);
+    assert_eq!(modify_latency(shared, true, None), 12 * MS);
+    assert_eq!(modify_latency(shared, false, None), 12 * MS);
+    assert_eq!(modify_latency(shared, true, premium), 12 * MS);
+    assert_eq!(modify_latency(shared, false, premium), 152 * MS);
+    assert_eq!(modify_latency(shared, true, standard), 305 * MS);
+    assert_eq!(modify_latency(shared, false, standard), 312 * MS);
     // Apply the speed bump before comparing the two delays.
     let slow_cancel = OrderBookExchangeSimulatorConfig::new(12, 200);
-    assert_eq!(slow_cancel.modify_latency_ns(false, premium), 200 * MS);
+    assert_eq!(modify_latency(slow_cancel, false, premium), 200 * MS);
 }
 
 #[test]
