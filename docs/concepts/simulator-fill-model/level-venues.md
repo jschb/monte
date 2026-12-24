@@ -14,11 +14,12 @@
   fills it,** at its own price, from only what those levels hold. A crossed
   book message fills nothing, and on Lighter neither does one crossing an
   order whose cancel or modify is already in flight.
-- **On ATLAS, Coinbase, Extended, Gate, Hyperliquid, Kraken Futures, KuCoin futures, Polymarket, and Upbit the book can lead
-  its trades.** A drop still counts as a cancel, but a trade within the venue's
-  book lead that the drop explains is the same trade: the cancel share goes
-  back and the trade takes the queue ahead instead, so the drop is not counted
-  twice. Kalshi uses the same rule with a provisional 5 ms window.
+- **The book can lead its trades** on ATLAS, Coinbase, Extended, Gate,
+  Hyperliquid spot and perpetuals, Kraken Futures, KuCoin futures, Polymarket
+  and Upbit. If a delayed trade explains a drop within the venue's book
+  lead, the simulator replaces the estimated cancellation with the trade
+  so the drop counts only once. Kalshi uses the same rule with a provisional
+  5 ms window.
 
 Read [Simulator Fill Model](README.md) first for the order-by-order queue and
 trade-through rules. Each venue's measurements:
@@ -45,12 +46,14 @@ trade-through rules. Each venue's measurements:
   can show a trade first are handled in
   [Books That Lead Their Trades](#books-that-lead-their-trades).
 
-Venues send their levels one of two ways:
+A venue can send full images, individual changes, or both. For example,
+Hyperliquid sends depth images and updates the best bid and offer (BBO)
+between images on spot and perpetual markets.
 
 | Kind | Venues | Each book message |
 | --- | --- | --- |
 | Images | Based (partial depth), Binance (20-level partial stream), HelloTrade, Hyperliquid, PENDLELOB (APY-keyed), QFEX, Upbit | Every level the venue shows |
-| Changes | ATLAS, Based (diff-depth stream), Binance (diff-depth stream), Bitget, Bybit, CDC, Coinbase, Extended, Gate, Kalshi, Kraken, Kraken Futures, KuCoin, Lighter, OKX, Polymarket, Travix | The new quantity of each level that moved, after the whole book once on subscribe. Based, Binance, Bitget, Bybit, CDC, Extended, Gate, Kalshi, Kraken, Kraken Futures, KuCoin, Polymarket, and Travix also send an image every minute. |
+| Changes | ATLAS, Based (diff-depth stream), Binance (diff-depth stream), Bitget, Bybit, CDC, Coinbase, Extended, Gate, Hyperliquid (spot and perpetual BBO), Kalshi, Kraken, Kraken Futures, KuCoin, Lighter, OKX, Polymarket, Travix | The new quantity of each level that moved, after the whole book once on subscribe. Based, Binance, Bitget, Bybit, CDC, Extended, Gate, Kalshi, Kraken, Kraken Futures, KuCoin, Polymarket, and Travix also send an image every minute. |
 
 Binance's recorder has used the diff-depth stream since 2026-10-28; older
 recordings are images. The simulator reads a Binance feed as images until its
@@ -203,12 +206,11 @@ a venue that sends changes, the next change to that level.
 
 ## Books That Lead Their Trades
 
-On ATLAS, Coinbase, Extended, Gate, Hyperliquid, Kraken Futures, KuCoin futures, Polymarket, and Upbit, the book message
-that shows a trade often arrives before the trade. Read as above, the drop
-would count as a cancel, taking a share of the quantity ahead of ours, and the
-trade that follows would take the quantity ahead again. So on those venues a
-drop no trade has explained is kept for a short window, the venue's **book
-lead**:
+On venues with a [positive book lead](./level-venue-measurements.md#summary),
+the book message that shows a trade can arrive before the trade. Counting
+the drop as a cancellation and then applying the trade could remove the
+same quantity from ahead of our order twice. To avoid this, the simulator
+keeps unexplained drops for a short window called the **book lead**.
 
 - **The drop counts as a cancel**, as anywhere, and an order of ours remembers
   how much of it came from ahead.
