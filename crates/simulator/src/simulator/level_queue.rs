@@ -474,7 +474,7 @@ impl LevelQueuePosition {
         if canceled > QTY_EPSILON
             && let Some(group) = pending
         {
-            drops.record(group, canceled, ahead, next_ahead);
+            drops.record(group, canceled, ahead, next_ahead, model);
         }
         *current = next_ahead;
         *held = quantity;

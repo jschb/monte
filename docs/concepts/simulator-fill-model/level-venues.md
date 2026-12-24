@@ -244,6 +244,14 @@ delayed sell of 50 explains the first drop. All 50 traded against the 100
 units that were ahead then, so our bid gets no fill. Using the final 25
 units ahead would incorrectly give us a fill of 25.
 
+If a trade explains only part of a drop, `power` restores the same fraction
+of the quantity provisionally canceled ahead. With `risk_averse`, the
+simulator takes the trade from the front and assigns the remaining
+cancellation behind our order first. Suppose 50 of 100 units are ahead of
+our bid. The book falls to 20, then a delayed sell of 40 arrives. The
+other 40 units could all have canceled behind us, so 10 units remain ahead.
+If a later update already limited the quantity ahead to 8, it stays at 8.
+
 The book matches each trade once for all orders at that price. Each order
 tracks how much was ahead at each reduction. A correction advances later
 queue positions, while a later cancellation cannot change how much of an
