@@ -6,7 +6,7 @@
 //! know how much of that trade reached its own place in the queue.
 
 use super::{LevelFeed, LevelKey, Matching, QTY_EPSILON, Timestamp};
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, VecDeque};
 
 /// Trades received before their book changes, at one price.
 #[derive(Clone, Debug, Default)]
@@ -335,19 +335,22 @@ struct Reduction {
     quantity: f64,
     removed: f64,
     depth: f64,
+    // Reported volume that consumed public depth here. A delayed report
+    // for an earlier observation can move this volume past our order.
+    spent: f64,
     // If all earlier reductions in this group trade, at most this much
     // depth remains after this one. Joins can never add depth ahead.
     depth_left: f64,
 }
 
 impl Reduction {
-    fn merge(&mut self, next: Self, depth: f64) -> bool {
+    fn merge(&mut self, next: Self) -> bool {
         // Adjacent identical ratios are interchangeable even for partial
         // prints. Preserve any intervening advance of the queue.
         if self.id != next.id
             || self.through != next.through
             || self.quantity <= QTY_EPSILON
-            || (depth - self.removed).max(0.) != next.depth
+            || (self.depth - self.removed).max(0.) != next.depth
             || !((self.removed == 0. && next.removed == 0.)
                 || (self.removed == self.quantity && next.removed == next.quantity))
         {
@@ -371,7 +374,7 @@ impl Reduction {
         }
     }
 
-    fn reconcile(&mut self, quantity: f64, depth: f64) -> (f64, f64) {
+    fn reconcile(&mut self, quantity: f64) -> (f64, f64) {
         if self.through != Through::None {
             self.quantity -= quantity;
             return (
@@ -385,265 +388,122 @@ impl Reduction {
         }
         // An earlier trade may already have consumed some of the depth
         // provisionally attributed to this cancellation.
-        let removed = self.removed.min(depth);
+        let removed = self.removed.min(self.depth);
         let restored = removed * (quantity / self.quantity);
-        let consumed = quantity.min(depth);
+        let consumed = quantity.min(self.depth);
+        self.depth -= consumed;
+        self.spent += consumed;
         self.quantity -= quantity;
-        self.removed = (removed - restored).min(depth - consumed);
+        self.removed = (removed - restored).min(self.depth);
         (quantity - consumed, (consumed - restored).max(0.0))
     }
 }
 
-/// Keep one reduction inline until another observation needs its own depth.
+/// Observations at this order's price, in book arrival order. Exchange
+/// identifiers select which observations a report can explain.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct QueueDrops {
-    single: Reduction,
-    history: Option<Box<History>>,
-}
-
-/// Wire order determines the depth before each reduction. The book may
-/// match them in a different order when prints carry venue timestamps.
-#[derive(Clone, Debug, Default, PartialEq)]
-struct History {
     entries: Vec<Reduction>,
-    pending: BTreeSet<(u64, usize)>,
-    // Public depth consumed by already reported trades, in book order.
-    // Keep it only while an earlier reduction could still be a trade.
-    spent: BTreeMap<usize, f64>,
-}
-
-impl History {
-    // Fenwick tree over depth differences. A point query gives historical
-    // depth. A trade advances all later positions by the same extra amount
-    // (clamped at zero), so one suffix update replaces a walk of the tail.
-    fn depth(&self, mut end: usize) -> f64 {
-        let mut depth = 0.;
-        while end != 0 {
-            depth += self.entries[end - 1].depth;
-            end &= end - 1;
-        }
-        depth
-    }
-
-    fn push(&mut self, mut entry: Reduction) {
-        let i = self.entries.len();
-        if entry.quantity > QTY_EPSILON {
-            self.pending.insert((entry.id, i));
-        }
-        entry.depth -= self.depth((i + 1) & i);
-        self.entries.push(entry);
-    }
-
-    fn advance(&mut self, mut index: usize, extra: f64) {
-        while index < self.entries.len() {
-            self.entries[index].depth -= extra;
-            index |= index + 1;
-        }
-    }
-
-    fn compact(&mut self, keep: impl Fn(&Reduction) -> bool) {
-        let mut live = History::default();
-        for (i, mut entry) in self.entries.iter().copied().enumerate() {
-            if entry.quantity > QTY_EPSILON && !keep(&entry) {
-                entry.quantity = 0.;
-            }
-            if !live.pending.is_empty()
-                && let Some(&size) = self.spent.get(&i)
-            {
-                live.spent.insert(live.entries.len(), size);
-            } else if entry.quantity <= QTY_EPSILON {
-                continue;
-            }
-            entry.depth = self.depth(i + 1).max(0.);
-            live.push(entry);
-        }
-        *self = live;
-    }
-
-    // A correction can push an already reported trade past our order.
-    // Depth never increases, so walk back only over affected trades. A
-    // fully displaced trade leaves the index permanently. A partial one
-    // is now exactly at the front, with no depth left below it.
-    fn displaced(&mut self, index: usize) -> f64 {
-        let mut reached = 0.;
-        while let Some((&i, &spent)) = self.spent.last_key_value() {
-            if i <= index {
-                break;
-            }
-            let remaining = self.depth(i + 1);
-            if remaining >= 0. {
-                break;
-            }
-            let shift = spent.min(-remaining);
-            reached += shift;
-            if shift < spent {
-                self.spent.insert(i, spent - shift);
-                self.advance(i, -shift);
-                self.advance(i + 1, shift);
-                break;
-            }
-            self.spent.pop_last();
-        }
-        reached
-    }
-
-    fn take(&mut self, matched: Matched, mut quantity: f64, ahead: &mut f64) -> f64 {
-        let id = matched.id;
-        let mut reached = 0.;
-        while quantity > QTY_EPSILON {
-            let Some(&key @ (_, i)) = self.pending.range((id, 0)..=(id, usize::MAX)).next() else {
-                break;
-            };
-            let depth = self.depth(i + 1).max(0.);
-            let entry = &mut self.entries[i];
-            let traded = quantity.min(entry.quantity);
-            let (fill, extra) = entry.reconcile(traded, depth);
-            if entry.quantity <= QTY_EPSILON {
-                self.pending.remove(&key);
-            }
-            if entry.through == Through::None {
-                let consumed = traded.min(depth);
-                // The remainder of this drop sees the entire trade.
-                // Later drops already reflect its estimated cancellation.
-                self.advance(i, consumed);
-                self.advance(i + 1, extra - consumed);
-                if extra > 0. {
-                    reached += self.displaced(i);
-                }
-                if consumed > 0. && i > 0 {
-                    *self.spent.entry(i).or_default() += consumed;
-                }
-            }
-            *ahead = (*ahead - extra).max(0.);
-            reached += fill;
-            quantity -= traded;
-        }
-        reached
-    }
 }
 
 impl QueueDrops {
-    pub(super) fn record(&mut self, pending: Pending<'_>, quantity: f64, ahead: f64, next: f64) {
-        let previous = self.history.as_ref().and_then(|h| {
-            h.pending
-                .range((pending.id, 0)..=(pending.id, usize::MAX))
-                .next_back()
-                .map(|&(_, i)| i)
+    // Keep each pending reduction and any later trade that it could displace.
+    fn replay(&mut self, mut visit: impl FnMut(&mut Reduction)) {
+        let mut earlier_pending = false;
+        self.entries.retain_mut(|entry| {
+            visit(entry);
+            if entry.quantity > QTY_EPSILON {
+                earlier_pending = true;
+                return true;
+            }
+            earlier_pending && entry.spent > 0.
         });
-        let last = match (&self.history, previous) {
-            (Some(h), Some(i)) => Some(&h.entries[i]),
-            (None, _) if self.single.id == pending.id => Some(&self.single),
-            _ => None,
-        };
-        let bound = last.map_or(ahead, |e| e.depth_left.min(ahead));
-        let exhausted = bound == 0.;
+    }
+
+    pub(super) fn record(&mut self, pending: Pending<'_>, quantity: f64, ahead: f64, next: f64) {
+        // Reserve room for both a reduction and the following trade-first
+        // print. Only a book update can check expiry, so a print must
+        // never grow the buffer past this check.
+        if self.entries.len() + 1 >= self.entries.capacity() {
+            self.replay(|entry| {
+                if !pending.contains(entry) {
+                    entry.quantity = 0.;
+                }
+            });
+            self.entries.reserve(self.entries.len() + 2);
+        }
+        let previous = self
+            .entries
+            .iter()
+            .rposition(|e| e.id == pending.id && e.quantity > QTY_EPSILON);
+        let bound = previous.map_or(ahead, |i| self.entries[i].depth_left.min(ahead));
         let entry = Reduction {
             cutoff: pending.cutoff,
-            through: Through::None,
             id: pending.id,
             depth_left: (bound - quantity).max(0.),
             batch: pending.batch,
             quantity,
-            removed: if exhausted { 0. } else { ahead - next },
-            depth: if exhausted { 0. } else { ahead },
+            removed: if bound == 0. { 0. } else { ahead - next },
+            depth: if bound == 0. { 0. } else { ahead },
+            ..Reduction::default()
         };
-        if self.history.is_none() {
-            if self.single.quantity <= QTY_EPSILON || !pending.contains(&self.single) {
-                self.single = entry;
-                return;
-            }
-            if self.single.merge(entry, self.single.depth) {
-                return;
-            }
-            self.promote();
-        }
-        let history = self.history.as_mut().unwrap();
-        // Once the group has enough volume to reach us, its tail needs
-        // no historical depth, even if other groups are interleaved.
+        // Once this group alone reaches us, its tail needs no depth
+        // history even when other groups are interleaved.
         if let Some(i) = previous
-            && (i + 1 == history.entries.len() || exhausted)
+            && (i + 1 == self.entries.len() || self.entries[i].depth == 0.)
+            && self.entries[i].merge(entry)
         {
-            let depth = history.depth(i + 1).max(0.);
-            if (i + 1 == history.entries.len() || depth == 0.)
-                && history.entries[i].merge(entry, depth)
-            {
-                return;
-            }
+            return;
         }
-        // Compact geometrically. The public book owns all expiry decisions.
-        if history.entries.len() == history.entries.capacity() {
-            history.compact(|e| pending.contains(e));
-            // Leave room for at least as many new entries as survived.
-            history.entries.reserve(history.entries.len());
-        }
-        history.push(entry);
-    }
-
-    fn promote(&mut self) {
-        let mut history = Box::<History>::default();
-        history.push(std::mem::take(&mut self.single));
-        self.history = Some(history);
+        self.entries.push(entry);
     }
 
     pub(super) fn consume_front(&mut self, ahead: f64, quantity: f64) {
-        if quantity <= 0. {
+        if quantity <= 0. || self.entries.is_empty() {
             return;
         }
-        // A fractional cancellation restores only part of the depth
-        // traded later. Preserve that trade's original position.
-        if self.history.is_none()
-            && self.single.removed > 0.
-            && self.single.removed < self.single.quantity
-        {
-            self.promote();
-        }
-        if let Some(history) = &mut self.history {
-            // An unmatched trade follows all pending observations. Its
-            // public fill may also be displaced by a delayed report.
-            let end = history.entries.len();
-            if history.entries.last().is_some_and(|last| last.id == 0) {
-                // Adjacent trade-first prints share one depth observation.
-                history.advance(end - 1, quantity);
-                *history.spent.entry(end - 1).or_default() += quantity;
-            } else {
-                history.spent.insert(end, quantity);
-                history.push(Reduction {
-                    depth: ahead - quantity,
-                    ..Reduction::default()
-                });
-            }
+        // Adjacent trade-first prints share one depth observation.
+        if let Some(last) = self.entries.last_mut().filter(|e| e.id == 0) {
+            last.depth -= quantity;
+            last.spent += quantity;
         } else {
-            self.single.depth = (self.single.depth - quantity).max(0.);
+            self.entries.push(Reduction {
+                depth: ahead - quantity,
+                spent: quantity,
+                ..Reduction::default()
+            });
         }
     }
 
     pub(super) fn clear_through(&mut self, at: Timestamp, cutoff: Option<u64>) {
-        let first_excluded = cutoff.unwrap_or(u64::MAX);
-        if let Some(history) = &mut self.history {
-            for &(_, i) in &history.pending {
-                history.entries[i].clear_through(at, first_excluded);
-            }
-        } else {
-            self.single.clear_through(at, first_excluded);
+        for entry in &mut self.entries {
+            entry.clear_through(at, cutoff.unwrap_or(u64::MAX));
         }
     }
 
-    pub(super) fn on_trade(&mut self, ahead: &mut f64, quantity: f64, matched: Matched) -> f64 {
-        if let Some(history) = &mut self.history {
-            let reached = history.take(matched, quantity, ahead);
-            if history.pending.is_empty() {
-                self.history = None;
+    pub(super) fn on_trade(&mut self, ahead: &mut f64, mut quantity: f64, matched: Matched) -> f64 {
+        let mut advance = 0.0_f64;
+        let mut reached = 0.;
+        self.replay(|entry| {
+            // Replay the correction forward. Once public depth runs out,
+            // a previously reported trade can reach us instead. Each unit
+            // that does so has already been counted against public depth.
+            if advance > 0. {
+                let displaced = (advance - entry.depth).clamp(0., entry.spent);
+                entry.depth = (entry.depth - advance).max(0.);
+                entry.spent -= displaced;
+                reached += displaced;
+                advance -= displaced;
             }
-            return reached;
-        }
-        let entry = &mut self.single;
-        if entry.id != matched.id || entry.quantity <= QTY_EPSILON {
-            return 0.;
-        }
-        let traded = quantity.min(entry.quantity);
-        let (reached, extra) = entry.reconcile(traded, entry.depth);
-        entry.depth = (entry.depth - traded).max(0.);
-        *ahead = (*ahead - extra).max(0.);
+            if entry.id == matched.id && quantity > QTY_EPSILON && entry.quantity > QTY_EPSILON {
+                let traded = quantity.min(entry.quantity);
+                let (fill, extra) = entry.reconcile(traded);
+                quantity -= traded;
+                reached += fill;
+                advance += extra;
+            }
+        });
+        *ahead = (*ahead - advance).max(0.);
         reached
     }
 }
@@ -653,6 +513,36 @@ mod tests {
     use super::*;
     use crate::simulator::QueueModel;
     use monte_core::Side;
+
+    #[test]
+    fn trade_first_reports_cannot_skip_expiry_when_the_list_grows() {
+        let QueueModel::Levels(feed) =
+            QueueModel::for_instrument(&"KRAKEN.BTCUSDP".into()).unwrap()
+        else {
+            unreachable!()
+        };
+        let key = LevelKey::new(Side::Buy, 100.);
+        let mut book = ShownDrops::default();
+        let mut queue = QueueDrops::default();
+        let mut ahead = 10000.;
+        for i in 1..=1000 {
+            let at = i * (feed.book_lead_ns + 1);
+            book.expire(at, feed.book_lead_ns);
+            book.record(feed, at, 1, key, Some(at), 1.);
+            queue.record(book.pending(key, Some(at), at).unwrap(), 1., ahead, ahead);
+            // Offset the first trade so that each subsequent allocation
+            // boundary falls between a reduction and a trade-first print.
+            if i > 1 {
+                queue.consume_front(ahead, 1.);
+                ahead -= 1.;
+            }
+        }
+        assert!(
+            queue.entries.len() <= 4,
+            "retained {} observations",
+            queue.entries.len()
+        );
+    }
 
     #[test]
     fn consecutive_trade_first_reports_share_one_observation() {
@@ -671,7 +561,7 @@ mod tests {
         for i in 0..10000 {
             queue.consume_front(10000. - i as f64, 1.);
         }
-        assert_eq!(queue.history.as_ref().unwrap().entries.len(), 3);
+        assert_eq!(queue.entries.len(), 3);
         let (_, matched) = book.take(feed, 10_001, key, Some(1), 5.);
         assert_eq!(queue.on_trade(&mut 0., 5., matched.unwrap()), 5.);
     }
@@ -696,7 +586,7 @@ mod tests {
         }
         // Ten alternating drops per group are enough to clear the depth.
         // Beyond that, only one tail per group is needed.
-        assert!(queue.history.as_ref().unwrap().entries.len() <= 22);
+        assert!(queue.entries.len() <= 22);
         let mut reached = 0.;
         // Match the first twenty prints in wire order, then consume
         // each tail in a single print.
@@ -708,6 +598,6 @@ mod tests {
         }
         assert_eq!(ahead, 0.);
         assert_eq!(reached, 9990.);
-        assert!(queue.history.is_none());
+        assert!(queue.entries.is_empty());
     }
 }
