@@ -487,7 +487,6 @@ impl LevelQueuePosition {
         *held = quantity;
     }
 
-    #[cfg(test)]
     pub(crate) fn ahead(&self) -> Option<f64> {
         match self {
             Self::OutOfView => None,
