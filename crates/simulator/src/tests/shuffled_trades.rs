@@ -64,7 +64,7 @@ fn execute(queues: &mut [Queue], print: Print) -> Vec<(String, f64)> {
         better += q.fill(level, print.size - better, &mut fills);
     }
     let q = &mut queues[print.level];
-    if !q.through.is_some_and(|at| print.at <= at) {
+    if q.through.is_none_or(|at| print.at > at) {
         let consumed = if print.after_wipe {
             0
         } else {
