@@ -221,8 +221,8 @@ lead**:
   - An order that joined after the drop joined behind the level without it,
     so the trade moves it nowhere.
 - **A delayed trade cannot fill or clear the queue of a better-priced order
-  that joined after the drop.** If one print explains several drops, the
-  simulator matches them oldest first. Each part can reach only orders that
+  that joined after the drop.** If several drops can explain a print, the
+  simulator uses the oldest eligible one first. Each part can reach only orders that
   were resting when that drop arrived. Any excess can reach current orders.
 - **A trade the book fully showed** does not take its quantity from the level,
   or the levels priced better than it, again: the book already shows them.
@@ -230,12 +230,74 @@ lead**:
 - **Once the window passes,** a drop stays a cancel, and a later trade at the
   price is one the book has not shown.
 
+For example, suppose our bid has 100 units ahead. Another 50 join behind
+it, then the displayed size falls from 150 to 100 and finally to 25. A
+delayed sell of 50 explains the first drop. All 50 traded against the 100
+units that were ahead then, so our bid gets no fill. Using the final 25
+units ahead would incorrectly give us a fill of 25.
+
+The book matches each trade once for all orders at that price. Each order
+tracks how much was ahead at each reduction. A correction advances later
+queue positions, while a later cancellation cannot change how much of an
+earlier trade reached us. For trades matched by receive time, consecutive
+drops can share a window. The last drop with the same eligible orders sets
+the expiry for that group. A new order starts a separate group on the
+next drop.
+
+### Which reduction can a delayed trade explain?
+
+Suppose a book shows five units at a price, then three. A delayed trade of
+two units could explain that drop. If the exchange identifies the trade as
+belonging to a later update, the drop stays a cancellation. The simulator
+uses the following information within the [book lead](./level-venue-measurements.md#summary)
+for each venue.
+
+| Venue | How a trade matches a drop on the same side and at the same price |
+| --- | --- |
+| ATLAS | The trade sequence must be greater than the previous sequence observed at that price and at most the sequence of the reduction. A snapshot seeds the sequence for all prices. |
+| Upbit | The trade time must be after the previous snapshot and at or before the snapshot showing the drop. |
+| Hyperliquid spot and perpetuals | A best bid and offer (BBO) change and its trades share a block timestamp. Slower full depth images use receive time. |
+| Kraken Futures | Timed changes and trades must have the same exchange timestamp. |
+| Other venues with a book lead | The simulator uses the order in which it received the drops. |
+
+For example, if an ATLAS level changed at sequences 100 and 110, a trade
+at 107 can explain the second change. A trade at 111 cannot. All changes
+at that price in one message share the same lower bound. If the price
+disappears, the simulator remembers its sequence for one book lead window
+in case the price returns without a sequence number. When the previous
+observation is unknown, only the upper bound applies. A labelled
+trade cannot use excess volume to explain another labelled batch.
+
+On ATLAS, Upbit and Hyperliquid, a trade without its exchange identifier
+can match drops in receipt order. A trade with an identifier can use an
+untimed drop if no labelled batch matches. Kraken Futures keeps timed and
+untimed trades separate. These rules only determine which changes explain
+a trade. They do not reschedule the trade or the strategy's orders.
+
 On [Kraken Futures](./level-venue-measurements.md#kraken-futures), the
 simulator pairs prints and reductions by venue timestamp within the 53 ms
 window. Reductions with the same venue timestamp share the first reduction's
-order cutoff. The simulator applies repeated changes to the same price in
+order cutoff. When the venue timestamp is missing, the simulator groups
+untimed reductions up to 6 ms apart. A timestamped trade matches only its
+own batch. Both kinds of updates affect how much is ahead of us.
+The simulator applies repeated changes to the same price in
 wire order before checking for crosses. Prints that arrive first reduce
 displayed depth until the matching deltas account for them.
+
+A Kraken Futures trade through our price clears the depth ahead. A pending
+reduction at or before that trade's venue time can no longer fill us if the
+trade covered every resting order at our price. An order on the opposite
+side or at another price has no effect on this decision. The simulator uses
+venue time to identify the batch and keeps the book observations in arrival
+order.
+
+Suppose five units rest ahead of our bid. Three more join behind us.
+The book falls from eight to five units and then to zero. If the sell of
+five arrives before the sell of three, the first report consumes the five
+units ahead. The delayed report can then fill three units of our bid.
+The total fill is the same if the reports arrive in the opposite order.
+The simulator reports fills as it learns about trades and does not backdate
+them.
 
 Kraken Futures simulations use the recorded native price tick when an
 instrument has no explicit tick. An explicit tick must be a positive whole

@@ -1,3 +1,7 @@
+mod delayed_trade_reference;
+mod matching_clocks;
+mod shuffled_trades;
+
 use super::*;
 use crate::util::opposite_side;
 use monte_core::{
@@ -7040,20 +7044,17 @@ fn book_leading_queue_drops_preserve_fifo_across_delayed_trades() {
         &TradeUpdate::new(46_000_000, Side::Sell, 100.0, 60.0),
     );
     sim.advance_to(46_000_000);
-    let fills = filled_quantities(&sim.poll_events());
-    let o1: f64 = fills
-        .iter()
-        .filter(|(id, _)| id == "o1")
-        .map(|(_, q)| *q)
-        .sum();
-    let o2: f64 = fills
-        .iter()
-        .filter(|(id, _)| id == "o2")
-        .map(|(_, q)| *q)
-        .sum();
-    assert!(
-        (o1 - 50.0).abs() <= 1e-9 && o2 <= 1e-9,
-        "o1 must fill full 50.0 before o2 fills anything, got {fills:?}"
+    // The first print cleared 50 of the original 100 ahead. The next
+    // 60 clear the remaining 50 and fill only 10 of the earlier order.
+    assert_eq!(
+        filled_quantities(&sim.poll_events()),
+        vec![("o1".into(), 10.)]
+    );
+    level_trade(&mut sim, 47 * MS, Side::Sell, 100., 50.);
+    sim.advance_to(47 * MS);
+    assert_eq!(
+        filled_quantities(&sim.poll_events()),
+        vec![("o1".into(), 40.), ("o2".into(), 10.)]
     );
 }
 
@@ -7389,5 +7390,113 @@ fn book_leading_many_same_cutoff_drops_preserve_first_drop_ratio_without_phantom
     assert!(
         fills.is_empty(),
         "66 same-cutoff drops must preserve Drop 1's all-ahead ratio without phantom-filling o1: {fills:?}"
+    );
+}
+
+#[test]
+fn delayed_trade_cannot_use_a_later_cancellation_to_reach_our_bid() {
+    for parts in [&[50.0][..], &[30.0, 20.0]] {
+        let mut sim = level_simulator(COINBASE);
+        level_changes(
+            &mut sim,
+            MS,
+            &[(Side::Buy, 100., 100.), (Side::Sell, 101., 100.)],
+        );
+        sim.submit_order(2 * MS, GenericOrder::new("bid", Side::Buy, 100., 50.))
+            .unwrap();
+        sim.advance_to(2 * MS);
+        sim.poll_events();
+
+        // A join behind us disappears, then another 75 units leave the front.
+        for (ms, qty) in [(10, 150.), (20, 100.), (30, 25.)] {
+            level_changes(&mut sim, ms * MS, &[(Side::Buy, 100., qty)]);
+        }
+        assert_eq!(ahead(&sim, "bid"), Some(25.));
+        for &qty in parts {
+            level_trade(&mut sim, 40 * MS, Side::Sell, 100., qty);
+        }
+        sim.advance_to(40 * MS);
+        assert!(filled_quantities(&sim.poll_events()).is_empty());
+        assert_eq!(ahead(&sim, "bid"), Some(0.));
+
+        // Of the next 75 units, 50 consume the remaining historical depth.
+        level_trade(&mut sim, 41 * MS, Side::Sell, 100., 75.);
+        sim.advance_to(41 * MS);
+        assert_eq!(
+            filled_quantities(&sim.poll_events()),
+            vec![("bid".into(), 25.)]
+        );
+    }
+}
+
+#[test]
+fn kraken_futures_untimed_burst_consumes_depth_once() {
+    let mut sim = bid_behind_five("KRAKEN.BTCUSDP");
+    // Consecutive reductions less than 6 ms apart form one burst.
+    for i in 0..200 {
+        level_changes(&mut sim, (3 + i * 5) * MS, &[(Side::Buy, 100., 6.)]);
+        level_changes(&mut sim, (4 + i * 5) * MS, &[(Side::Buy, 100., 5.)]);
+    }
+    assert_eq!(ahead(&sim, "bid"), Some(5.));
+    level_trade(&mut sim, 1000 * MS, Side::Sell, 100., 6.);
+    sim.advance_to(1000 * MS);
+    assert_eq!(
+        filled_quantities(&sim.poll_events()),
+        vec![("bid".into(), 1.)]
+    );
+}
+
+#[test]
+fn kraken_timed_deletion_between_untimed_drops_preserves_fifo() {
+    let mut sim = level_simulator("KRAKEN.BTCUSDP");
+    level_changes(
+        &mut sim,
+        MS,
+        &[(Side::Buy, 100., 34.), (Side::Sell, 105., 3.)],
+    );
+    sim.submit_order(2 * MS, GenericOrder::new("first", Side::Buy, 100., 42.))
+        .unwrap();
+    sim.advance_to(2 * MS);
+    sim.poll_events();
+    // The first 20 units trade against the 34 ahead. The separate
+    // timestamped deletion then empties the level before the late bid joins.
+    level_changes(&mut sim, 3 * MS, &[(Side::Buy, 100., 54.)]);
+    level_changes(&mut sim, 4 * MS, &[(Side::Buy, 100., 34.)]);
+    kraken_bid_level(&mut sim, 5, 5, 0.);
+    sim.submit_order(6 * MS, GenericOrder::new("late", Side::Buy, 100., 1.))
+        .unwrap();
+    sim.advance_to(6 * MS);
+    sim.poll_events();
+    level_changes(&mut sim, 7 * MS, &[(Side::Buy, 100., 5.)]);
+    level_changes(&mut sim, 8 * MS, &[(Side::Buy, 100., 0.)]);
+    level_trade(&mut sim, 9 * MS, Side::Sell, 100., 25.);
+    sim.advance_to(9 * MS);
+    assert_eq!(
+        filled_quantities(&sim.poll_events()),
+        vec![("first".into(), 5.)]
+    );
+}
+
+#[test]
+fn kraken_untimed_trade_respects_intervening_timed_deletion() {
+    let mut s = level_simulator("KRAKEN.BTCUSDP");
+    level_changes(
+        &mut s,
+        MS,
+        &[(Side::Buy, 100., 100.), (Side::Sell, 105., 3.)],
+    );
+    s.submit_order(2 * MS, GenericOrder::new("bid", Side::Buy, 100., 30.))
+        .unwrap();
+    s.advance_to(2 * MS);
+    s.poll_events();
+    level_changes(&mut s, 3 * MS, &[(Side::Buy, 100., 90.)]);
+    kraken_bid_level(&mut s, 4, 4, 0.);
+    level_changes(&mut s, 5 * MS, &[(Side::Buy, 100., 20.)]);
+    level_changes(&mut s, 6 * MS, &[(Side::Buy, 100., 0.)]);
+    level_trade(&mut s, 7 * MS, Side::Sell, 100., 30.);
+    s.advance_to(7 * MS);
+    assert_eq!(
+        filled_quantities(&s.poll_events()),
+        vec![("bid".into(), 20.)]
     );
 }
