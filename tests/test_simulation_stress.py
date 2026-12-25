@@ -371,6 +371,108 @@ class SimulationStressTests(unittest.TestCase):
                         f"mismatch for {strat_name} / {scen_name}",
                     )
 
+    def test_stress_test_single_strategy_single_scenario_real_run(self) -> None:
+        fixture_dir = SIM_FIXTURES / "bybit_btcusdtp_2026-10-26_023020_023120"
+        fixture_spec = json.loads((fixture_dir / "simulation.json").read_text(encoding="utf-8"))
+        inst = "BYBIT.BTCUSDTP"
+        sim = SimulatorConfig(inst, submit_latency_ms=50, cancel_latency_ms=50)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            batch = StrategySimulationBatch(
+                cases=[
+                    SimulationCase("only", _quoter_strategy(inst, 2.0), SimulationOutput(root / "only")),
+                ],
+                market_data_root=REPO_ROOT / fixture_spec["market_data_root"],
+                start_ns=int(fixture_spec["start_ns"]),
+                end_ns=int(fixture_spec["end_ns"]),
+                simulator=sim,
+                instruments=[inst],
+                tick_sizes=fixture_spec["tick_sizes"],
+            )
+            report = StressTest(batch, scenarios={"base": sim}, base="base").run(REPO_ROOT)
+            self.assertEqual(len(report.rows), 1)
+            self.assertEqual(report.rows[0].strategy, "only")
+            self.assertIn("Metric: pnl", report.table())
+            self.assertNotIn("Winner:", report.table())
+
+    def test_remote_prefetch_end_uses_per_case_lookahead_and_preserves_default(self) -> None:
+        from monte.signal_sampling.historical_research import _simulation_prefetch_end
+
+        end_ns = 1_700_000_000_000_000_000
+        # Batch with no per-case overrides keeps the shared simulator's lookahead.
+        plain_batch = {
+            "end_ns": end_ns,
+            "simulators": [{"instrument": "BYBIT.BTCUSDTP", "fill_delta_vs_md_ms": -10}],
+            "strategy_cases": [{"name": "a"}, {"name": "b"}],
+        }
+        self.assertEqual(_simulation_prefetch_end(plain_batch), end_ns + 10_000_000)
+
+        # Case override with larger lookahead extends prefetch past end_ns.
+        override_batch = {
+            "end_ns": end_ns,
+            "simulators": [{"instrument": "BYBIT.BTCUSDTP", "fill_delta_vs_md_ms": 0}],
+            "strategy_cases": [
+                {"name": "a"},
+                {
+                    "name": "b",
+                    "simulators": [{"instrument": "BYBIT.BTCUSDTP", "fill_delta_vs_md_ms": -20}],
+                },
+            ],
+        }
+        self.assertEqual(_simulation_prefetch_end(override_batch), end_ns + 20_000_000)
+
+    def test_stress_test_preserves_nested_original_output_directories(self) -> None:
+        fixture_dir = SIM_FIXTURES / "bybit_btcusdtp_2026-10-26_023020_023120"
+        fixture_spec = json.loads((fixture_dir / "simulation.json").read_text(encoding="utf-8"))
+        inst = "BYBIT.BTCUSDTP"
+        sim_base = SimulatorConfig(inst, submit_latency_ms=50, cancel_latency_ms=50)
+        sim_slow = SimulatorConfig(inst, submit_latency_ms=200, cancel_latency_ms=200)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            runs = Path(tmp) / "runs"
+            dir_a = runs / "a"
+            dir_b = runs / "a" / "base"
+            batch = StrategySimulationBatch(
+                cases=[
+                    SimulationCase("a", _quoter_strategy(inst, 2.0), SimulationOutput(dir_a, {"fills"})),
+                    SimulationCase("b", _quoter_strategy(inst, 4.0), SimulationOutput(dir_b, {"fills"})),
+                ],
+                market_data_root=REPO_ROOT / fixture_spec["market_data_root"],
+                start_ns=int(fixture_spec["start_ns"]),
+                end_ns=int(fixture_spec["end_ns"]),
+                simulator=sim_base,
+                instruments=[inst],
+                tick_sizes=fixture_spec["tick_sizes"],
+            )
+            batch.run(REPO_ROOT)
+
+            # Snapshot every file written by the ordinary batch run.
+            original_files = {
+                path: path.read_bytes()
+                for directory in (dir_a, dir_b)
+                for path in directory.iterdir()
+                if path.is_file()
+            }
+            self.assertTrue(original_files)
+
+            StressTest(
+                batch,
+                scenarios={"base": sim_base, "slow": sim_slow},
+                base="base",
+            ).run(REPO_ROOT)
+
+            for path, expected_bytes in original_files.items():
+                self.assertTrue(path.exists(), f"original file deleted: {path}")
+                self.assertEqual(path.read_bytes(), expected_bytes, f"original file overwritten: {path}")
+
+    def test_from_summaries_missing_scenario_raises_clear_value_error(self) -> None:
+        summaries = {
+            "a": {"base": {"pnl": 1.0}, "slow": {"pnl": 0.5}},
+            "b": {"base": {"pnl": 2.0}},
+        }
+        with self.assertRaisesRegex(ValueError, "strategy 'b' under scenario 'slow'"):
+            StressReport.from_summaries(summaries, base="base")
+
 
 if __name__ == "__main__":
     unittest.main()
