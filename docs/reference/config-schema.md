@@ -421,7 +421,7 @@ Top-level simulation fields:
 | Field | Required | Meaning |
 | --- | --- | --- |
 | `strategy_path` | yes for single-case specs | Path to a separate Strategy JSON file. Relative paths resolve from the simulation config directory. |
-| `strategy_cases` | yes for batch specs | Cases, each with `strategy_path`, `output`, an optional `name` (default `strategy_<n>`), and optional `starting_positions` that replace the spec's for that case. |
+| `strategy_cases` | yes for batch specs | Cases, each with `strategy_path`, `output`, an optional `name` (default `strategy_<n>`), optional `starting_positions` that replace the spec's for that case, and optional `simulators` (a non-empty list covering the batch's simulated instruments, each once) that replace the shared `simulator`/`simulators` for that case. |
 | `starting_positions` | no | Instrument-to-position map, in base units, where every case starts, e.g. `{"KURU2.MONUSDC": -50000}`. Unlisted instruments start flat (zero position). |
 | `market_data_root` | yes | Root containing normalized historical market-data files. |
 | `instruments` | yes | Feed instruments to replay. |

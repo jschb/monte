@@ -14,6 +14,7 @@ from .simulation import (
     StrategySimulationBatch,
 )
 from .strategies import Strategy, StrategyRun, TradingHours
+from .stress import StrategyStressRow, StressReport, StressTest
 
 __all__ = [
     "SIMULATION_CSVS",
@@ -31,6 +32,9 @@ __all__ = [
     "Strategy",
     "StrategySimulationBatch",
     "StrategySimulation",
+    "StrategyStressRow",
     "StrategyRun",
+    "StressReport",
+    "StressTest",
     "TradingHours",
 ]
