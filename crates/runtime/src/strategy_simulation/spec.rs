@@ -6,7 +6,7 @@ use monte_engine::SourceExchange;
 use monte_execution::FeeBps;
 use monte_market_data::replay::{
     recorded_base_asset, recorded_kraken_futures_definition, recorded_size_rules,
-    size_units_for_step,
+    recorded_tick_sizes, size_units_for_step,
 };
 use monte_simulator::{
     KrakenFuturesRules, LighterAccountType, OrderBookExchangeSimulator,
@@ -192,15 +192,7 @@ impl SimulationSpec {
                 .tick_sizes
                 .entry(instrument.clone())
                 .or_insert(tick_size);
-            let ticks = configured / tick_size;
-            if !ticks.is_finite()
-                || ticks.round() < 1.
-                || (ticks - ticks.round()).abs() > ticks * 1e-9
-            {
-                bail!(
-                    "{instrument} tick_size {configured} must be a positive multiple of {tick_size}"
-                );
-            }
+            check_tick_multiple(instrument, configured, tick_size)?;
             spec.kraken_futures.insert(
                 instrument.clone(),
                 KrakenFuturesRules {
@@ -211,6 +203,7 @@ impl SimulationSpec {
             );
         }
         spec.validate_with_registry(validation_registry)?;
+        spec.resolve_recorded_ticks()?;
         spec.fees = resolve_fees(&spec.simulators, &raw.fees_bps)?;
         let order_rules = spec.resolve_order_rules(&futures_sizes)?;
         let simulated: BTreeSet<&InstrumentId> = spec
@@ -250,6 +243,57 @@ impl SimulationSpec {
             funding,
             ..spec
         })
+    }
+
+    /// Resolve each simulated instrument's tick size from the segments
+    /// overlapping `[start_ns, end_ns]`, extending the Kraken Futures rule to
+    /// every other venue with a single fixed recorded tick.
+    fn resolve_recorded_ticks(&mut self) -> Result<()> {
+        let simulated: Vec<InstrumentId> = self
+            .simulators
+            .iter()
+            .map(|simulator| simulator.instrument.clone())
+            .collect();
+        for instrument in simulated {
+            if self.kraken_futures.contains_key(&instrument) {
+                continue;
+            }
+            let recorded = recorded_tick_sizes(
+                &self.market_data_root,
+                instrument.as_str(),
+                self.start_ns,
+                self.end_ns,
+            )
+            .with_context(|| format!("failed to read {instrument}'s recorded tick size"))?;
+            if recorded.is_empty() {
+                if !self.tick_sizes.contains_key(&instrument) {
+                    eprintln!(
+                        "MONTE_SIM_WARNING: {instrument} has no recorded tick size; \
+                         using default_tick_size {} (set tick_sizes.{instrument} to fix)",
+                        self.default_tick_size
+                    );
+                }
+                continue;
+            }
+            if let Some(&configured) = self.tick_sizes.get(&instrument) {
+                for &tick_size in &recorded {
+                    check_tick_multiple(&instrument, configured, tick_size)?;
+                }
+            } else if recorded.len() == 1 {
+                self.tick_sizes.insert(instrument, recorded[0]);
+            } else {
+                let values = recorded
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                bail!(
+                    "{instrument} recorded tick size changed during replay ({values}); \
+                     set tick_sizes.{instrument} to a common multiple"
+                );
+            }
+        }
+        Ok(())
     }
 
     /// The rules of every simulated instrument and every one the spec gives
@@ -413,6 +457,18 @@ impl SimulationSpec {
         }
         Ok(())
     }
+}
+
+fn check_tick_multiple(
+    instrument: &InstrumentId,
+    configured: f64,
+    tick_size: f64,
+) -> Result<()> {
+    let ticks = configured / tick_size;
+    if !ticks.is_finite() || ticks.round() < 1.0 || (ticks - ticks.round()).abs() > ticks * 1e-9 {
+        bail!("{instrument} tick_size {configured} must be a positive multiple of {tick_size}");
+    }
+    Ok(())
 }
 
 /// Every simulated instrument's fees, each side from `overrides` if it gives
@@ -1859,6 +1915,171 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("monte-{name}-{id}"));
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    fn write_test_avro_with_def(path: &Path, definition: &serde_json::Value) {
+        fn push_varint(buf: &mut Vec<u8>, value: i64) {
+            let mut n = ((value << 1) ^ (value >> 63)) as u64;
+            while (n & !0x7f) != 0 {
+                buf.push(((n & 0x7f) as u8) | 0x80);
+                n >>= 7;
+            }
+            buf.push(n as u8);
+        }
+        fn push_bytes(buf: &mut Vec<u8>, bytes: &[u8]) {
+            push_varint(buf, bytes.len() as i64);
+            buf.extend_from_slice(bytes);
+        }
+
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).unwrap();
+        }
+        let def_bytes = serde_json::to_vec(definition).unwrap();
+        let mut buf = Vec::new();
+        buf.extend_from_slice(b"Obj\x01");
+        push_varint(&mut buf, 2);
+        push_bytes(&mut buf, b"avro.schema");
+        push_bytes(&mut buf, br#"{"type":"record","name":"R","fields":[]}"#);
+        push_bytes(&mut buf, b"market_definition");
+        push_bytes(&mut buf, &def_bytes);
+        buf.push(0);
+        buf.extend_from_slice(&[0u8; 16]);
+        fs::write(path, buf).unwrap();
+    }
+
+    fn write_tick_spec(
+        dir: &Path,
+        market_data_root: &Path,
+        instrument: &str,
+        extra_instruments: &[&str],
+        start_ns: u64,
+        end_ns: u64,
+        tick_size: Option<f64>,
+    ) -> PathBuf {
+        let mut all_instruments = vec![instrument];
+        all_instruments.extend_from_slice(extra_instruments);
+        let feeds: Vec<_> = all_instruments
+            .iter()
+            .map(|id| serde_json::json!({ "instrument": id }))
+            .collect();
+        fs::write(
+            dir.join("strategy.json"),
+            serde_json::to_string_pretty(&serde_json::json!({
+                "actors": [],
+                "signals": [],
+                "feeds": feeds,
+                "pnl_monitor_params": {
+                    "drawdown_reduce": 1,
+                    "drawdown_shutdown": 2
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let mut tick_sizes = serde_json::Map::new();
+        if let Some(t) = tick_size {
+            tick_sizes.insert(instrument.to_owned(), serde_json::json!(t));
+        }
+        let cfg = serde_json::json!({
+            "strategy_path": "strategy.json",
+            "market_data_root": market_data_root,
+            "instruments": all_instruments,
+            "start_ns": start_ns,
+            "end_ns": end_ns,
+            "default_tick_size": 0.000001,
+            "tick_sizes": tick_sizes,
+            "simulator": {
+                "instrument": instrument,
+                "submit_latency_ms": 0,
+                "cancel_latency_ms": 0
+            }
+        });
+        let path = dir.join("simulation.json");
+        fs::write(&path, serde_json::to_string_pretty(&cfg).unwrap()).unwrap();
+        path
+    }
+
+    #[test]
+    fn recorded_tick_validates_multiples_across_definition_kinds_and_segment_changes() {
+        let dir = test_dir("recorded_tick_validation");
+        let md = dir.join("md");
+
+        // 1. Decimal text (BYBIT): 0.1 in [1,100), 0.5 in [100,200).
+        write_test_avro_with_def(
+            &md.join("bybit/linear/events/BTCUSDT/1970/01/01/1_100.avro"),
+            &serde_json::json!({"instrument": "BYBIT.BTCUSDTP", "tick_size": "0.1", "qty_step": "0.001"}),
+        );
+        write_test_avro_with_def(
+            &md.join("bybit/linear/events/BTCUSDT/1970/01/01/100_200.avro"),
+            &serde_json::json!({"instrument": "BYBIT.BTCUSDTP", "tick_size": "0.5", "qty_step": "0.001"}),
+        );
+
+        // Older segment alone uses 0.1 when tick_sizes is omitted.
+        let p = write_tick_spec(&dir, &md, "BYBIT.BTCUSDTP", &[], 10, 90, None);
+        let spec = SimulationSpec::from_path(&p).unwrap();
+        assert_eq!(spec.tick_sizes[&InstrumentId::from("BYBIT.BTCUSDTP")], 0.1);
+
+        // Coarser whole multiple (0.5 on 0.1) is accepted.
+        let p = write_tick_spec(&dir, &md, "BYBIT.BTCUSDTP", &[], 10, 90, Some(0.5));
+        let spec = SimulationSpec::from_path(&p).unwrap();
+        assert_eq!(spec.tick_sizes[&InstrumentId::from("BYBIT.BTCUSDTP")], 0.5);
+
+        // Finer tick (0.05 on 0.1) is refused.
+        let p = write_tick_spec(&dir, &md, "BYBIT.BTCUSDTP", &[], 10, 90, Some(0.05));
+        let err = SimulationSpec::from_path(&p).unwrap_err().to_string();
+        assert!(err.contains("BYBIT.BTCUSDTP"), "{err}");
+        assert!(err.contains("0.05") && err.contains("0.1"), "{err}");
+
+        // Spanning both segments (0.1 and 0.5) with none configured stops.
+        let p = write_tick_spec(&dir, &md, "BYBIT.BTCUSDTP", &[], 10, 150, None);
+        let err = SimulationSpec::from_path(&p).unwrap_err().to_string();
+        assert!(err.contains("tick_sizes"), "{err}");
+
+        // Spanning both segments with a common multiple (0.5) succeeds.
+        let p = write_tick_spec(&dir, &md, "BYBIT.BTCUSDTP", &[], 10, 150, Some(0.5));
+        assert!(SimulationSpec::from_path(&p).is_ok());
+
+        // 2. Decimals count (LIGHTER): price_decimals=1 => 0.1; finer tick 0.05 refused.
+        write_test_avro_with_def(
+            &md.join("lighter/perp/events/BTC/1970/01/01/1_100.avro"),
+            &serde_json::json!({"instrument": "LIGHTER.BTCUSDCP", "price_decimals": 1, "size_decimals": 4}),
+        );
+        let p = write_tick_spec(&dir, &md, "LIGHTER.BTCUSDCP", &[], 10, 90, Some(0.05));
+        assert!(SimulationSpec::from_path(&p).is_err());
+
+        // 3. Raw integers (KURU2): tick_size=100, price_precision=100_000_000 => 1e-6; finer 5e-7 refused.
+        write_test_avro_with_def(
+            &md.join("kuru2/incremental/0xabc/1970/01/01/1_100.avro"),
+            &serde_json::json!({
+                "instrument": "KURU2.MONUSDC",
+                "tick_size": 100,
+                "price_precision": 100_000_000,
+                "size_precision": "10000000000",
+                "quote_decimals": 6
+            }),
+        );
+        let p = write_tick_spec(&dir, &md, "KURU2.MONUSDC", &[], 10, 90, Some(5e-7));
+        assert!(SimulationSpec::from_path(&p).is_err());
+
+        // 4. Signal-only instrument with no tick does not stop or alter simulated tick.
+        let p = write_tick_spec(
+            &dir,
+            &md,
+            "BYBIT.BTCUSDTP",
+            &["HYPERLIQUID.BTCUSDCP"],
+            10,
+            90,
+            None,
+        );
+        let spec = SimulationSpec::from_path(&p).unwrap();
+        assert_eq!(spec.tick_sizes[&InstrumentId::from("BYBIT.BTCUSDTP")], 0.1);
+        assert!(
+            !spec
+                .tick_sizes
+                .contains_key(&InstrumentId::from("HYPERLIQUID.BTCUSDCP"))
+        );
+
+        fs::remove_dir_all(dir).unwrap();
     }
 }
 

@@ -105,18 +105,12 @@ pub fn recorded_kraken_futures_definition(
     end: u64,
 ) -> Result<Option<(monte_venues::kraken::MarketDefinition, RecordedSizeRules)>> {
     use super::recorded_markets::{MARKET_DEFINITION_KEY, market_dir_name};
-    use crate::avro_files::{discover_avro_files, parse_avro_file_name};
     let root = market_data_root.join("kraken/events");
     let Some(dir) = market_dir_name(&root, instrument)? else {
         return Ok(None);
     };
-    let (start, end) = (i64::try_from(start)?, i64::try_from(end)?);
     let mut selected = None;
-    for path in discover_avro_files(&root.join(dir), start, end)? {
-        let window = parse_avro_file_name(&path).context("invalid Kraken segment name")?;
-        if window.start_ns > end || window.stop_ns.is_some_and(|stop| stop <= start) {
-            continue;
-        }
+    for path in overlapping_segments(&root.join(dir), start, end)? {
         let raw = crate::avro_decode::read_header_metadata(&path, MARKET_DEFINITION_KEY)?
             .context("missing Kraken Futures market definition")?;
         let value: Value = serde_json::from_slice(&raw)?;
@@ -136,6 +130,209 @@ pub fn recorded_kraken_futures_definition(
         selected = Some(rules);
     }
     Ok(selected)
+}
+
+/// Distinct positive tick sizes recorded for `instrument` across the segments
+/// overlapping `[start, end]`, in segment order.
+///
+/// Reads each overlapping segment's `market_definition` header, falling back to
+/// `legacy-market.json` for a segment without a definition header. Returns an
+/// empty list for venues without a single fixed tick here (Hyperliquid,
+/// Polymarket, Kalshi, AMMs, Crystal, Kuru v1, and venues outside the recorded
+/// rules table), for an instrument with no overlapping segments, or when no
+/// tick is recorded.
+pub fn recorded_tick_sizes(
+    market_data_root: &Path,
+    instrument: &str,
+    start: u64,
+    end: u64,
+) -> Result<Vec<f64>> {
+    use super::recorded_markets::{LEGACY_MARKET_FILE, MARKET_DEFINITION_KEY, market_dir_name};
+    let Some((stream, recorded_name, read_tick)) = tick_stream_and_reader(instrument) else {
+        return Ok(Vec::new());
+    };
+    let stream_root = market_data_root.join(stream);
+    let Some(dir) = market_dir_name(&stream_root, &recorded_name)? else {
+        return Ok(Vec::new());
+    };
+    let market_dir = stream_root.join(&dir);
+    let segments = overlapping_segments(&market_dir, start, end)?;
+    if segments.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let mut legacy_tick: Option<Option<f64>> = None;
+    let mut ticks: Vec<f64> = Vec::new();
+    for path in segments {
+        let tick = match crate::avro_decode::read_header_metadata(&path, MARKET_DEFINITION_KEY)? {
+            Some(raw) => {
+                let value: Value = serde_json::from_slice(&raw)
+                    .with_context(|| format!("invalid market_definition in {}", path.display()))?;
+                read_tick(&value)
+                    .with_context(|| format!("{instrument}'s tick size in {}", path.display()))?
+            }
+            None => match legacy_tick {
+                Some(cached) => cached,
+                None => {
+                    let sidecar_path = market_dir.join(LEGACY_MARKET_FILE);
+                    let parsed = match std::fs::read(&sidecar_path) {
+                        Ok(raw) => {
+                            let sidecar: Value = serde_json::from_slice(&raw)
+                                .with_context(|| format!("invalid {}", sidecar_path.display()))?;
+                            read_tick(&sidecar["market"]).with_context(|| {
+                                format!("{instrument}'s tick size in {}", sidecar_path.display())
+                            })?
+                        }
+                        Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+                        Err(err) => {
+                            return Err(err).with_context(|| {
+                                format!("failed to read {}", sidecar_path.display())
+                            });
+                        }
+                    };
+                    legacy_tick = Some(parsed);
+                    parsed
+                }
+            },
+        };
+        if let Some(tick) = tick
+            && !ticks
+                .iter()
+                .any(|&existing| (tick - existing).abs() <= existing.max(tick) * 1e-12)
+        {
+            ticks.push(tick);
+        }
+    }
+    Ok(ticks)
+}
+
+fn overlapping_segments(
+    market_dir: &Path,
+    start: u64,
+    end: u64,
+) -> Result<Vec<std::path::PathBuf>> {
+    use crate::avro_files::{discover_avro_files, parse_avro_file_name};
+    let (start, end) = (i64::try_from(start)?, i64::try_from(end)?);
+    let mut paths = Vec::new();
+    for path in discover_avro_files(market_dir, start, end)? {
+        let window = parse_avro_file_name(&path)
+            .with_context(|| format!("invalid segment name {}", path.display()))?;
+        if window.start_ns > end || window.stop_ns.is_some_and(|stop| stop <= start) {
+            continue;
+        }
+        paths.push(path);
+    }
+    Ok(paths)
+}
+
+type ReadTick = fn(&Value) -> Result<Option<f64>>;
+
+fn tick_stream_and_reader(instrument: &str) -> Option<(&'static str, String, ReadTick)> {
+    let (venue, symbol) = instrument.split_once('.')?;
+    let (stream, read): (&str, ReadTick) = match venue {
+        "ASTER" => ("aster/events", tick_size_field),
+        "ATLAS" if monte_core::is_perp_symbol(symbol) => ("atlas/perp/events", tick_size_field),
+        "ATLAS" => ("atlas/spot/events", tick_size_field),
+        "BASED" if monte_core::is_perp_symbol(symbol) => ("based/perp/events", tick_size_field),
+        "BASED" => ("based/spot/events", tick_size_field),
+        "BINANCE" if monte_core::is_perp_symbol(symbol) => ("binance/usdm/events", tick_size_field),
+        "BINANCE" => ("binance/spot/events", tick_size_field),
+        "BITGET" if monte_core::is_perp_symbol(symbol) => ("bitget/perp/events", tick_size_field),
+        "BITGET" => ("bitget/spot/events", tick_size_field),
+        "BYBIT" if monte_core::is_perp_symbol(symbol) => ("bybit/linear/events", tick_size_field),
+        "BYBIT" => ("bybit/spot/events", tick_size_field),
+        "EDGEX" => ("edgex/perp/events", tick_size_field),
+        "OKX" if monte_core::is_perp_symbol(symbol) => ("okx/swap/events", tick_size_field),
+        "OKX" => ("okx/spot/events", tick_size_field),
+        "ONDO" => ("ondo/perp/events", tick_size_field),
+        "EXTENDED" if monte_core::is_perp_symbol(symbol) => {
+            ("extended/perp/events", price_tick_field)
+        }
+        "EXTENDED" => ("extended/spot/events", price_tick_field),
+        "PHOENIX" => ("phoenix/events", price_tick_field),
+        "QFEX" => ("qfex/events", price_tick_field),
+        "TRAVIX" => ("travix/events", price_tick_field),
+        "COINBASE" => ("coinbase/events", quote_increment_field),
+        "KRAKEN" => ("kraken/events", tick_size_field),
+        "LIGHTER" if monte_core::is_perp_symbol(symbol) => {
+            ("lighter/perp/events", price_decimals_tick)
+        }
+        "LIGHTER" => ("lighter/spot/events", price_decimals_tick),
+        "HELLOTRADE" => ("hellotrade/events", price_precision_tick),
+        "KURU2" => ("kuru2/incremental", kuru2_tick),
+        "AFPERPS" => ("afperps/order_events", afperps_tick),
+        _ => return None,
+    };
+    let recorded_name = format!("{}.{symbol}", monte_core::persisted_venue(venue));
+    Some((stream, recorded_name, read))
+}
+
+fn positive_tick(field: &str, value: Option<f64>) -> Result<Option<f64>> {
+    match value {
+        None => Ok(None),
+        Some(tick) if tick.is_finite() && tick > 0.0 => Ok(Some(tick)),
+        Some(tick) => anyhow::bail!("{field} {tick} is not a positive finite number"),
+    }
+}
+
+fn tick_size_field(definition: &Value) -> Result<Option<f64>> {
+    positive_tick("tick_size", decimal_field(definition, "tick_size")?)
+}
+
+fn price_tick_field(definition: &Value) -> Result<Option<f64>> {
+    positive_tick("price_tick", decimal_field(definition, "price_tick")?)
+}
+
+fn quote_increment_field(definition: &Value) -> Result<Option<f64>> {
+    positive_tick(
+        "quote_increment",
+        decimal_field(definition, "quote_increment")?,
+    )
+}
+
+fn price_decimals_tick(definition: &Value) -> Result<Option<f64>> {
+    match definition["price_decimals"].as_u64() {
+        Some(decimals) => positive_tick(
+            "price_decimals",
+            Some(10f64.powi(-i32::try_from(decimals)?)),
+        ),
+        None => Ok(None),
+    }
+}
+
+fn price_precision_tick(definition: &Value) -> Result<Option<f64>> {
+    match definition["price_precision"].as_i64() {
+        Some(precision) if precision >= 0 => positive_tick(
+            "price_precision",
+            Some(10f64.powi(-i32::try_from(precision)?)),
+        ),
+        _ => Ok(None),
+    }
+}
+
+fn kuru2_tick(definition: &Value) -> Result<Option<f64>> {
+    match (
+        definition["tick_size"].as_u64(),
+        definition["price_precision"].as_u64(),
+    ) {
+        (Some(tick), Some(precision)) if precision > 0 => {
+            positive_tick("tick_size", Some(tick as f64 / precision as f64))
+        }
+        _ => Ok(None),
+    }
+}
+
+fn afperps_tick(definition: &Value) -> Result<Option<f64>> {
+    match (
+        definition["tick_size"].as_u64(),
+        definition["price_decimals"].as_u64(),
+    ) {
+        (Some(tick), Some(decimals)) => positive_tick(
+            "tick_size",
+            Some(tick as f64 / 10f64.powi(i32::try_from(decimals)?)),
+        ),
+        _ => Ok(None),
+    }
 }
 
 /// The base asset `instrument`'s recorded definition names, such as `MON`.
@@ -1173,5 +1370,120 @@ mod tests {
                 min_quantity: None,
             }
         );
+    }
+
+    #[test]
+    fn recorded_tick_sizes_follows_replay_interval_and_handles_all_kinds() {
+        let root = scratch("recorded_tick_sizes_intervals");
+
+        // Decimal text (BYBIT) across two segments with different ticks.
+        let bybit_dir = root.join("bybit/linear/events/BTCUSDT/1970/01/01");
+        write_segment(
+            &bybit_dir.join("1_100.avro"),
+            &json!({
+                "instrument": "BYBIT.BTCUSDTP",
+                "tick_size": "0.1",
+                "qty_step": "0.001",
+            }),
+        );
+        // Same tick, different qty_step -> still one tick.
+        write_segment(
+            &bybit_dir.join("100_200.avro"),
+            &json!({
+                "instrument": "BYBIT.BTCUSDTP",
+                "tick_size": "0.1",
+                "qty_step": "0.01",
+            }),
+        );
+        // New tick in later segment.
+        write_segment(
+            &bybit_dir.join("200_300.avro"),
+            &json!({
+                "instrument": "BYBIT.BTCUSDTP",
+                "tick_size": "0.5",
+                "qty_step": "0.01",
+            }),
+        );
+        assert_eq!(
+            recorded_tick_sizes(&root, "BYBIT.BTCUSDTP", 10, 190).unwrap(),
+            vec![0.1]
+        );
+        assert_eq!(
+            recorded_tick_sizes(&root, "BYBIT.BTCUSDTP", 10, 250).unwrap(),
+            vec![0.1, 0.5]
+        );
+
+        // Decimals count (LIGHTER).
+        let lighter_dir = root.join("lighter/perp/events/BTC/1970/01/01");
+        write_segment(
+            &lighter_dir.join("1_100.avro"),
+            &json!({"instrument": "LIGHTER.BTCUSDCP", "price_decimals": 1}),
+        );
+        assert_eq!(
+            recorded_tick_sizes(&root, "LIGHTER.BTCUSDCP", 10, 90).unwrap(),
+            vec![0.1]
+        );
+
+        // Raw integers via KURU2 legacy sidecar when segment has no definition header.
+        let kuru2_market = root.join("kuru2/incremental/0xabc");
+        let kuru2_seg_dir = kuru2_market.join("1970/01/01");
+        fs::create_dir_all(&kuru2_seg_dir).unwrap();
+        // Minimal Avro OCF file with no market_definition metadata.
+        let schema =
+            apache_avro::Schema::parse_str(r#"{"type":"record","name":"R","fields":[]}"#).unwrap();
+        let writer = apache_avro::Writer::new(&schema, Vec::new());
+        fs::write(
+            kuru2_seg_dir.join("1_100.avro"),
+            writer.into_inner().unwrap(),
+        )
+        .unwrap();
+        write_legacy_market(
+            &kuru2_market,
+            "kuru2",
+            "KURU2.MONUSDC",
+            json!({"tick_size": 100, "price_precision": 100_000_000}),
+            json!({}),
+        );
+        assert_eq!(
+            recorded_tick_sizes(&root, "KURU2.MONUSDC", 10, 90).unwrap(),
+            vec![1e-6]
+        );
+
+        // Raw integers (AFPERPS).
+        let af_dir = root.join("afperps/order_events/MON/1970/01/01");
+        write_segment(
+            &af_dir.join("1_100.avro"),
+            &json!({"instrument": "AFPERPS.MONUSD", "tick_size": 5, "price_decimals": 4}),
+        );
+        assert_eq!(
+            recorded_tick_sizes(&root, "AFPERPS.MONUSD", 10, 90).unwrap(),
+            vec![0.0005]
+        );
+
+        // Kraken spot with optional tick_size absent -> empty (not recorded).
+        let kraken_dir = root.join("kraken/events/XBTUSD/1970/01/01");
+        write_segment(
+            &kraken_dir.join("1_100.avro"),
+            &json!({"instrument": "KRAKEN.BTCUSD", "price_precision": 1, "qty_precision": 4}),
+        );
+        assert!(
+            recorded_tick_sizes(&root, "KRAKEN.BTCUSD", 10, 90)
+                .unwrap()
+                .is_empty()
+        );
+
+        // Hyperliquid is excluded -> empty.
+        let hl_dir = root.join("hyperliquid/events/BTC/1970/01/01");
+        write_segment(
+            &hl_dir.join("1_100.avro"),
+            &json!({"instrument": "HYPERLIQUID.BTCUSDCP", "max_price_decimals": 5}),
+        );
+        assert!(
+            recorded_tick_sizes(&root, "HYPERLIQUID.BTCUSDCP", 10, 90)
+                .unwrap()
+                .is_empty()
+        );
+
+        fs::remove_dir_all(root).unwrap();
     }
 }

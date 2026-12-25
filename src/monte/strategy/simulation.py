@@ -6,6 +6,7 @@ import math
 import os
 from pathlib import Path
 import subprocess
+import warnings
 from typing import Any, Collection, Literal, Mapping, Sequence
 
 from monte._cargo import (
@@ -421,6 +422,7 @@ class StrategySimulationBatch:
                 f"stdout:\n{completed.stdout}\n"
                 f"stderr:\n{completed.stderr}"
             )
+        _emit_simulation_warnings(completed.stderr)
 
         return SimulationBatchResult(
             summary=json.loads(completed.stdout),
@@ -555,6 +557,7 @@ class StrategySimulation:
                 f"stdout:\n{completed.stdout}\n"
                 f"stderr:\n{completed.stderr}"
             )
+        _emit_simulation_warnings(completed.stderr)
 
         return SimulationResult(
             summary=json.loads(completed.stdout),
@@ -565,6 +568,19 @@ class StrategySimulation:
 
     def _infer_instruments(self) -> list[str]:
         return [str(feed["instrument"]) for feed in self.strategy.to_dict()["feeds"]]
+
+
+_SIMULATION_WARNING_PREFIX = "MONTE_SIM_WARNING: "
+
+
+def _emit_simulation_warnings(stderr: str) -> None:
+    for line in stderr.splitlines():
+        if line.startswith(_SIMULATION_WARNING_PREFIX):
+            warnings.warn(
+                line.removeprefix(_SIMULATION_WARNING_PREFIX),
+                UserWarning,
+                stacklevel=3,
+            )
 
 
 def _add_simulator_payload(

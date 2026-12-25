@@ -428,8 +428,8 @@ Top-level simulation fields:
 | `start_ns` | yes | Trading start timestamp in nanoseconds. |
 | `end_ns` | yes | Trading end timestamp in nanoseconds. Must be greater than `start_ns`. |
 | `init_ns` | no | Warmup timestamp. Must be less than or equal to `start_ns`. |
-| `default_tick_size` | yes | Positive default tick size. |
-| `tick_sizes` | no | Instrument-specific tick-size overrides. |
+| `default_tick_size` | yes | Positive fallback tick size used for simulated instruments that neither set `tick_sizes` nor have a recorded tick for the replay window (emits a warning). Precedence for each simulated instrument: explicit `tick_sizes` (must be a positive whole multiple of every recorded tick in `[start_ns, end_ns]`), else the recorded tick from overlapping segments (or `legacy-market.json` if a segment predates definition headers), else `default_tick_size`. |
+| `tick_sizes` | no | Instrument-specific tick-size overrides. Must be a positive whole multiple of every recorded tick in `[start_ns, end_ns]`; when omitted for a simulated instrument, the simulator uses the recorded tick if available, else falls back to `default_tick_size` with a warning. See [Tick sizes](#tick-sizes). |
 | `size_steps` | no | Instrument-specific size steps: every size a reducing actor sends is a whole number of one. Defaults to the instrument's recording (KURU2 and Kuru `size_precision`, Aftermath Perps `lot_size`, HelloTrade `quantity_increment` or else `quantity_precision`, Hyperliquid `sz_decimals`, Lighter `size_decimals`, EdgeX and Extended `size_step`, Kraken `qty_precision`, OKX `lot_size * contract_value`, Binance and Based `step_size`, Bitget and Bybit `qty_step`, Coinbase `base_increment`, Polymarket 0.01-share lot, QFEX `quantity_step`, Travix `quantity_step`). |
 | `min_order_notionals` | no | Instrument-specific minimum order values, in quote currency (`notional = price × quantity`). Defaults to the instrument's recording (KURU2 `min_quote_notional`, Crystal `min_size`, Lighter `min_quote_amount`, Kraken `min_quote_amount`, Binance and Based `min_notional`, Bitget and Bybit `min_notional`, Coinbase `quote_min_size`, Travix `min_notional`), where its segments carry it, and for Hyperliquid to the live order entry minimum (10 USDC for main-dex perps, 1 USDC for HIP-4 outcomes). |
 | `fees_bps` | no | Instrument-to-fees map, in bps of notional (`price × quantity`), e.g. `{"KURU2.MONUSDC": {"maker": 0, "taker": 1}}` (`maker` = passive resting fill, `taker` = aggressive crossing fill); a negative fee is a rebate (the venue pays you). Each simulated instrument's fees default to its venue's lowest-volume tier (`default_fee_bps` in `crates/venues/src/fees.rs`, or the selected `account_type` tier on Lighter); a side given replaces that side's default. An instrument with no default must give both. Each must be below 100 bps in magnitude, and name a simulated instrument. |
@@ -441,6 +441,31 @@ Top-level simulation fields:
 | `output` | no | Output paths for single-case specs. |
 
 A simulated instrument also takes its minimum order quantity from its recording (Kuru `min_size`, HelloTrade `min_quantity`, Lighter `min_base_amount`, EdgeX and Extended `min_order_size`, Kraken `min_base_amount`, OKX `min_size * contract_value`, Binance and Based `min_qty`, Bitget `min_size`, Bybit `min_order_qty`, Coinbase `base_min_size`, Polymarket `min_order_size`, QFEX `min_quantity`, Travix `min_quantity`), where its segments carry it.
+
+### Tick sizes
+
+For each simulated instrument, the simulator checks segments overlapping
+`[start_ns, end_ns]` for a recorded tick size (falling back to
+`legacy-market.json` when a segment predates `market_definition` headers).
+Signal-only instruments are not checked. If the recorded tick changes inside
+the replay window, `tick_sizes` must be set to a common multiple.
+
+Recorded ticks are read from:
+
+- `tick_size`: ATLAS, Aster (read from its definition, though unused for now because Aster cannot be simulated yet), Based, Binance, Bitget, Bybit, EdgeX, Kraken, OKX, Ondo
+- `price_tick`: Extended, Phoenix, QFEX, Travix
+- `quote_increment`: Coinbase
+- `10^-price_decimals`: Lighter
+- `10^-price_precision`: HelloTrade
+- `tick_size / price_precision`: KURU2
+- `tick_size / 10^price_decimals`: Aftermath Perps
+
+Venues without a single fixed recorded tick here fall back to
+`default_tick_size` with a warning when `tick_sizes` is unset: Hyperliquid
+(price-level-dependent grid), Polymarket (tick can change mid-recording),
+Kalshi (multiple price-range steps), Uniswap and other AMMs, Crystal, Kuru v1
+(no fixed tick in recorded definitions), and Gate, Crypto.com, KuCoin, Upbit
+(not in the recorded-rules table).
 
 ### Gas
 
