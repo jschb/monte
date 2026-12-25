@@ -121,24 +121,25 @@ events, `82` trades, `30,399` cancels), blocks already arrive on Monad's ~400 ms
 cadence, so per-packet (`--batch-ms 0`) and `100 ms` batching yield nearly
 identical results.
 
-**10 s hold (`4,800` probes, `88` really filled, `100` usable for queue error):**
+**10 s hold (`4,800` probes, `85` really filled, `99` usable for queue error):**
 
 | Model | Per packet avg error (bias) | 100 ms batched avg error (bias) | Caught | False | Missed |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| `power, exponent 1` | 10.6% (-10.6%) | 9.9% (-9.9%) | 85 | 0 | 3 |
-| `power, exponent 2` (default) | 1.5% (-1.5%) | 1.5% (-1.4%) | 85 | 0 | 3 |
-| `power, exponent 3` | 0.4% (-0.4%) | 0.4% (-0.4%) | 85 | 0 | 3 |
-| `risk_averse` | 0.0% (+0.0%) | 0.0% (+0.0%) | 85 | 0 | 3 |
+| `power, exponent 1` | 10.7% (-10.7%) | 10.7% (-10.6%) | 82 | 0 | 3 |
+| `power, exponent 2` (default) | 1.0% (-1.0%) | 1.0% (-1.0%) | 82 | 0 | 3 |
+| `power, exponent 3` | 0.1% (-0.1%) | 0.1% (-0.1%) | 82 | 0 | 3 |
+| `risk_averse` | 0.0% (+0.0%) | 0.0% (+0.0%) | 82 | 0 | 3 |
 
 - Default minus `risk_averse` queue error (90% block bootstrap, block length
-  `max(60 s, hold)`): `+0.9%` to `+2.2%` in both modes; `power, exponent 3`
-  also has lower average error in this sample (`0.4%` vs `1.5%`); fill outcomes
-  are identical (`85` caught, `0` false, `3` missed) across all four models.
+  `max(60 s, hold)`): `+0.5%` to `+1.6%` per packet (`+0.5%` to `+1.5%`
+  batched); `power, exponent 3` also has lower average error in this sample
+  (`0.1%` vs `1.0%`); fill outcomes are identical (`82` caught, `0` false, `3`
+  missed) across all four models.
 - With `--per-event` (diagnostic mode using information a level feed does not
-  give) at `10 s` hold (`100` usable orders): default drops from `1.5%` to
-  `0.0%`, exponent 1 from `10.6%` to `0.0%`, `risk_averse` stays `0.0%`, and
-  fills move from `85 / 0 / 3` to `87 / 0 / 1` for every model.
-- Only `100` orders were usable at `10 s` hold and `1` at `60 s` hold (`4,668`
+  give) at `10 s` hold (`99` usable orders): default drops from `1.0%` to
+  `0.0%`, exponent 1 from `10.7%` to `0.0%`, `risk_averse` stays `0.0%`, and
+  fills move from `82 / 0 / 3` to `84 / 0 / 1` for every model.
+- Only `99` orders were usable at `10 s` hold and `0` at `60 s` hold (`4,668`
   probes, `460` really filled; fill outcomes were `457` caught / `0` false /
   `3` missed for `power (k=2, 3)` and `risk_averse`, and `457` / `1` false /
   `3` missed for `power (k=1)`).
@@ -158,19 +159,20 @@ cargo run -p monte-market-data --example queue_calibration -- \
 A cancel and same-size requote inside one packet leaves the aggregate level
 total unchanged, so no level model can see the queue move. On the smaller
 October `KURU2.MONUSDC` fixture (`485` packets, `8,800` order events, `46`
-trades, `4,368` cancels), this netting dominates the small sample (**only `26`
-usable orders at `10 s` hold**, `0` at `60 s`). Switching to the `--per-event`
-diagnostic mode (information a level feed does not give) removes the netting
-and drops both error and missed fills sharply:
+trades, `4,368` cancels), timestamps have whole-second resolution, so `98` of
+its `485` packets hold two or three blocks. This netting dominates the small
+sample (**only `29` usable orders at `10 s` hold**, `0` at `60 s`). Switching
+to the `--per-event` diagnostic mode (information a level feed does not give)
+removes the netting and drops both error and missed fills sharply:
 
-**10 s hold (`1,836` probes, `110` really filled, `26` usable for queue error):**
+**10 s hold (`1,836` probes, `91` really filled, `29` usable for queue error):**
 
 | Model | Per packet avg error (bias) | Per packet fills (`caught / false / missed`) | Per-event diagnostic avg error (bias) | Per-event diagnostic fills (`caught / false / missed`) |
 | --- | ---: | ---: | ---: | ---: |
-| `power, exponent 1` | 21.8% (+21.8%) | 93 / 0 / 17 | 0.8% (+0.8%) | 107 / 0 / 3 |
-| `power, exponent 2` (default) | 22.3% (+22.3%) | 93 / 0 / 17 | 1.3% (+1.3%) | 107 / 0 / 3 |
-| `power, exponent 3` | 22.3% (+22.3%) | 93 / 0 / 17 | 1.3% (+1.3%) | 107 / 0 / 3 |
-| `risk_averse` | 22.3% (+22.3%) | 93 / 0 / 17 | 1.3% (+1.3%) | 107 / 0 / 3 |
+| `power, exponent 1` | 25.1% (+25.1%) | 76 / 0 / 15 | 1.0% (+0.4%) | 88 / 0 / 3 |
+| `power, exponent 2` (default) | 25.7% (+25.7%) | 76 / 0 / 15 | 1.2% (+1.1%) | 88 / 0 / 3 |
+| `power, exponent 3` | 25.9% (+25.9%) | 76 / 0 / 15 | 1.1% (+1.1%) | 88 / 0 / 3 |
+| `risk_averse` | 25.9% (+25.9%) | 76 / 0 / 15 | 1.1% (+1.1%) | 88 / 0 / 3 |
 
 ## Per venue
 
