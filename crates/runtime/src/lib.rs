@@ -34,6 +34,7 @@ pub mod kraken;
 pub mod lighter;
 pub(crate) mod live_feed_health;
 pub mod markout_mark;
+pub(crate) mod markouts;
 pub mod okx;
 mod onchain;
 pub mod order_rules;
