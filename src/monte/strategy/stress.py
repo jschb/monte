@@ -137,6 +137,15 @@ class StressReport:
         if base not in scenario_names:
             raise ValueError(f"base scenario {base!r} is not in scenarios {list(scenario_names)}")
 
+        for strategy in strategy_names:
+            if strategy not in summaries:
+                raise ValueError(f"missing summaries for strategy {strategy!r}")
+            for scenario in scenario_names:
+                if scenario not in summaries[strategy]:
+                    raise ValueError(
+                        f"missing summary for strategy {strategy!r} under scenario {scenario!r}"
+                    )
+
         has_gas = any(
             summaries[strategy][scenario].get("pnl_after_gas") is not None
             for strategy in strategy_names
@@ -146,14 +155,8 @@ class StressReport:
 
         pnls: dict[str, dict[str, float]] = {}
         for strategy in strategy_names:
-            if strategy not in summaries:
-                raise ValueError(f"missing summaries for strategy {strategy!r}")
             pnls[strategy] = {}
             for scenario in scenario_names:
-                if scenario not in summaries[strategy]:
-                    raise ValueError(
-                        f"missing summary for strategy {strategy!r} under scenario {scenario!r}"
-                    )
                 pnls[strategy][scenario] = _extract_metric(
                     summaries[strategy][scenario], metric, strategy, scenario
                 )
@@ -370,7 +373,9 @@ class StressTest:
             )
 
         scenario_names = list(self.scenarios.keys())
-        used_dirs_lower: set[str] = set()
+        used_dirs_lower: set[str] = {
+            str(case.output.directory.resolve()).lower() for case in self.batch.cases
+        }
         expanded_cases: list[SimulationCase] = []
 
         for case in self.batch.cases:
@@ -407,9 +412,17 @@ class StressTest:
         """Build a :class:`StressReport` from a :class:`SimulationBatchResult`
         produced by running :meth:`to_batch` (locally or remotely).
         """
-        raw_strategies = batch_result.summary.get("strategies", {})
         strategy_names = tuple(case.name for case in self.batch.cases)
         scenario_names = tuple(self.scenarios.keys())
+        if (
+            len(strategy_names) == 1
+            and len(scenario_names) == 1
+            and "strategies" not in batch_result.summary
+        ):
+            single_name = _expanded_case_name(strategy_names[0], scenario_names[0])
+            raw_strategies = {single_name: batch_result.summary}
+        else:
+            raw_strategies = batch_result.summary.get("strategies", {})
 
         summaries: dict[str, dict[str, JsonObject]] = {}
         outputs: dict[str, dict[str, SimulationOutput]] = {}
