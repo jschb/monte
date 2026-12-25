@@ -217,7 +217,7 @@ fn overlapping_segments(
     for path in discover_avro_files(market_dir, start, end)? {
         let window = parse_avro_file_name(&path)
             .with_context(|| format!("invalid segment name {}", path.display()))?;
-        if window.start_ns > end || window.stop_ns.is_some_and(|stop| stop <= start) {
+        if window.start_ns >= end || window.stop_ns.is_some_and(|stop| stop <= start) {
             continue;
         }
         paths.push(path);
@@ -848,6 +848,8 @@ mod tests {
         write_segment(&dir.join("100_200.avro"), &definition);
         let lookup = |start, end| recorded_kraken_futures_definition(&root, name, start, end);
         assert_eq!(lookup(2, 99).unwrap().unwrap().0.maker_protection_millis, None);
+        assert_eq!(lookup(2, 100).unwrap().unwrap().0.maker_protection_millis, None);
+        assert!(lookup(2, 101).is_err());
         assert_eq!(lookup(100, 180).unwrap().unwrap().0.maker_protection_millis, Some(20));
         assert!(lookup(2, 180).is_err());
         fs::remove_dir_all(root).unwrap();
@@ -1410,6 +1412,25 @@ mod tests {
         );
         assert_eq!(
             recorded_tick_sizes(&root, "BYBIT.BTCUSDTP", 10, 250).unwrap(),
+            vec![0.1, 0.5]
+        );
+
+        // Exclusive end boundary: segment starting at end_ns is excluded.
+        let binance_dir = root.join("binance/usdm/events/BTCUSDT/1970/01/01");
+        write_segment(
+            &binance_dir.join("1_100.avro"),
+            &json!({"instrument": "BINANCE.BTCUSDTP", "tick_size": "0.1"}),
+        );
+        write_segment(
+            &binance_dir.join("100_200.avro"),
+            &json!({"instrument": "BINANCE.BTCUSDTP", "tick_size": "0.5"}),
+        );
+        assert_eq!(
+            recorded_tick_sizes(&root, "BINANCE.BTCUSDTP", 2, 100).unwrap(),
+            vec![0.1]
+        );
+        assert_eq!(
+            recorded_tick_sizes(&root, "BINANCE.BTCUSDTP", 2, 101).unwrap(),
             vec![0.1, 0.5]
         );
 
