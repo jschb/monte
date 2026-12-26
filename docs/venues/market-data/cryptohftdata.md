@@ -26,14 +26,16 @@ not reorder or "correct" them, with one narrow monotonicity exception noted
 below. Account for three differences when researching with CryptoHFTData
 archives:
 
-1. **Faster depth feed (`@depth@0ms` vs. `@depth@100ms`):** CryptoHFTData
-   recorded Aster's `@depth@0ms` stream, whereas Monte's live Aster recorder
-   subscribes to `@depth@100ms`. The reconstructed books agree at shared update
-   IDs, but CryptoHFTData contains more intermediate updates between 100 ms
-   ticks. Snapshot depth also differs (CryptoHFTData's hourly snapshots hold
-   1,000 total levels across both sides, whereas Monte's REST snapshots fetch up
-   to 1,000 levels per side), so very deep levels far from the best bid/ask can
-   differ.
+1. **Faster depth feed (`@depth@0ms` vs. `@depth@100ms`) and shallower snapshots:**
+   CryptoHFTData recorded Aster's `@depth@0ms` stream, whereas Monte's live
+   Aster recorder subscribes to `@depth@100ms`. The reconstructed books agree
+   at shared update IDs near the best price, but CryptoHFTData contains more
+   intermediate updates between 100 ms ticks. Depth is only complete near the
+   price: reconnect snapshots hold 500 levels per side, and hourly snapshots on
+   `BTCUSDT` (Dec 23) held about 1,000 to 2,170 levels in total including
+   scattered far prices, leaving the book complete only to roughly 140 bps from
+   the mid price on `BTCUSDT` that day (exact coverage varies by market). Signals
+   that depend on deeper levels should not rely on CryptoHFTData archives.
 2. **Different recording location (Europe):** CryptoHFTData recorded Aster from
    Europe. Its receive timestamps (`receivedTimestampNs`) cannot be compared
    with a Tokyo recording; do not use CryptoHFTData archives for cross-venue

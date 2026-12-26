@@ -12,7 +12,7 @@ use crate::backfill::{
     BackfillConfig, MarketBackfillSummary, SupportedExchange, backfill_aster_market,
 };
 use crate::client::{
-    CryptoHftDataClient, CryptoHftDataOrigin, MAX_RETRY_AFTER, parse_retry_after,
+    CryptoHftDataClient, CryptoHftDataOrigin, DownloadStreamError, MAX_RETRY_AFTER,
     stream_response_to_temp,
 };
 use crate::parquet_reader::OrderbookMessageReader;
@@ -1522,12 +1522,45 @@ async fn rejects_wrong_symbol_in_orderbook_and_trades() {
 
 #[tokio::test]
 async fn enforces_retry_after_download_size_and_level_count_caps() {
-    // 1. Retry-After cap.
-    let huge = reqwest::header::HeaderValue::from_static("999999");
-    assert_eq!(parse_retry_after(Some(&huge)), Some(MAX_RETRY_AFTER));
+    // 1. Retry-After > MAX_RETRY_AFTER (300s) stops immediately on attempt 1.
+    let tmp = TempDir::new("caps");
+    {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_srv = hits.clone();
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 1024];
+            let _ = sock.read(&mut buf).await;
+            hits_srv.fetch_add(1, Ordering::SeqCst);
+            let resp = format!(
+                "HTTP/1.1 429 Too Many Requests\r\nRetry-After: {}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                MAX_RETRY_AFTER.as_secs() + 60
+            );
+            sock.write_all(resp.as_bytes()).await.unwrap();
+        });
+        let origin = CryptoHftDataOrigin::from_url(
+            &format!("http://{addr}/download"),
+            tmp.path().join("cache_retry"),
+            50,
+        )
+        .unwrap();
+        let mut client = CryptoHftDataClient::new(origin).unwrap();
+        let dt = Utc.timestamp_nanos(hour_ns(2026, 12, 20, 12));
+        let err = client
+            .fetch_parquet("aster_futures", dt, "TESTUSDT", "orderbook")
+            .await
+            .unwrap_err();
+        assert!(
+            format!("{err:#}").contains("exceeds maximum wait"),
+            "expected Retry-After limit error, got: {err:#}"
+        );
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        server.await.unwrap();
+    }
 
     // 2. Per-message level count cap.
-    let tmp = TempDir::new("caps");
     let ob_path = tmp.path().join("ob.parquet");
     let h0 = hour_ns(2026, 12, 20, 12);
     let ob = snap_rows(
@@ -1544,7 +1577,7 @@ async fn enforces_retry_after_download_size_and_level_count_caps() {
         "expected level-limit error, got: {err_lvl:#}"
     );
 
-    // 3. Download byte size cap.
+    // 3. Oversized download returns DownloadStreamError::Oversized (no retries).
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let server = tokio::spawn(async move {
@@ -1563,10 +1596,81 @@ async fn enforces_retry_after_download_size_and_level_count_caps() {
     let err_sz = stream_response_to_temp(resp, &tmp.path().join("dl.tmp"), "test.parquet", 1024)
         .await
         .unwrap_err();
+    let DownloadStreamError::Oversized(err_inner) = err_sz else {
+        panic!("expected non-retryable Oversized error");
+    };
+    let err_msg = format!("{err_inner:#}");
     assert!(
-        format!("{err_sz:#}").contains("exceeds limit")
-            || format!("{err_sz:#}").contains("exceeded size limit"),
-        "expected size-limit error, got: {err_sz:#}"
+        err_msg.contains("exceeds limit") || err_msg.contains("exceeded size limit"),
+        "expected size-limit error, got: {err_msg}"
     );
     server.await.unwrap();
+}
+
+#[tokio::test]
+async fn no_source_files_writes_no_archive_file() {
+    let tmp = TempDir::new("no_source_files");
+    let src = tmp.path().join("src");
+    fs::create_dir_all(&src).unwrap();
+    let out = tmp.path().join("archive");
+    let h0 = hour_ns(2026, 12, 20, 14);
+
+    let summary = run_local(&src, &out, h0, h0 + NS_PER_HOUR).await.unwrap();
+    assert_eq!(summary.orderbook_files_loaded, 0);
+    assert_eq!(summary.missing_orderbook_files.len(), 1);
+    assert_eq!(summary.snapshots_written, 0);
+    assert!(
+        collect_avro_files(&out).is_empty(),
+        "expected no archive files when no source data exists"
+    );
+}
+
+#[tokio::test]
+async fn first_hour_missing_second_hour_present_emits_opening_empty_snapshot_then_real() {
+    let tmp = TempDir::new("first_missing_second_present");
+    let src = tmp.path().join("src");
+    let out = tmp.path().join("archive");
+    let h0 = hour_ns(2026, 12, 20, 14);
+    let h1 = h0 + NS_PER_HOUR;
+
+    // Hour 14 is missing; hour 15 has a normal snapshot at h1.
+    let ob1 = snap_rows(h1, 200, &[("100.0", "1.5")], &[("101.0", "1.5")]);
+    write_orderbook_parquet(
+        &src.join("aster_futures/2026-12-20/15/TESTUSDT_orderbook.parquet"),
+        &ob1,
+    );
+
+    let summary = run_local(&src, &out, h0, h1 + 60 * NS_PER_SEC)
+        .await
+        .unwrap();
+    assert_eq!(summary.missing_orderbook_files.len(), 1);
+    assert_eq!(summary.orderbook_files_loaded, 1);
+    // Opening empty Snapshot at h0 + real Snapshot at h1 = 2 snapshots.
+    assert_eq!(summary.snapshots_written, 2);
+
+    let inst = InstrumentId::new("ASTER.TESTUSDTP");
+    let pkts = HistoricalMarketDataReader::new(Some(out))
+        .unwrap()
+        .load_packets(&inst, h0 as u64, (h1 + 60 * NS_PER_SEC) as u64)
+        .unwrap();
+    assert!(
+        pkts.iter().any(|p| {
+            p.timestamp() == h0 as u64
+                && p.updates().iter().any(|u| {
+                    u.as_book_snapshot()
+                        .is_some_and(|s| s.bids.is_empty() && s.asks.is_empty())
+                })
+        }),
+        "expected opening empty Snapshot at h0"
+    );
+    assert!(
+        pkts.iter().any(|p| {
+            p.timestamp() == h1 as u64
+                && p.updates().iter().any(|u| {
+                    u.as_book_snapshot()
+                        .is_some_and(|s| !s.bids.is_empty() && !s.asks.is_empty())
+                })
+        }),
+        "expected real Snapshot at h1"
+    );
 }

@@ -316,7 +316,7 @@ impl AsterMarketState {
         if gap_ts >= self.write_end_ns {
             return Ok(());
         }
-        if hour_start_ns >= self.write_start_ns {
+        if hour_start_ns >= self.write_start_ns && self.book.is_seeded() {
             self.ensure_opening_seed(gap_ts, false)?;
             self.emit_due_minute_images(gap_ts.saturating_sub(1), None)?;
         }
@@ -451,7 +451,7 @@ impl AsterMarketState {
     }
 
     fn finish(mut self) -> Result<MarketBackfillSummary> {
-        if !self.emitted_opening_seed {
+        if !self.emitted_opening_seed && self.book.is_seeded() {
             self.emitted_opening_seed = true;
             let image = self.book.image();
             self.write_row(image, self.write_start_ns, false)?;
