@@ -12,6 +12,12 @@ use parquet::record::{Field, Row};
 use std::fs::File;
 use std::path::Path;
 
+/// Maximum price levels allowed in a single grouped orderbook message.
+/// Real CryptoHFTData Aster snapshots carry 1,000 total levels across both
+/// sides and incremental updates carry far fewer, so 100,000 leaves 100x
+/// headroom while bounding per-message memory on malformed inputs.
+pub(crate) const MAX_LEVELS_PER_MESSAGE: usize = 100_000;
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct SnapshotMessage {
     pub received_time_ns: i64,
@@ -185,13 +191,23 @@ fn is_bid_side(side: &str) -> Result<bool> {
 pub(crate) struct OrderbookMessageReader {
     rows: RowIter<'static>,
     cols: [usize; 12],
+    expected_symbol: String,
+    max_levels_per_message: usize,
     current_key: Option<MessageKey>,
     current_msg: Option<OrderbookMessage>,
     done: bool,
 }
 
 impl OrderbookMessageReader {
-    pub(crate) fn open(path: &Path) -> Result<Self> {
+    pub(crate) fn open(path: &Path, expected_symbol: &str) -> Result<Self> {
+        Self::open_with_limit(path, expected_symbol, MAX_LEVELS_PER_MESSAGE)
+    }
+
+    pub(crate) fn open_with_limit(
+        path: &Path,
+        expected_symbol: &str,
+        max_levels_per_message: usize,
+    ) -> Result<Self> {
         let file = File::open(path)
             .with_context(|| format!("failed to open orderbook Parquet {}", path.display()))?;
         let reader = SerializedFileReader::new(file)
@@ -217,6 +233,8 @@ impl OrderbookMessageReader {
         Ok(Self {
             rows,
             cols,
+            expected_symbol: expected_symbol.to_owned(),
+            max_levels_per_message,
             current_key: None,
             current_msg: None,
             done: false,
@@ -254,6 +272,11 @@ impl OrderbookMessageReader {
             let event_time_ms = cols.i64(c_event)?;
             let transaction_time_ms = cols.opt_i64(c_tx)?;
             let symbol = cols.string(c_sym)?;
+            ensure!(
+                symbol == self.expected_symbol,
+                "unexpected symbol {symbol:?} in orderbook Parquet (expected {:?})",
+                self.expected_symbol
+            );
             let event_type = cols.string(c_etype)?;
             let first_update_id = cols.opt_i64(c_first)?;
             let final_update_id = cols.opt_i64(c_final)?;
@@ -286,6 +309,16 @@ impl OrderbookMessageReader {
 
             if self.current_key == Some(key) {
                 if let Some(msg) = self.current_msg.as_mut() {
+                    let level_count = match msg {
+                        OrderbookMessage::Snapshot(s) => s.bids.len() + s.asks.len(),
+                        OrderbookMessage::Update(u) => u.bids.len() + u.asks.len(),
+                    };
+                    ensure!(
+                        level_count < self.max_levels_per_message,
+                        "orderbook message for {} exceeded maximum level limit ({})",
+                        self.expected_symbol,
+                        self.max_levels_per_message
+                    );
                     match msg {
                         OrderbookMessage::Snapshot(s) => {
                             if is_bid {
@@ -366,10 +399,11 @@ impl OrderbookMessageReader {
 pub(crate) struct TradeRowReader {
     rows: RowIter<'static>,
     cols: [usize; 9],
+    expected_symbol: String,
 }
 
 impl TradeRowReader {
-    pub(crate) fn open(path: &Path) -> Result<Self> {
+    pub(crate) fn open(path: &Path, expected_symbol: &str) -> Result<Self> {
         let file = File::open(path)
             .with_context(|| format!("failed to open trades Parquet {}", path.display()))?;
         let reader = SerializedFileReader::new(file)
@@ -389,7 +423,11 @@ impl TradeRowReader {
             ],
         )?;
         let rows = reader.into_iter();
-        Ok(Self { rows, cols })
+        Ok(Self {
+            rows,
+            cols,
+            expected_symbol: expected_symbol.to_owned(),
+        })
     }
 
     pub(crate) fn next_trade(&mut self) -> Result<Option<TradeRow>> {
@@ -419,6 +457,11 @@ impl TradeRowReader {
         let is_buyer_maker = cols.bool(c_maker)?;
         let order_type = cols.string(c_otype)?;
         ensure!(!symbol.is_empty(), "empty symbol in trades Parquet");
+        ensure!(
+            symbol == self.expected_symbol,
+            "unexpected symbol {symbol:?} in trades Parquet (expected {:?})",
+            self.expected_symbol
+        );
         Ok(Some(TradeRow {
             received_time_ns,
             event_time_ms,

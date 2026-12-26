@@ -221,12 +221,14 @@ impl AsterMarketState {
             return Ok(());
         }
         self.emitted_opening_seed = true;
-        if self.book.is_seeded()
-            && !(current_is_snapshot && current_received_ns == self.write_start_ns)
-        {
-            let image = self.book.image();
-            self.write_row(image, self.write_start_ns, false)?;
+        if current_is_snapshot && current_received_ns == self.write_start_ns {
+            return Ok(());
         }
+        // Emit the current book image at `write_start_ns` if seeded, or an
+        // empty `Snapshot` if no valid book exists at the start of the range
+        // (so replay never carries an earlier segment's book across a gap).
+        let image = self.book.image();
+        self.write_row(image, self.write_start_ns, false)?;
         Ok(())
     }
 
@@ -449,7 +451,7 @@ impl AsterMarketState {
     }
 
     fn finish(mut self) -> Result<MarketBackfillSummary> {
-        if !self.emitted_opening_seed && self.book.is_seeded() {
+        if !self.emitted_opening_seed {
             self.emitted_opening_seed = true;
             let image = self.book.image();
             self.write_row(image, self.write_start_ns, false)?;
@@ -479,7 +481,7 @@ async fn open_hour_orderbook(
     {
         Some(path) => {
             summary.orderbook_files_loaded += 1;
-            let mut reader = OrderbookMessageReader::open(&path)?;
+            let mut reader = OrderbookMessageReader::open(&path, symbol)?;
             let first_msg = reader.next_message()?;
             Ok(PrefetchedOrderbook {
                 reader: Some(reader),
@@ -540,7 +542,7 @@ pub(crate) async fn backfill_aster_market(
         let mut tr_reader = match tr_path {
             Some(path) => {
                 state.summary.trade_files_loaded += 1;
-                Some(TradeRowReader::open(&path)?)
+                Some(TradeRowReader::open(&path, &definition.symbol)?)
             }
             None => {
                 let key =

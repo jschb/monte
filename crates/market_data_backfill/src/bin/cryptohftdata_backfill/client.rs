@@ -20,6 +20,12 @@ use tokio::time::Instant;
 pub(crate) const DEFAULT_API_URL: &str = "https://api.cryptohftdata.com/download";
 /// Unauthenticated limit is 60 files/min; stay comfortably below it by default.
 pub(crate) const DEFAULT_RATE_LIMIT_PER_MIN: u32 = 50;
+/// Maximum size of a single hourly Parquet download (512 MiB).
+/// Real active Aster hourly files are typically <= 25 MiB compressed, so
+/// 512 MiB leaves >20x headroom while bounding disk usage on runaway responses.
+pub(crate) const MAX_DOWNLOAD_BYTES: u64 = 512 * 1024 * 1024;
+/// Maximum sleep honored from an HTTP `Retry-After` header (5 minutes).
+pub(crate) const MAX_RETRY_AFTER: Duration = Duration::from_secs(300);
 const DEFAULT_MAX_RETRIES: usize = 5;
 const RATE_WINDOW: Duration = Duration::from_secs(60);
 
@@ -255,7 +261,8 @@ impl CryptoHftDataClient {
             }
 
             let tmp_path = temp_path_for(cache_path);
-            let write_result = stream_response_to_temp(resp, &tmp_path, key).await;
+            let write_result =
+                stream_response_to_temp(resp, &tmp_path, key, MAX_DOWNLOAD_BYTES).await;
             match write_result {
                 Ok(()) => {
                     if let Err(err) = validate_parquet_file(&tmp_path) {
@@ -300,16 +307,31 @@ fn temp_path_for(dest: &Path) -> PathBuf {
     dest.with_file_name(format!(".{file_name}.tmp.{}.{seq}", std::process::id()))
 }
 
-async fn stream_response_to_temp(
+pub(crate) async fn stream_response_to_temp(
     mut resp: reqwest::Response,
     tmp_path: &Path,
     key: &str,
+    max_bytes: u64,
 ) -> Result<()> {
+    if let Some(len) = resp.content_length()
+        && len > max_bytes
+    {
+        bail!(
+            "CryptoHFTData file {key} Content-Length {len} bytes exceeds limit of {max_bytes} bytes"
+        );
+    }
     let mut file = File::create(tmp_path)
         .with_context(|| format!("failed to create temp file {}", tmp_path.display()))?;
+    let mut written: u64 = 0;
     loop {
         match resp.chunk().await {
             Ok(Some(chunk)) => {
+                written = written.saturating_add(chunk.len() as u64);
+                if written > max_bytes {
+                    bail!(
+                        "CryptoHFTData download for {key} exceeded size limit of {max_bytes} bytes"
+                    );
+                }
                 file.write_all(&chunk)
                     .with_context(|| format!("failed writing temp file for {key}"))?;
             }
@@ -328,13 +350,13 @@ async fn stream_response_to_temp(
 pub(crate) fn parse_retry_after(value: Option<&reqwest::header::HeaderValue>) -> Option<Duration> {
     let raw = value?.to_str().ok()?.trim();
     if let Ok(secs) = raw.parse::<u64>() {
-        return Some(Duration::from_secs(secs));
+        return Some(Duration::from_secs(secs).min(MAX_RETRY_AFTER));
     }
     if let Ok(dt) = DateTime::parse_from_rfc2822(raw) {
         let now = Utc::now();
         let diff = dt.with_timezone(&Utc).signed_duration_since(now);
         let secs = diff.num_seconds().max(0) as u64;
-        return Some(Duration::from_secs(secs));
+        return Some(Duration::from_secs(secs).min(MAX_RETRY_AFTER));
     }
     None
 }

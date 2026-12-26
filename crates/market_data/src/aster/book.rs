@@ -321,8 +321,13 @@ impl Book {
             "crossed or locked Aster snapshot"
         );
         self.sync.seed_snapshot(id);
-        self.lowest_bid = None;
-        self.highest_ask = None;
+        // Historical snapshots (e.g. CryptoHFTData's 1,000-total-level snapshot)
+        // can be truncated on both sides even when each side has fewer than
+        // `LIMIT` levels. Keep the lowest bid and highest ask as truncation
+        // edges so sparse updates beyond either edge are ignored and depth
+        // exhaustion invalidates the book.
+        self.lowest_bid = bids.last().map(|level| level.price);
+        self.highest_ask = asks.last().map(|level| level.price);
         self.levels.reset(&bids, &asks);
         self.seeded = true;
         self.last_invalidation_reason = None;

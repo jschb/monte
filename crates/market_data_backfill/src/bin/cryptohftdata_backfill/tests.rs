@@ -11,7 +11,11 @@
 use crate::backfill::{
     BackfillConfig, MarketBackfillSummary, SupportedExchange, backfill_aster_market,
 };
-use crate::client::{CryptoHftDataClient, CryptoHftDataOrigin};
+use crate::client::{
+    CryptoHftDataClient, CryptoHftDataOrigin, MAX_RETRY_AFTER, parse_retry_after,
+    stream_response_to_temp,
+};
+use crate::parquet_reader::OrderbookMessageReader;
 use apache_avro::{Codec, Reader as AvroReader, types::Value as AvroValue};
 use chrono::{TimeZone, Utc};
 use monte_core::{InstrumentId, Side};
@@ -1016,6 +1020,89 @@ async fn deterministic_and_split_range_match() {
         .load_packets(&inst, h0 as u64, end as u64)
         .unwrap();
     assert_eq!(pkts_single.len(), pkts_split.len());
+    for (a, b) in pkts_single.iter().zip(pkts_split.iter()) {
+        assert_eq!(a.timestamp(), b.timestamp());
+        assert_eq!(a.updates(), b.updates());
+    }
+}
+
+#[tokio::test]
+async fn split_inside_outage_matches_decoded_updates_and_timestamps() {
+    let tmp = TempDir::new("split_outage");
+    let src = tmp.path().join("src");
+    let h0 = hour_ns(2026, 12, 20, 20);
+    let mid = h0 + 15 * 60 * NS_PER_SEC;
+    let end = h0 + 30 * 60 * NS_PER_SEC;
+
+    // Seed at 20:00, update at 20:10, then an outage from 20:10 to 20:20 crossing
+    // the 20:15 split boundary, followed by a reconnect snapshot at 20:20 and update at 20:21.
+    let mut ob = snap_rows(h0, 10, &[("100.0", "1.0")], &[("101.0", "1.0")]);
+    ob.extend(upd_rows(
+        h0 + 10 * 60 * NS_PER_SEC,
+        11,
+        12,
+        10,
+        &[("100.0", "2.0")],
+        &[],
+    ));
+    ob.extend(snap_rows(
+        h0 + 20 * 60 * NS_PER_SEC,
+        500,
+        &[("100.5", "3.0")],
+        &[("101.5", "3.0")],
+    ));
+    ob.extend(upd_rows(
+        h0 + 21 * 60 * NS_PER_SEC,
+        501,
+        502,
+        500,
+        &[("100.5", "4.0")],
+        &[],
+    ));
+    write_orderbook_parquet(
+        &src.join("aster_futures/2026-12-20/20/TESTUSDT_orderbook.parquet"),
+        &ob,
+    );
+
+    let out_single = tmp.path().join("single");
+    let out_split = tmp.path().join("split");
+    run_local(&src, &out_single, h0, end).await.unwrap();
+    run_local(&src, &out_split, h0, mid).await.unwrap();
+    run_local(&src, &out_split, mid, end).await.unwrap();
+
+    let inst = InstrumentId::new("ASTER.TESTUSDTP");
+    let pkts_single = HistoricalMarketDataReader::new(Some(out_single))
+        .unwrap()
+        .load_packets(&inst, h0 as u64, end as u64)
+        .unwrap();
+    let pkts_split = HistoricalMarketDataReader::new(Some(out_split))
+        .unwrap()
+        .load_packets(&inst, h0 as u64, end as u64)
+        .unwrap();
+
+    // The second split run writes an opening empty Snapshot at `mid` because no
+    // valid book exists at `mid`. Excluding that redundant empty boundary marker,
+    // every decoded update and timestamp must match identically across the outage.
+    let is_empty_snap_at_mid = |p: &monte_feed::MarketDataPacket| {
+        p.timestamp() == mid as u64
+            && p.updates().len() == 1
+            && p.updates()[0]
+                .as_book_snapshot()
+                .is_some_and(|s| s.bids.is_empty() && s.asks.is_empty())
+    };
+    assert!(
+        pkts_split.iter().any(is_empty_snap_at_mid),
+        "expected opening empty snapshot at split boundary inside outage"
+    );
+    let split_filtered: Vec<_> = pkts_split
+        .iter()
+        .filter(|p| !is_empty_snap_at_mid(p))
+        .collect();
+    assert_eq!(pkts_single.len(), split_filtered.len());
+    for (a, b) in pkts_single.iter().zip(split_filtered.iter()) {
+        assert_eq!(a.timestamp(), b.timestamp());
+        assert_eq!(a.updates(), b.updates());
+    }
 }
 
 #[tokio::test]
@@ -1246,10 +1333,12 @@ async fn post_snapshot_update_with_earlier_received_time_is_clamped_to_snapshot(
         .await
         .unwrap();
     assert_eq!(summary.clamped_book_updates, 1);
-    assert_eq!(summary.snapshots_written, 1);
+    // Opening empty Snapshot at h0 (no book valid yet) + real Snapshot at snap_ns.
+    assert_eq!(summary.snapshots_written, 2);
     assert_eq!(summary.l2_updates_written, 2);
 
-    // Every written Avro record must have monotonic receivedTimestampNs >= snap_ns.
+    // Every written Avro record must have monotonic receivedTimestampNs (opening
+    // empty snapshot at h0, then snap_ns, clamped update at snap_ns, next update).
     let files = collect_avro_files(&out);
     assert_eq!(files.len(), 1);
     let reader = AvroReader::new(File::open(&files[0]).unwrap()).unwrap();
@@ -1266,7 +1355,7 @@ async fn post_snapshot_update_with_earlier_received_time_is_clamped_to_snapshot(
             }
         }
     }
-    assert_eq!(times, vec![snap_ns, snap_ns, snap_ns + 50 * NS_PER_MS]);
+    assert_eq!(times, vec![h0, snap_ns, snap_ns, snap_ns + 50 * NS_PER_MS]);
 }
 
 #[test]
@@ -1276,4 +1365,208 @@ fn rejects_unsupported_exchange() {
         SupportedExchange::AsterFutures
     );
     assert!(SupportedExchange::parse("binance_futures").is_err());
+}
+
+#[tokio::test]
+async fn historical_snapshot_depth_limits_ignore_outside_and_invalidate_on_exhaustion() {
+    let tmp = TempDir::new("depth_limits");
+    let src = tmp.path().join("src");
+    let out = tmp.path().join("archive");
+    let h0 = hour_ns(2026, 12, 20, 10);
+
+    // Snapshot with only 2 bids (100.0, 99.0) and 2 asks (101.0, 102.0) — far
+    // fewer than 1,000 levels per side, yet lowest_bid=99.0 and highest_ask=102.0
+    // must still be enforced as truncation bounds.
+    let mut ob = snap_rows(
+        h0,
+        100,
+        &[("99.0", "1.0"), ("100.0", "1.0")],
+        &[("101.0", "1.0"), ("102.0", "1.0")],
+    );
+    // Update beyond lowest_bid (98.0) and beyond highest_ask (103.0) -> ignored!
+    ob.extend(upd_rows(
+        h0 + NS_PER_SEC,
+        101,
+        102,
+        100,
+        &[("98.0", "5.0")],
+        &[("103.0", "5.0")],
+    ));
+    // Exhaust the entire bid side (remove 100.0 and 99.0) -> must invalidate book!
+    ob.extend(upd_rows(
+        h0 + 2 * NS_PER_SEC,
+        103,
+        104,
+        102,
+        &[("100.0", "0"), ("99.0", "0")],
+        &[],
+    ));
+    write_orderbook_parquet(
+        &src.join("aster_futures/2026-12-20/10/TESTUSDT_orderbook.parquet"),
+        &ob,
+    );
+
+    let summary = run_local(&src, &out, h0, h0 + 10 * NS_PER_SEC)
+        .await
+        .unwrap();
+    // Out-of-range update produced 0 L2 updates; depth exhaustion invalidated the book.
+    assert_eq!(summary.l2_updates_written, 0);
+    assert_eq!(summary.crossed_books, 1);
+    assert_eq!(summary.outages, 1);
+}
+
+#[tokio::test]
+async fn two_separate_imports_with_missing_hour_emit_opening_empty_snapshot() {
+    let tmp = TempDir::new("opening_gap");
+    let src = tmp.path().join("src");
+    let out = tmp.path().join("archive");
+    let h0 = hour_ns(2026, 12, 20, 10);
+    let h1 = h0 + NS_PER_HOUR;
+    let h2 = h1 + NS_PER_HOUR;
+
+    // Hour 10 has a normal book; hour 11 is missing; hour 12 has a delayed
+    // snapshot arriving 30s into the hour (so no valid book exists at h2).
+    let ob0 = snap_rows(h0, 10, &[("100.0", "1.0")], &[("101.0", "1.0")]);
+    write_orderbook_parquet(
+        &src.join("aster_futures/2026-12-20/10/TESTUSDT_orderbook.parquet"),
+        &ob0,
+    );
+    let ob2 = snap_rows(
+        h2 + 30 * NS_PER_SEC,
+        50,
+        &[("105.0", "2.0")],
+        &[("106.0", "2.0")],
+    );
+    write_orderbook_parquet(
+        &src.join("aster_futures/2026-12-20/12/TESTUSDT_orderbook.parquet"),
+        &ob2,
+    );
+
+    // Import 1: [h0, h1)
+    run_local(&src, &out, h0, h1).await.unwrap();
+    // Import 2: [h2, h2 + 60s) into the same archive (hour 11 was skipped/missing)
+    let summary2 = run_local(&src, &out, h2, h2 + 60 * NS_PER_SEC)
+        .await
+        .unwrap();
+    // Opening empty Snapshot at h2 + real Snapshot at h2 + 30s = 2 snapshots.
+    assert_eq!(summary2.snapshots_written, 2);
+
+    let inst = InstrumentId::new("ASTER.TESTUSDTP");
+    let pkts = HistoricalMarketDataReader::new(Some(out))
+        .unwrap()
+        .load_packets(&inst, h0 as u64, (h2 + 60 * NS_PER_SEC) as u64)
+        .unwrap();
+    assert!(
+        pkts.iter().any(|p| {
+            p.timestamp() == h2 as u64
+                && p.updates().iter().any(|u| {
+                    u.as_book_snapshot()
+                        .is_some_and(|s| s.bids.is_empty() && s.asks.is_empty())
+                })
+        }),
+        "expected empty Snapshot at h2 to clear the carried-over hour-10 book"
+    );
+}
+
+#[tokio::test]
+async fn rejects_wrong_symbol_in_orderbook_and_trades() {
+    let tmp = TempDir::new("wrong_symbol");
+    let src = tmp.path().join("src");
+    let out = tmp.path().join("archive");
+    let h0 = hour_ns(2026, 12, 20, 11);
+
+    // Orderbook file contains a row for ETHUSDT instead of TESTUSDT.
+    let mut bad_ob = snap_rows(h0, 1, &[("10.0", "1.0")], &[("11.0", "1.0")]);
+    bad_ob[0].symbol = "ETHUSDT";
+    write_orderbook_parquet(
+        &src.join("aster_futures/2026-12-20/11/TESTUSDT_orderbook.parquet"),
+        &bad_ob,
+    );
+    let err_ob = run_local(&src, &out, h0, h0 + 60 * NS_PER_SEC)
+        .await
+        .unwrap_err();
+    assert!(
+        format!("{err_ob:#}").contains("unexpected symbol"),
+        "expected wrong-symbol error for orderbook, got: {err_ob:#}"
+    );
+
+    // Fix orderbook, put wrong symbol in trades Parquet.
+    let good_ob = snap_rows(h0, 1, &[("10.0", "1.0")], &[("11.0", "1.0")]);
+    write_orderbook_parquet(
+        &src.join("aster_futures/2026-12-20/11/TESTUSDT_orderbook.parquet"),
+        &good_ob,
+    );
+    let bad_tr = vec![SyntheticTradeRow {
+        received_time: h0 + NS_PER_SEC,
+        event_time: (h0 + NS_PER_SEC) / NS_PER_MS,
+        trade_time: (h0 + NS_PER_SEC) / NS_PER_MS,
+        symbol: "ETHUSDT",
+        trade_id: 1,
+        price: "10.5".into(),
+        quantity: "0.5".into(),
+        is_buyer_maker: false,
+        order_type: "MARKET",
+    }];
+    write_trades_parquet(
+        &src.join("aster_futures/2026-12-20/11/TESTUSDT_trades.parquet"),
+        &bad_tr,
+    );
+    let err_tr = run_local(&src, &out, h0, h0 + 60 * NS_PER_SEC)
+        .await
+        .unwrap_err();
+    assert!(
+        format!("{err_tr:#}").contains("unexpected symbol"),
+        "expected wrong-symbol error for trades, got: {err_tr:#}"
+    );
+}
+
+#[tokio::test]
+async fn enforces_retry_after_download_size_and_level_count_caps() {
+    // 1. Retry-After cap.
+    let huge = reqwest::header::HeaderValue::from_static("999999");
+    assert_eq!(parse_retry_after(Some(&huge)), Some(MAX_RETRY_AFTER));
+
+    // 2. Per-message level count cap.
+    let tmp = TempDir::new("caps");
+    let ob_path = tmp.path().join("ob.parquet");
+    let h0 = hour_ns(2026, 12, 20, 12);
+    let ob = snap_rows(
+        h0,
+        1,
+        &[("100.0", "1.0"), ("99.0", "1.0"), ("98.0", "1.0")],
+        &[("101.0", "1.0")],
+    );
+    write_orderbook_parquet(&ob_path, &ob);
+    let mut reader = OrderbookMessageReader::open_with_limit(&ob_path, "TESTUSDT", 3).unwrap();
+    let err_lvl = reader.next_message().unwrap_err();
+    assert!(
+        format!("{err_lvl:#}").contains("exceeded maximum level limit"),
+        "expected level-limit error, got: {err_lvl:#}"
+    );
+
+    // 3. Download byte size cap.
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let (mut sock, _) = listener.accept().await.unwrap();
+        let mut buf = [0u8; 1024];
+        let _ = sock.read(&mut buf).await;
+        let body = vec![b'x'; 2048];
+        let header = format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        );
+        sock.write_all(header.as_bytes()).await.unwrap();
+        sock.write_all(&body).await.unwrap();
+    });
+    let resp = reqwest::get(format!("http://{addr}/big")).await.unwrap();
+    let err_sz = stream_response_to_temp(resp, &tmp.path().join("dl.tmp"), "test.parquet", 1024)
+        .await
+        .unwrap_err();
+    assert!(
+        format!("{err_sz:#}").contains("exceeds limit")
+            || format!("{err_sz:#}").contains("exceeded size limit"),
+        "expected size-limit error, got: {err_sz:#}"
+    );
+    server.await.unwrap();
 }
