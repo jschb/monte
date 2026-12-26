@@ -18,7 +18,7 @@ use crate::level_events::{ArchivedTradeSide, Level, LevelChange, LevelPayload, T
 use crate::live_publish::{
     BestEffortNatsPublisher, BookSource, LiveBatcher, LiveEnvelopeHeader, new_publisher_session_id,
 };
-use crate::local_book::SequenceCheck;
+use crate::local_book::{PrevSequenceCheck, SequenceCheck};
 use crate::merged_book::{DepthSpec, MergedBook, MergedUpdate};
 use crate::recorded_instruments::RECORDED_INSTRUMENTS_ENV;
 use crate::recorder_output;
@@ -264,6 +264,10 @@ pub(crate) struct ParsedTrade<E = ()> {
 pub(crate) trait SequencedObuVenue: Send + Sync + 'static {
     /// Full images on every update need neither a merged book nor synthetic images.
     const IMAGES_ONLY: bool = false;
+    /// Check exact predecessor linkage (`prev_seq == last_seq`, e.g. Bullet `pu`/`u`)
+    /// instead of range overlap (`first_seq <= last_seq + 1`). When `true`,
+    /// `ObuUpdate::first_seq` carries the predecessor update ID.
+    const CHECK_PREV_SEQUENCE: bool = false;
     const RECORD_FIRST_UPDATE_ID: bool = false;
     /// One sequence number per message, per market, on the trade channel.
     const SEQUENCED_TRADE_BATCHES: bool = false;
@@ -789,10 +793,28 @@ impl<V: SequencedObuVenue> CategoryApp<V> {
         if !market.book.is_depth_synced(obu.depth) {
             return Ok(());
         }
-        match market
-            .book
-            .check_sequence(obu.depth, obu.first_seq, obu.last_seq)
-        {
+        let seq_check = if V::CHECK_PREV_SEQUENCE {
+            match market
+                .book
+                .check_prev_sequence(obu.depth, Some(obu.first_seq), obu.last_seq)
+            {
+                None => None,
+                Some(PrevSequenceCheck::Stale) => Some(SequenceCheck::Stale),
+                Some(PrevSequenceCheck::Apply) => Some(SequenceCheck::Apply),
+                Some(PrevSequenceCheck::Gap {
+                    expected_prev,
+                    got_prev,
+                }) => Some(SequenceCheck::Gap {
+                    expected_next: expected_prev,
+                    got_first: got_prev.unwrap_or(-1),
+                }),
+            }
+        } else {
+            market
+                .book
+                .check_sequence(obu.depth, obu.first_seq, obu.last_seq)
+        };
+        match seq_check {
             None | Some(SequenceCheck::Stale) => return Ok(()),
             Some(SequenceCheck::Gap {
                 expected_next,

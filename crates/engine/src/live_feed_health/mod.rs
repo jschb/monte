@@ -156,7 +156,10 @@ pub enum FeedAgeChange {
 fn independent_depth(instrument: &InstrumentId) -> bool {
     matches!(
         SourceExchange::from_instrument(instrument),
-        SourceExchange::Kalshi | SourceExchange::Aster | SourceExchange::Gum
+        SourceExchange::Kalshi
+            | SourceExchange::Aster
+            | SourceExchange::Bullet
+            | SourceExchange::Gum
     )
 }
 

@@ -1002,7 +1002,7 @@ fn kraken_futures_restart_gap_outlives_the_timer_until_a_snapshot() {
 
 #[test]
 fn trades_cannot_refresh_silent_depth_or_mask_an_old_join_image() {
-    for symbol in ["ASTER.BTCUSDTP", "KALSHI.TEST", "GUM.BTCUSDCP"] {
+    for symbol in ["ASTER.BTCUSDTP", "BULLET.BTCUSDCP", "KALSHI.TEST", "GUM.BTCUSDCP"] {
         let id = InstrumentId::from(symbol);
         let setup = || {
             (
@@ -1220,7 +1220,7 @@ fn recorder_image_silence_deadline_uses_depth_time_on_join_and_gap_recovery() {
 
 #[test]
 fn overdue_trades_can_trip_the_stale_hold_but_only_depth_can_clear_it() {
-    for symbol in ["ASTER.BTCUSDTP", "KALSHI.TEST", "KALSHI.PERP.XRPUSDP", "GUM.BTCUSDCP"] {
+    for symbol in ["ASTER.BTCUSDTP", "BULLET.BTCUSDCP", "KALSHI.TEST", "KALSHI.PERP.XRPUSDP", "GUM.BTCUSDCP"] {
         let id = InstrumentId::from(symbol);
         let mut md = MarketDataEngine::from_signal_configs(
             &[],
