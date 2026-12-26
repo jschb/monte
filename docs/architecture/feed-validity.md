@@ -222,7 +222,7 @@ coming; the silent-feed tests replay both.
   deadline or advance the book timestamp. A scalar-only subscription on
   any of these venues follows the default rule.
 - On these book feeds, the first depth packet in a session and any
-  recorder book snapshot with a newer timestamp start the timer from the depth receipt time,
+  recorder book snapshot (on Bullet, any book snapshot) with a newer timestamp start the timer from the depth receipt time,
   capped at the current time. This applies both on joining and after a
   gap. For example, if a minute image arrives with 29-second-old depth,
   only one second remains under the default 30-second limit.

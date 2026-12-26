@@ -10,7 +10,7 @@ Use these recordings for replay, signal sampling, and live Signals. Monte does n
 | --- | --- |
 | **Products & IDs** | USDC-settled perpetuals across crypto, equities, commodities, and indices (`BTC-USD` → `BULLET.BTCUSDCP`, `SOL-USD` → `BULLET.SOLUSDCP`, `GOLD-USD` → `BULLET.GOLDUSDCP`, `NVDA-USD` → `BULLET.NVDAUSDCP`, `US100-USD` → `BULLET.US100USDCP`) |
 | **Book** | Top-100 aggregate level book (`@depth100`), 100 ms conflated net deltas (`mt: "u"`) chained by `pu == previous u`, plus full snapshots (`mt: "s"`) on subscribe, recovery, and the first change ≥ 8 s after the last snapshot. Recorder also emits 1-minute images during quiet spells. `caps_book_depth` is `false` |
-| **Trades vs. book** | **Trades lead**. Real-time `@aggTrade` prints arrive before the 100 ms conflated `@depth100` update, so the Engine applies leading-trade cleaning (`trades_lead_the_book = true`) |
+| **Trades vs. book** | **Trades lead**. Real-time `@aggTrade` prints arrive before the 100 ms conflated `@depth100` update, so the Engine applies leading-trade cleaning (`trades_lead_the_book = true`). The Feed can be [briefly wrong after a trade](#trades-and-book-alignment) |
 | **Per-event updates** | **No** for the book: `@depth100` batches net changes on a 100 ms tick, so changes that reverse within 100 ms never appear. **Yes** for trades: `@aggTrade` streams real-time fills |
 | **Same-event correlation** | **None across streams.** Depth uses per-market `u`/`pu`; trades use a global trade ID `a` and transaction hash `th`. Nothing links a trade ID to a depth `u` |
 | **Venue time ⇒ distinct event** | **No.** Chain time `T` is in microseconds, and multiple transactions can share one `T` |
@@ -47,10 +47,10 @@ Each segment's Avro header carries `market_definition` with `instrument`, `symbo
 The recorder subscribes to `<SYMBOL>@depth100` on `wss://tradingapi.bullet.xyz/ws`:
 
 1. **Snapshots (`mt: "s"`):** Replace the entire local top-100 book and record `u`. The recorder accepts every snapshot unconditionally without checking `pu`, because sequence numbers can reset across snapshots. Bullet sends an initial snapshot on subscribe, a recovery snapshot after resubscription or internal resync, and a full snapshot on the first book change ≥ 8 seconds after the previous snapshot.
-2. **Incremental deltas (`mt: "u"`):** Carry absolute level sizes (`"0"` removes the level). Each delta must satisfy `pu == previous u` and `u > previous u` (checked via `SequencedObuVenue::CHECK_PREV_SEQUENCE`). Stale/duplicate deltas (`u <= previous u`) are ignored.
+2. **Incremental deltas (`mt: "u"`):** Carry absolute level sizes (`"0"` removes the level). Each delta must satisfy `pu == previous u` and `u > previous u` (checked via `SequencedObuVenue::CHECK_PREV_SEQUENCE`). `pu` alone proves continuity, so a delta may span several updates (`U < u`). Stale/duplicate deltas (`u <= previous u`) are ignored.
 3. **Empty deltas:** A delta with empty `b` and `a` still advances `u` in the recorder's `MergedBook` so the next delta's `pu` matches without a false gap, while emitting no redundant empty Avro row.
 4. **Top-100 boundary:** A level pushed outside the top 100 arrives with size `"0"`; a level entering the top 100 arrives with its full size. `SourceExchange::caps_book_depth` is `false`.
-5. **1-minute recorder images:** During quiet periods (> 1 minute without a venue snapshot), the shared `SequencedObuVenue` loop writes a synthetic `Snapshot` row (`timestampNs == receivedTimestampNs`, `eventTimestampNs == null`) so mid-stream replay and late live joiners can seed.
+5. **1-minute recorder images:** During quiet periods (> 1 minute without a venue snapshot), the shared `SequencedObuVenue` loop writes a synthetic `Snapshot` row (`timestampNs == receivedTimestampNs`, `eventTimestampNs == null`) so mid-stream replay and late live joiners can seed. Live, the image carries the time of the last depth receipt, so its age counts against the [silence limit](../../architecture/feed-validity.md#silent-feeds).
 
 ### Trades and book alignment
 
@@ -61,6 +61,8 @@ The recorder subscribes to `<SYMBOL>@aggTrade`. Each message is one real-time pr
 - `lq` is always `false` (deprecated placeholder), so liquidations are not distinguished from ordinary trades.
 
 Because `@depth100` is conflated on a 100 ms tick while `@aggTrade` is real-time, trades consistently arrive before the matching book reduction. Local leading-trade cleaning is enabled (`SourceExchange::trades_lead_the_book = true`). See [Leading Trades](../../analysis/leading-trades.md#bullet) for the measured timings and chain-time `T` check.
+
+Cleaning can leave the Feed's book wrong for a moment. Suppose the best ask is 1.0 at $100. A buy for 1.0 prints, so the Feed removes that level. If a maker refills it before the next 100 ms tick, the level's net change is zero and the next delta omits it. The Feed then shows no size at $100 until a later delta, venue snapshot or minute image restates the level. In a 75-second capture of 31 markets on 2026-12-26, a simplified model of the Feed's cleaning was still wrong after the first newer delta for 10 of 149 trades that hit a visible level. The error lasted 0.2 s at the median and 2.7 s at most, and it moved the best price in 9 of the 10. Cleaning still reduces the average midpoint error.
 
 ### Clock and latency
 
@@ -88,7 +90,8 @@ We recorded `BTC-USD`, `SOL-USD`, and `ZEC-USD` for 31 minutes with `bullet_reco
 
 - **Seeding:** `SourceExchange::feed_waits_for_a_snapshot` is `true`. Trades arriving before the first snapshot are archived and published but never seed the book.
 - **`pu` mismatch:** On any delta with `pu != previous u` (and `u > previous u`), the recorder clears the market's book, writes and publishes an empty `Snapshot` marker, and sends `UNSUBSCRIBE` + `SUBSCRIBE` for `<SYMBOL>@depth100`. Three consecutive gaps without a valid delta stop the recorder.
-- **Venue-side data loss:** When Bullet itself loses upstream events, it pauses `depth` for affected markets (REST depth returns `503`) and resumes with a fresh `mt: "s"` snapshot.
+- **Venue-side data loss:** When Bullet itself loses upstream events, it pauses `depth` for affected markets (REST depth returns `503`) and resumes with a fresh `mt: "s"` snapshot. The recorder logs `no book update` once when a market has had no depth for 60 s, but it keeps the last book and keeps writing minute images, because a quiet market looks the same. To tell them apart, request REST depth for that market. A live strategy's silence timer still marks the Feed stale; replay does not.
+- **Recorder restart:** If a market's first row after a restart is a trade, the recorder writes an empty `Snapshot` marker just before it, so neither live nor replay applies the trade to the previous process's book.
 - **Connection loss and 24-hour rotation:** Bullet sends `{"e": "status", "status": "disconnecting", "reason": "max_duration"}` before closing connections after 21.6–26.4 hours. On close, error, or 60 s socket silence (heartbeat `PING` runs every 20 s), the recorder invalidates every book with an empty `Snapshot` marker and reconnects in process.
 - **Live strategy health:** Bullet is in `independent_depth` (`crates/engine/src/live_feed_health/mod.rs`), so only a fresh book update clears a stale hold and only a nonempty full snapshot clears a publisher-sequence gap hold.
 

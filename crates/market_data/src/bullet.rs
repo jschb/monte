@@ -150,6 +150,15 @@ struct BulletTradeExtra {
 }
 
 impl TradeExtra for BulletTradeExtra {
+    // One socket read may include trades with different execution times.
+    // Keep each trade's own header so live Signals group them as replay does.
+    fn live_public_trade(
+        &self,
+        trade: monte_feed::TradeUpdate,
+    ) -> Option<monte_feed::PublicTradeUpdate> {
+        Some(monte_feed::PublicTradeUpdate::TradeUpdate(trade))
+    }
+
     fn avro_fields(self) -> Vec<(String, Avro)> {
         vec![("txHash".into(), Avro::String(self.tx_hash))]
     }
@@ -159,6 +168,9 @@ struct Bullet;
 
 impl SequencedObuVenue for Bullet {
     const CHECK_PREV_SEQUENCE: bool = true;
+    const CLEAR_BOOK_BEFORE_FIRST_TRADE: bool = true;
+    // Bullet can pause one market's depth while the socket stays busy.
+    const BOOK_SILENCE_WARNING: Option<Duration> = Some(Duration::from_secs(60));
     // `@aggTrade` streams live executions without subscription history.
     const FILTER_SUBSCRIPTION_HISTORY: bool = false;
     const RECONNECT: bool = true;
@@ -241,8 +253,9 @@ impl SequencedObuVenue for Bullet {
                     "u" => false,
                     other => bail!("unknown Bullet depthUpdate mt {other}"),
                 };
+                // `pu` proves continuity, so a delta may span several updates.
                 ensure!(
-                    d.u >= 0 && d.pu >= 0 && d.first_update_id == d.u,
+                    d.pu >= 0 && (0..=d.u).contains(&d.first_update_id),
                     "invalid Bullet depthUpdate ids U={} u={} pu={}",
                     d.first_update_id,
                     d.u,

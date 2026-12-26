@@ -2,6 +2,7 @@
 //! All prices, sizes, timestamps, IDs, and hashes below are invented.
 use super::*;
 use crate::recorder_websocket::RECONNECT_LIMIT_ENV;
+use crate::sequenced_obu::CategoryApp;
 use crate::replay::HistoricalMarketDataReader;
 use crate::test_env::{
     Hangup, Pace, assert_gave_up, assert_live_replay_equivalence, batched_socket,
@@ -80,6 +81,121 @@ fn parses_snapshot_delta_removal_and_empty_update() {
 }
 
 #[test]
+fn accepts_a_delta_that_spans_several_updates() {
+    let frame = DELTA.replace("\"u\":101", "\"u\":103");
+    let ParsedMessage::Obu(delta) = parse(&frame).unwrap() else {
+        panic!("not a delta")
+    };
+    assert_eq!((delta.first_seq, delta.last_seq), (100, 103));
+}
+
+fn recorder_app(runtime: &tokio::runtime::Runtime) -> CategoryApp<Bullet> {
+    let config = runtime.block_on(Bullet::load_config()).unwrap();
+    let schema = Box::leak(Box::new(
+        apache_avro::Schema::parse_str(Bullet::AVRO_SCHEMA).unwrap(),
+    ));
+    CategoryApp::from_config(config, schema).unwrap().remove(0)
+}
+
+/// A trade removes the best ask, and a refill within the same tick reaches us
+/// only as an empty delta. The minute image must repair a valid live Feed, as
+/// it does in replay, and keep its depth time so the runtime can charge its age.
+#[test]
+fn minute_image_repairs_a_valid_live_feed_and_keeps_its_depth_time() {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let rest = runtime.block_on(serve_json(|_, _| (200, exchange_info())));
+    let (nats, payloads) = capturing_nats();
+    with_recorder_env(
+        "bullet_minute_image",
+        &[json!({"symbol": "BTC-USD"})],
+        &[
+            ("BULLET_REST_URL", Some(&rest)),
+            ("MARKET_DATA_NATS_URL", Some(&nats)),
+        ],
+        |_| {
+            let mut app = recorder_app(&runtime);
+            let second = 1_000_000_000;
+            let start = 1_798_100_000_200_000_000;
+            let buy = TRADE
+                .replace("\"m\":true", "\"m\":false")
+                .replace("\"90000\"", "\"90001\"")
+                .replace("\"0.25\"", "\"1.2\"");
+            let empty = EMPTY_DELTA.replace("\"pu\":101", "\"pu\":100");
+            for (i, frame) in [SNAPSHOT, &buy, &empty].into_iter().enumerate() {
+                let received = start + i as i64 * second;
+                match parse(frame).unwrap() {
+                    ParsedMessage::Obu(obu) => app.handle_obu(obu, received, None).unwrap(),
+                    ParsedMessage::Trades(trades) => app.handle_trades(trades, received).unwrap(),
+                    other => panic!("{other:?}"),
+                }
+                app.flush_live().unwrap();
+            }
+            app.write_due_images(start + 60 * second).unwrap();
+            app.flush_live().unwrap();
+
+            let instrument = InstrumentId::from("BULLET.BTCUSDCP");
+            let mut engine = MarketDataEngine::from_signal_configs(
+                &[],
+                [instrument.clone()],
+                &SignalRegistry::with_builtins(),
+            )
+            .unwrap();
+            let mut seen = Vec::new();
+            for envelope in captured_envelopes(&payloads, "BULLET.BTCUSDCP", 3) {
+                let packet = envelope.packet.unwrap();
+                let received = packet.timestamp();
+                // The live runtime drops tagged images on a valid Feed.
+                assert!(!packet.updates()[0].is_recorder_book_snapshot());
+                engine.on_packet_signal_notifications(packet);
+                let best_ask = engine.feeds[&instrument].sell_book().best().unwrap().price;
+                seen.push((received, best_ask));
+            }
+            assert_eq!(
+                seen,
+                [
+                    (start as u64, 90001.0),
+                    ((start + second) as u64, 90002.0),
+                    ((start + 2 * second) as u64, 90001.0),
+                ]
+            );
+        },
+    );
+}
+
+/// Depth frames that arrive but are dropped must not hide a frozen book.
+#[test]
+fn only_applied_depth_resets_the_quiet_market_warning() {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let rest = runtime.block_on(serve_json(|_, _| (200, exchange_info())));
+    with_recorder_env(
+        "bullet_quiet_market",
+        &[json!({"symbol": "BTC-USD"})],
+        &[("BULLET_REST_URL", Some(&rest))],
+        |_| {
+            let mut app = recorder_app(&runtime);
+            let limit = Duration::from_secs(60);
+            let mut quiet_after = |frame: &str| {
+                std::thread::sleep(Duration::from_millis(1));
+                let before = tokio::time::Instant::now();
+                let ParsedMessage::Obu(obu) = parse(frame).unwrap() else {
+                    panic!("not depth")
+                };
+                app.handle_obu(obu, 1_798_100_000_200_000_000, None).unwrap();
+                // Quiet at this time only if the frame left the timer alone.
+                let now = before + limit - Duration::from_nanos(1);
+                !app.newly_quiet_markets(now, limit).is_empty()
+            };
+            let stale = DELTA.replace("\"pu\":100", "\"pu\":99").replace("101", "100");
+            assert!(quiet_after(DELTA), "delta before any snapshot");
+            assert!(!quiet_after(SNAPSHOT), "applied snapshot");
+            assert!(quiet_after(&stale), "stale delta");
+            assert!(!quiet_after(DELTA), "applied delta");
+            assert!(!quiet_after(EMPTY_DELTA), "applied empty delta");
+        },
+    );
+}
+
+#[test]
 fn parses_agg_trade_aggressor_side_and_timestamps() {
     let ParsedMessage::Trades(trades) = parse(TRADE).unwrap() else {
         panic!("not a trade")
@@ -113,7 +229,8 @@ fn parses_agg_trade_aggressor_side_and_timestamps() {
 fn rejects_malformed_frames_and_classifies_control_and_error() {
     for (frame, from, to) in [
         (SNAPSHOT, "\"mt\":\"s\"", "\"mt\":\"x\""),
-        (SNAPSHOT, "\"U\":100", "\"U\":99"),
+        (SNAPSHOT, "\"U\":100", "\"U\":101"),
+        (DELTA, "\"U\":101", "\"U\":-1"),
         (SNAPSHOT, "\"1.5\"", "\"0\""),
         (SNAPSHOT, "1798100000050000", "0"),
         (DELTA, "\"90001\"", "\"NaN\""),
@@ -357,6 +474,35 @@ fn end_to_end_sequence_chain_gap_reset_and_live_replay_parity() {
                     Some((base_us + 702_000) as u64 * 1_000),
                 ]
             );
+
+            // Live must keep them too: replay parity alone skips a missing live time.
+            let live_vts: Vec<_> = live
+                .last()
+                .unwrap()
+                .packet
+                .as_ref()
+                .unwrap()
+                .updates()
+                .iter()
+                .map(|u| u.header.venue_timestamp_ns)
+                .collect();
+            assert_eq!(live_vts, trade_vts);
+
+            // The first row is a trade, so an empty snapshot precedes it: a
+            // book left by a previous process must not survive the restart.
+            for first in [live[0].packet.clone().unwrap(), replay[0].clone()] {
+                let mut engine = MarketDataEngine::from_signal_configs(
+                    &[],
+                    [instrument.clone()],
+                    &SignalRegistry::with_builtins(),
+                )
+                .unwrap();
+                // Stands in for the previous process's last book.
+                engine.on_packet_signal_notifications(replay[1].clone());
+                assert!(engine.feeds[&instrument].is_valid());
+                engine.on_packet_signal_notifications(first);
+                assert!(!engine.feeds[&instrument].is_valid());
+            }
 
             // Replay all packets and verify book transitions.
             let mut engine = MarketDataEngine::from_signal_configs(
