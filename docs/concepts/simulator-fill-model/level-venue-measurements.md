@@ -101,48 +101,61 @@ cargo run -p monte-market-data --example queue_calibration -- \
     --end-ns 1796397300000000000
 ```
 
-The tool places hypothetical passive probe orders at the back of the best
-levels on both sides every `--every` seconds (default `2`), tracks each probe
-in the real order-by-order book and through Monte's real `LevelQueueEstimate`
-wrapper, and reports results per packet (`--batch-ms 0`), with periodic L2
-batching (`--batch-ms`, default `0` and `100`), or in a `--per-event`
-diagnostic mode that updates models after each individual order event
-(information a level feed does not give). Queue error is measured on **usable
-orders** (unfilled probes that saw at least one cancellation and still have
-real liquidity both ahead of and behind them); fill outcomes (`caught`,
-`false`, `missed`) are reported separately across all probes.
+The tool places hypothetical orders, called probes, at the back of the best
+levels on both sides every `--every` seconds (default `2`). It follows each one
+in the real order-by-order book and through Monte's own `LevelQueueEstimate`,
+which sees only level totals and trades. Results come in three modes:
+
+- **Per packet** (`--batch-ms 0`): the models see each packet's final totals.
+- **Batched** (`--batch-ms`, default `0` and `100`): they see totals at most
+  that often, and a probe starts from the total last published, less the
+  trades since.
+- **`--per-event`**: they see every order event. No level feed gives this; it
+  shows how much error comes from changes that cancel out within a packet.
+
+**Queue error** is measured on **usable orders**: probes no trade has filled,
+that saw at least one cancel and still have real quantity both ahead and behind.
+It is a share of the quantity at the price when the probe joined.
+
+**Fill outcomes** cover all probes. A fill is `caught` when the model and the
+real queue agree, `false` when only the model fills, and `missed` when only the
+real queue does. Two cases are kept apart:
+
+- **Crossed by the book first.** An opposite order came to rest at or through
+  the probe's price. A real order there might have traded with it, or the
+  venue might have refused it as post-only. The probe counts as it stood then.
+- **Left out.** A trade hit an order missing from the recorded book, so nobody
+  can say whether it was ahead of the probe, and no later trade settled it. The
+  tool prints how many.
+
+The archive needs a book snapshot at or before the start; without one the tool
+stops with an error. It does not model KURU2
+[passive bands](../../venues/market-data/kuru2.md#book), and these fixtures
+contain none.
 
 ### Reproducible KURU2 fixture results
 
 #### December 2026 (`2026-12-04`, 30.0 min)
 
-On the checked-in `KURU2.MONUSDC` fixture (`4,252` packets, `60,896` order
-events, `82` trades, `30,399` cancels), blocks already arrive on Monad's ~400 ms
-cadence, so per-packet (`--batch-ms 0`) and `100 ms` batching yield nearly
-identical results.
+`4,252` packets, `60,896` order events, `82` trades and `30,399` cancels.
 
-**10 s hold (`4,800` probes, `85` really filled, `99` usable for queue error):**
+**10 s hold (`5,370` probes, `86` filled by trades, `207` crossed first, `112`
+usable):**
 
-| Model | Per packet avg error (bias) | 100 ms batched avg error (bias) | Caught | False | Missed |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| `power, exponent 1` | 10.7% (-10.7%) | 10.7% (-10.6%) | 82 | 0 | 3 |
-| `power, exponent 2` (default) | 1.0% (-1.0%) | 1.0% (-1.0%) | 82 | 0 | 3 |
-| `power, exponent 3` | 0.1% (-0.1%) | 0.1% (-0.1%) | 82 | 0 | 3 |
-| `risk_averse` | 0.0% (+0.0%) | 0.0% (+0.0%) | 82 | 0 | 3 |
+| Model | Per packet avg error (bias) | 100 ms batched avg error (bias) | Per packet fills (`caught / false / missed`) | Batched fills |
+| --- | ---: | ---: | ---: | ---: |
+| `power, exponent 1` | 9.2% (-9.2%) | 9.2% (-9.2%) | 85 / 0 / 1 | 85 / 3 / 1 |
+| `power, exponent 2` (default) | 0.9% (-0.9%) | 0.9% (-0.9%) | 85 / 0 / 1 | 85 / 3 / 1 |
+| `power, exponent 3` | 0.1% (-0.1%) | 0.1% (-0.1%) | 85 / 0 / 1 | 85 / 3 / 1 |
+| `risk_averse` | 0.0% (+0.0%) | 0.0% (+0.0%) | 85 / 0 / 1 | 85 / 3 / 1 |
 
-- Default minus `risk_averse` queue error (90% block bootstrap, block length
-  `max(60 s, hold)`): `+0.5%` to `+1.6%` per packet (`+0.5%` to `+1.5%`
-  batched); `power, exponent 3` also has lower average error in this sample
-  (`0.1%` vs `1.0%`); fill outcomes are identical (`82` caught, `0` false, `3`
-  missed) across all four models.
-- With `--per-event` (diagnostic mode using information a level feed does not
-  give) at `10 s` hold (`99` usable orders): default drops from `1.0%` to
-  `0.0%`, exponent 1 from `10.7%` to `0.0%`, `risk_averse` stays `0.0%`, and
-  fills move from `82 / 0 / 3` to `84 / 0 / 1` for every model.
-- Only `99` orders were usable at `10 s` hold and `0` at `60 s` hold (`4,668`
-  probes, `460` really filled; fill outcomes were `457` caught / `0` false /
-  `3` missed for `power (k=2, 3)` and `risk_averse`, and `457` / `1` false /
-  `3` missed for `power (k=1)`).
+- The default's error exceeds that of `risk_averse` by `+0.5%` to `+1.3%` (90%
+  block bootstrap, block length `max(60 s, hold)`), but every model fills the
+  same probes.
+- With `--per-event`, every model's error is `0.1%` or less. Fills match the
+  per packet column.
+- No probe was usable at `60 s`. Trades filled `293` of `5,220`; per packet,
+  every model caught `292`, missed `1` and had no false fills.
 
 #### October 2026 (`2026-10-19`, 15.0 min)
 
@@ -156,23 +169,23 @@ cargo run -p monte-market-data --example queue_calibration -- \
     --per-event
 ```
 
-A cancel and same-size requote inside one packet leaves the aggregate level
-total unchanged, so no level model can see the queue move. On the smaller
-October `KURU2.MONUSDC` fixture (`485` packets, `8,800` order events, `46`
-trades, `4,368` cancels), timestamps have whole-second resolution, so `98` of
-its `485` packets hold two or three blocks. This netting dominates the small
-sample (**only `29` usable orders at `10 s` hold**, `0` at `60 s`). Switching
-to the `--per-event` diagnostic mode (information a level feed does not give)
-removes the netting and drops both error and missed fills sharply:
+Read this one as an illustration, not a measurement: its `44` usable orders
+overlap and span too few separate periods for a confidence interval.
 
-**10 s hold (`1,836` probes, `91` really filled, `29` usable for queue error):**
+It shows what no level model can see. A cancel and a same-size requote inside
+one packet leave the level's total unchanged, though the queue moved. This
+fixture has whole-second timestamps, so `98` of its `485` packets hold two or
+three blocks and much of its activity cancels out this way.
 
-| Model | Per packet avg error (bias) | Per packet fills (`caught / false / missed`) | Per-event diagnostic avg error (bias) | Per-event diagnostic fills (`caught / false / missed`) |
+**10 s hold (`2,670` probes, `128` filled by trades, `164` crossed first, `44`
+usable):**
+
+| Model | Per packet avg error (bias) | Per packet fills (`caught / false / missed`) | Per-event avg error (bias) | Per-event fills |
 | --- | ---: | ---: | ---: | ---: |
-| `power, exponent 1` | 25.1% (+25.1%) | 76 / 0 / 15 | 1.0% (+0.4%) | 88 / 0 / 3 |
-| `power, exponent 2` (default) | 25.7% (+25.7%) | 76 / 0 / 15 | 1.2% (+1.1%) | 88 / 0 / 3 |
-| `power, exponent 3` | 25.9% (+25.9%) | 76 / 0 / 15 | 1.1% (+1.1%) | 88 / 0 / 3 |
-| `risk_averse` | 25.9% (+25.9%) | 76 / 0 / 15 | 1.1% (+1.1%) | 88 / 0 / 3 |
+| `power, exponent 1` | 21.0% (+21.0%) | 104 / 0 / 24 | 0.7% (+0.3%) | 125 / 0 / 3 |
+| `power, exponent 2` (default) | 21.5% (+21.5%) | 104 / 0 / 24 | 0.8% (+0.7%) | 125 / 0 / 3 |
+| `power, exponent 3` | 21.6% (+21.6%) | 104 / 0 / 24 | 0.8% (+0.8%) | 125 / 0 / 3 |
+| `risk_averse` | 21.6% (+21.6%) | 104 / 0 / 24 | 0.8% (+0.8%) | 125 / 0 / 3 |
 
 ## Per venue
 

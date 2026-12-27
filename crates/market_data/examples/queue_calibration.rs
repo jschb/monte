@@ -17,14 +17,17 @@
 //! 2. Through Monte's real [`LevelQueueEstimate`] seeing only aggregate level
 //!    totals and trades, per packet (`--batch-ms 0`), with periodic L2 batching
 //!    (e.g., `--batch-ms 100`), or in a `--per-event` diagnostic mode.
+//!
+//! The real queue ahead of a probe is never tracked on its own. It is read off
+//! the replayed book when the probe is scored, so no event can leave the two
+//! out of step.
 
 use anyhow::{Context, Result, bail};
 use monte_core::{InstrumentId, OrderId, Side, Timestamp};
 use monte_engine::{
-    BookSnapshot, Kuru2SourceEventType, MarketDataPacket, MarketDataUpdate,
-    MarketDataUpdatePayload, SourceEventType, TradeOrderUpdate,
+    BookSnapshot, MarketDataPacket, MarketDataUpdate, MarketDataUpdatePayload, TradeOrderUpdate,
 };
-use monte_feed::{CrossingEvidence, OrderBookUpdate, TradeUpdate};
+use monte_feed::{CrossingEvidence, OrderBookUpdate, SourceExchange, TradeUpdate};
 use monte_market_data::replay::HistoricalMarketDataReader;
 use monte_simulator::{DEFAULT_CANCEL_AHEAD_EXPONENT, LevelQueueEstimate, LevelQueueModel};
 use rand::rngs::StdRng;
@@ -90,15 +93,35 @@ struct RealOrder {
     id: OrderId,
     size: f64,
     place: u64,
+    queue_sequence: Option<u64>,
+}
+
+/// Which orders a trade reached at its price, relative to a probe there.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Reached {
+    /// An order at this place in the queue. It reached every probe ahead of it.
+    Place(u64),
+    /// Liquidity behind every probe already resting.
+    BehindProbes,
+    /// An order the book does not hold, so its place is not known.
+    Unknown,
 }
 
 #[derive(Clone, Debug)]
 struct Probe {
     born_ns: Timestamp,
     place: u64,
-    start_ahead: f64,
-    true_ahead: f64,
+    /// Everything resting at the price when the probe joined, the scale for
+    /// queue error.
+    start_quantity: f64,
     true_filled: bool,
+    /// A trade reached an order the book does not hold, so whether the probe
+    /// really filled is not known unless a later trade settles it.
+    unattributed: bool,
+    /// An opposite order came to rest at or through our price. A real order
+    /// would have met it, unless it was post-only and refused, so nothing
+    /// after that says anything about the queue.
+    crossed: bool,
     estimates: [LevelQueueEstimate; MODELS.len()],
     model_filled: [bool; MODELS.len()],
     due_horizons: VecDeque<u64>,
@@ -106,21 +129,57 @@ struct Probe {
 }
 
 impl Probe {
-    fn new(born_ns: Timestamp, place: u64, quantity: f64, horizons_sec: &[u64]) -> Self {
+    /// `visible` is the quantity the level feed and trades show, which is all
+    /// the models know. `quantity` is what really rests there.
+    fn new(
+        born_ns: Timestamp,
+        place: u64,
+        quantity: f64,
+        visible: f64,
+        horizons_sec: &[u64],
+    ) -> Self {
         let estimates = MODELS.map(|spec| {
-            LevelQueueEstimate::joining(quantity, spec.model)
+            LevelQueueEstimate::joining(visible, spec.model)
                 .expect("built-in model specs are valid")
         });
         Self {
             born_ns,
             place,
-            start_ahead: quantity,
-            true_ahead: quantity,
+            start_quantity: quantity,
             true_filled: false,
+            unattributed: false,
+            crossed: false,
             estimates,
             model_filled: [false; MODELS.len()],
             due_horizons: horizons_sec.iter().copied().collect(),
             cancels_seen: 0,
+        }
+    }
+
+    /// A trade printed at a worse price for its taker than ours, so it would
+    /// have met this order first, whatever the queue.
+    fn on_trade_through(&mut self) {
+        if self.crossed {
+            return;
+        }
+        self.true_filled = true;
+        for est in &mut self.estimates {
+            est.clear_through();
+        }
+        self.model_filled = [true; MODELS.len()];
+    }
+
+    fn on_trade(&mut self, size: f64, reached: Reached) {
+        if self.crossed {
+            return;
+        }
+        match reached {
+            Reached::Place(place) if place <= self.place => {}
+            Reached::Place(_) | Reached::BehindProbes => self.true_filled = true,
+            Reached::Unknown => self.unattributed = true,
+        }
+        for (est, filled) in self.estimates.iter_mut().zip(&mut self.model_filled) {
+            *filled |= est.on_trade(size) > EPS;
         }
     }
 }
@@ -130,6 +189,11 @@ struct SideBook {
     orders: HashMap<OrderId, (PriceKey, usize)>,
     levels: BTreeMap<PriceKey, Vec<RealOrder>>,
     totals: BTreeMap<PriceKey, f64>,
+    /// The totals the level feed last showed. Under batching they trail
+    /// `totals`.
+    published: BTreeMap<PriceKey, f64>,
+    /// What trades took from each level since it was last published.
+    traded: BTreeMap<PriceKey, f64>,
     probes: BTreeMap<PriceKey, Vec<Probe>>,
     dirty: BTreeSet<PriceKey>,
 }
@@ -139,6 +203,8 @@ impl SideBook {
         self.orders.clear();
         self.levels.clear();
         self.totals.clear();
+        self.published.clear();
+        self.traded.clear();
         self.dirty.clear();
     }
 
@@ -177,7 +243,14 @@ impl SideBook {
         }
     }
 
-    fn insert(&mut self, id: OrderId, price: f64, size: f64, place: u64) {
+    fn insert(
+        &mut self,
+        id: OrderId,
+        price: f64,
+        size: f64,
+        place: u64,
+        queue_sequence: Option<u64>,
+    ) {
         if size <= EPS {
             return;
         }
@@ -188,40 +261,68 @@ impl SideBook {
             id: id.clone(),
             size,
             place,
+            queue_sequence,
         });
         self.orders.insert(id, (key, idx));
         *self.totals.entry(key).or_insert(0.0) += size;
         self.dirty.insert(key);
     }
 
+    fn get(&self, id: &OrderId) -> Option<(PriceKey, &RealOrder)> {
+        let &(key, idx) = self.orders.get(id)?;
+        Some((key, &self.levels[&key][idx]))
+    }
+
+    /// The real quantity ahead of a probe at `key` that joined at `place`.
+    fn quantity_ahead(&self, key: PriceKey, place: u64) -> f64 {
+        self.levels
+            .get(&key)
+            .into_iter()
+            .flatten()
+            .filter(|order| order.place <= place)
+            .map(|order| order.size)
+            .sum()
+    }
+
     fn remove(&mut self, id: &OrderId) -> Option<(PriceKey, RealOrder)> {
         let (key, idx) = self.orders.remove(id)?;
         let queue = self.levels.get_mut(&key)?;
         let order = queue.remove(idx);
-        let total = self.totals.get_mut(&key)?;
-        *total = (*total - order.size).max(0.0);
         if queue.is_empty() {
             self.levels.remove(&key);
             self.totals.remove(&key);
         } else {
             self.reindex_level(key);
+            self.resum(key);
         }
         self.dirty.insert(key);
         Some((key, order))
     }
 
-    fn reduce_in_place(&mut self, id: &OrderId, new_size: f64) -> Option<(PriceKey, u64, f64)> {
+    /// Sum the level afresh. Adjusting a running total would let rounding
+    /// drift it away from `quantity_ahead`.
+    fn resum(&mut self, key: PriceKey) {
+        let total = self.levels[&key].iter().map(|order| order.size).sum();
+        self.totals.insert(key, total);
+    }
+
+    /// Change an order's size without moving it. Returns how much it shrank.
+    fn resize(&mut self, id: &OrderId, new_size: f64) -> Option<(PriceKey, f64)> {
         let &(key, idx) = self.orders.get(id)?;
-        let queue = self.levels.get_mut(&key)?;
-        let order = &mut queue[idx];
-        let delta = order.size - new_size;
+        let order = &mut self.levels.get_mut(&key)?[idx];
+        let reduction = order.size - new_size;
         order.size = new_size;
-        let place = order.place;
-        if let Some(total) = self.totals.get_mut(&key) {
-            *total = (*total - delta).max(0.0);
-        }
+        self.resum(key);
         self.dirty.insert(key);
-        Some((key, place, delta))
+        Some((key, reduction))
+    }
+
+    /// What the level feed leads a new order to expect ahead of it: the total
+    /// last published less the trades since, as in the exchange simulator.
+    fn visible_at(&self, key: PriceKey) -> f64 {
+        let published = self.published.get(&key).copied().unwrap_or(0.0);
+        let traded = self.traded.get(&key).copied().unwrap_or(0.0);
+        (published - traded).max(0.0)
     }
 
     fn total_at(&self, key: PriceKey) -> f64 {
@@ -245,12 +346,52 @@ impl SideBook {
             }
             self.totals.remove(&key);
             self.dirty.insert(key);
-            // Nothing real is left at this price, so nothing is ahead.
-            for probe in self.probes.get_mut(&key).into_iter().flatten() {
-                probe.true_ahead = 0.0;
+        }
+        if let CrossingEvidence::RestingOrder {
+            side: resting,
+            price,
+        } = evidence
+            && resting != side
+        {
+            for (&key, probes) in &mut self.probes {
+                if !Self::is_better(side, PriceKey::new(price), key) {
+                    probes.iter_mut().for_each(|probe| probe.crossed = true);
+                }
             }
         }
         removed
+    }
+
+    fn apply_trade(&mut self, side: Side, key: PriceKey, size: f64, reached: Reached) {
+        *self.traded.entry(key).or_default() += size;
+        for (&probe_key, probes) in &mut self.probes {
+            if Self::is_better(side, probe_key, key) {
+                probes.iter_mut().for_each(Probe::on_trade_through);
+            } else if probe_key == key {
+                for probe in probes {
+                    probe.on_trade(size, reached);
+                }
+            }
+        }
+    }
+
+    /// Show the models every changed level. The book already reflects every
+    /// trade so far, so none is left to subtract.
+    fn publish(&mut self) {
+        self.traded.clear();
+        for key in std::mem::take(&mut self.dirty) {
+            let total = self.total_at(key);
+            if total > EPS {
+                self.published.insert(key, total);
+            } else {
+                self.published.remove(&key);
+            }
+            for probe in self.probes.get_mut(&key).into_iter().flatten() {
+                for est in &mut probe.estimates {
+                    est.on_level(total);
+                }
+            }
+        }
     }
 }
 
@@ -264,6 +405,11 @@ struct MinuteBlock {
 #[derive(Clone, Debug, Default)]
 struct HorizonStats {
     orders: u64,
+    /// Probes left out because a trade reached an order the book lacked.
+    unattributed: u64,
+    /// Probes an opposite order crossed before any trade filled them. They
+    /// count as they stood at that moment.
+    crossed: u64,
     really_filled: u64,
     caught: [u64; MODELS.len()],
     false_fills: [u64; MODELS.len()],
@@ -353,6 +499,8 @@ impl UpdateCadence {
 
 #[derive(Clone, Debug)]
 struct CalibrationConfig {
+    /// Earlier packets only build the book.
+    start_ns: Timestamp,
     every_ns: Timestamp,
     levels: usize,
     holds_sec: Vec<u64>,
@@ -371,12 +519,42 @@ struct CalibrationSummary {
     horizons: BTreeMap<u64, HorizonStats>,
 }
 
+impl CalibrationSummary {
+    fn new(cadence: UpdateCadence) -> Self {
+        Self {
+            cadence,
+            packets: 0,
+            order_events: 0,
+            trades: 0,
+            cancels: 0,
+            first_ts: None,
+            last_ts: None,
+            horizons: BTreeMap::new(),
+        }
+    }
+}
+
+/// What a trade against an order the book does not hold says about probes at
+/// its price.
+///
+/// Crystal publishes a transaction's placements after its fills, so there the
+/// order was placed in the transaction that filled it, behind every probe.
+/// Elsewhere the book missed the order, which may have been ahead or behind.
+fn reached_unheld_order(update: &MarketDataUpdate) -> Reached {
+    match SourceExchange::from_instrument(update.instrument()) {
+        SourceExchange::Crystal => Reached::BehindProbes,
+        _ => Reached::Unknown,
+    }
+}
+
 struct Calibrator {
     config: CalibrationConfig,
     bids: SideBook,
     asks: SideBook,
     next_place: u64,
-    last_joined_ns: Option<Timestamp>,
+    /// When the next probes join: on a clock, so they land anywhere between
+    /// two packets and two batches. `None` joins them after the next packet.
+    next_join_ns: Option<Timestamp>,
     next_due_ns: Timestamp,
     batch_deadline_ns: Option<Timestamp>,
     seeded: bool,
@@ -395,19 +573,13 @@ impl Calibrator {
             bids: SideBook::default(),
             asks: SideBook::default(),
             next_place: 0,
-            last_joined_ns: None,
+            next_join_ns: None,
             next_due_ns: Timestamp::MAX,
             batch_deadline_ns: None,
             seeded: false,
             summary: CalibrationSummary {
-                cadence,
-                packets: 0,
-                order_events: 0,
-                trades: 0,
-                cancels: 0,
-                first_ts: None,
-                last_ts: None,
                 horizons,
+                ..CalibrationSummary::new(cadence)
             },
         }
     }
@@ -426,15 +598,25 @@ impl Calibrator {
 
     fn advance_before(&mut self, now: Timestamp) {
         loop {
-            let next_batch = self.batch_deadline_ns.filter(|&d| d < now);
-            let next_probe = (self.next_due_ns < now).then_some(self.next_due_ns);
-            match (next_batch, next_probe) {
-                (Some(b), Some(p)) if b <= p => self.flush_levels(),
-                (Some(_), None) => self.flush_levels(),
-                (_, Some(p)) => self.finish_due_probes(p),
-                (None, None) => break,
+            let batch = self.batch_deadline_ns.unwrap_or(Timestamp::MAX);
+            let join = self.next_join_ns.unwrap_or(Timestamp::MAX);
+            let next = batch.min(self.next_due_ns).min(join);
+            if next >= now {
+                break;
+            }
+            if batch == next {
+                self.flush_levels();
+            } else if self.next_due_ns == next {
+                self.finish_due_probes(next);
+            } else {
+                self.join_probes(next);
             }
         }
+    }
+
+    fn join_probes(&mut self, now: Timestamp) {
+        self.next_join_ns = Some(now.saturating_add(self.config.every_ns));
+        self.spawn_probes(now);
     }
 
     fn apply_crossing_evidence(&mut self, update: &MarketDataUpdate) -> usize {
@@ -460,30 +642,11 @@ impl Calibrator {
             self.flush_levels();
         }
 
-        // Pre-scan standalone public trades in this packet so KURU2 passive-band
-        // reductions that precede a passive fill are not double-subtracted from
-        // `true_ahead` and are not flushed as cancels before their trade in
-        // `--per-event` mode.
-        let mut upcoming_standalone_trades: HashMap<(bool, PriceKey), f64> = HashMap::new();
-        for update in packet.updates() {
-            if let MarketDataUpdatePayload::PublicTrade(trade) = &update.payload
-                && trade.is_book_trade()
-            {
-                let t = trade.trade_update();
-                let resting_is_buy = matches!(t.side, Side::Sell);
-                *upcoming_standalone_trades
-                    .entry((resting_is_buy, PriceKey::new(t.price)))
-                    .or_insert(0.0) += t.size;
-            }
-        }
-        let mut band_reduced_for_trade: HashMap<(bool, PriceKey), f64> = HashMap::new();
-
         for update in packet.updates() {
             if let Some(snapshot) = update.as_book_snapshot() {
                 self.on_snapshot(snapshot);
                 continue;
             }
-            let mut defer_per_event_flush = false;
             match &update.payload {
                 MarketDataUpdatePayload::TradeOrder(trade_order) => {
                     let (order_update, trade_update) = match trade_order {
@@ -494,52 +657,29 @@ impl Calibrator {
                         TradeOrderUpdate::Kuru2(u) => (&u.order_book_update, &u.trade_update),
                         TradeOrderUpdate::Crystal(u) => (&u.order_book_update, &u.trade_update),
                     };
-                    self.on_trade_order(order_update, trade_update);
+                    self.on_trade_order(update, order_update, trade_update);
                 }
                 MarketDataUpdatePayload::PublicTrade(trade) if trade.is_book_trade() => {
                     let t = trade.trade_update();
                     let resting_is_buy = matches!(t.side, Side::Sell);
                     let key = PriceKey::new(t.price);
-                    let already_reduced = band_reduced_for_trade
-                        .get_mut(&(resting_is_buy, key))
-                        .map(|rem| {
-                            let used = rem.min(t.size);
-                            *rem -= used;
-                            used
-                        })
-                        .unwrap_or(0.0);
-                    self.on_standalone_trade(t, already_reduced);
+                    let reached = reached_unheld_order(update);
+                    self.summary.trades += 1;
+                    let side = if resting_is_buy {
+                        Side::Buy
+                    } else {
+                        Side::Sell
+                    };
+                    self.side_mut(side).apply_trade(side, key, t.size, reached);
                 }
                 _ => {
                     if let Some(order) = update.as_order_book_update() {
-                        let is_passive_band = matches!(
-                            update.header.source_event_type,
-                            SourceEventType::Kuru2(Kuru2SourceEventType::PassiveBandUpdated)
-                        );
-                        let key = PriceKey::new(order.book_update.price);
-                        let is_buy = matches!(order.book_update.side, Side::Buy);
-                        let pending_trade = if is_passive_band {
-                            upcoming_standalone_trades
-                                .get(&(is_buy, key))
-                                .copied()
-                                .unwrap_or(0.0)
-                        } else {
-                            0.0
-                        };
-                        let matched_trade = self.on_order_update(order, pending_trade);
-                        if matched_trade > EPS {
-                            if let Some(rem) = upcoming_standalone_trades.get_mut(&(is_buy, key)) {
-                                *rem = (*rem - matched_trade).max(0.0);
-                            }
-                            *band_reduced_for_trade.entry((is_buy, key)).or_insert(0.0) +=
-                                matched_trade;
-                            defer_per_event_flush = true;
-                        }
+                        self.on_order_update(order);
                     }
                 }
             }
             self.apply_crossing_evidence(update);
-            if self.config.cadence == UpdateCadence::PerEventDiagnostic && !defer_per_event_flush {
+            if self.config.cadence == UpdateCadence::PerEventDiagnostic {
                 self.flush_levels();
             }
         }
@@ -563,13 +703,15 @@ impl Calibrator {
 
         self.finish_due_probes(now);
 
-        if self.seeded
-            && self
-                .last_joined_ns
-                .is_none_or(|prev| now.saturating_sub(prev) >= self.config.every_ns)
-        {
-            self.last_joined_ns = Some(now);
-            self.spawn_probes(now);
+        if now < self.config.start_ns {
+            self.summary = CalibrationSummary {
+                horizons: std::mem::take(&mut self.summary.horizons),
+                ..CalibrationSummary::new(self.config.cadence)
+            };
+            return;
+        }
+        if self.seeded && self.next_join_ns.is_none_or(|due| now >= due) {
+            self.join_probes(now);
         }
     }
 
@@ -580,13 +722,18 @@ impl Calibrator {
         self.asks.probes.clear();
         self.batch_deadline_ns = None;
         self.next_due_ns = Timestamp::MAX;
-        self.last_joined_ns = None;
+        self.next_join_ns = None;
         for level in &snapshot.bids {
             for order in level.orders() {
                 if let Some(id) = &order.order_id {
                     let place = self.alloc_place();
-                    self.bids
-                        .insert(id.clone(), level.price, order.quantity, place);
+                    self.bids.insert(
+                        id.clone(),
+                        level.price,
+                        order.quantity,
+                        place,
+                        order.queue_sequence,
+                    );
                 }
             }
         }
@@ -594,238 +741,103 @@ impl Calibrator {
             for order in level.orders() {
                 if let Some(id) = &order.order_id {
                     let place = self.alloc_place();
-                    self.asks
-                        .insert(id.clone(), level.price, order.quantity, place);
+                    self.asks.insert(
+                        id.clone(),
+                        level.price,
+                        order.quantity,
+                        place,
+                        order.queue_sequence,
+                    );
                 }
             }
         }
-        self.bids.dirty.clear();
-        self.asks.dirty.clear();
-        self.seeded = !self.bids.totals.is_empty() || !self.asks.totals.is_empty();
+        self.flush_levels();
+        self.seeded = true;
     }
 
-    fn on_order_update(&mut self, update: &OrderBookUpdate, pending_passive_trade: f64) -> f64 {
+    fn on_order_update(&mut self, update: &OrderBookUpdate) {
         self.summary.order_events += 1;
         let side = update.book_update.side;
         let price = update.book_update.price;
         let qty_after = update.order_qty_after;
-        let existing = self.side_mut(side).orders.get(&update.order_id).copied();
-        if qty_after <= EPS {
-            if let Some((key, order)) = self.side_mut(side).remove(&update.order_id) {
-                return self.record_reduction(
-                    side,
-                    key,
-                    order.place,
-                    order.size,
-                    pending_passive_trade,
+        let held = self.side_mut(side).get(&update.order_id);
+        // As in the exchange simulator, an order keeps its place through any
+        // resize unless the venue gives it a new sequence.
+        let keeps_place = held.is_some_and(|(key, order)| {
+            key == PriceKey::new(price)
+                && (order.queue_sequence.is_none()
+                    || update.queue_sequence.is_none()
+                    || order.queue_sequence == update.queue_sequence)
+        });
+        let reduction = if keeps_place && qty_after > EPS {
+            self.side_mut(side).resize(&update.order_id, qty_after)
+        } else {
+            let removed = self.side_mut(side).remove(&update.order_id);
+            if qty_after > EPS {
+                let place = self.alloc_place();
+                self.side_mut(side).insert(
+                    update.order_id.clone(),
+                    price,
+                    qty_after,
+                    place,
+                    update.queue_sequence,
                 );
             }
-            return 0.0;
-        }
-        if let Some((old_key, old_idx)) = existing {
-            let old_size = self.side_mut(side).levels[&old_key][old_idx].size;
-            if old_key == PriceKey::new(price) && qty_after <= old_size + EPS {
-                if let Some((key, place, delta)) = self
-                    .side_mut(side)
-                    .reduce_in_place(&update.order_id, qty_after)
-                    && delta > EPS
-                {
-                    return self.record_reduction(side, key, place, delta, pending_passive_trade);
-                }
-                return 0.0;
-            }
-            if let Some((key, order)) = self.side_mut(side).remove(&update.order_id) {
-                self.record_cancel(side, key, order.place, order.size);
-            }
-        }
-        let place = self.alloc_place();
-        self.side_mut(side)
-            .insert(update.order_id.clone(), price, qty_after, place);
-        0.0
-    }
-
-    fn record_reduction(
-        &mut self,
-        side: Side,
-        key: PriceKey,
-        order_place: u64,
-        delta: f64,
-        pending_passive_trade: f64,
-    ) -> f64 {
-        let matched_trade = delta.min(pending_passive_trade);
-        let cancel_part = (delta - matched_trade).max(0.0);
-        if matched_trade > EPS {
-            let side_book = self.side_mut(side);
-            if let Some(probes) = side_book.probes.get_mut(&key) {
-                for probe in probes {
-                    if order_place <= probe.place {
-                        probe.true_ahead = (probe.true_ahead - matched_trade).max(0.0);
-                    } else {
-                        probe.true_filled = true;
-                    }
-                }
-            }
-        }
-        if cancel_part > EPS {
-            self.record_cancel(side, key, order_place, cancel_part);
-        }
-        matched_trade
-    }
-
-    fn record_cancel(&mut self, side: Side, key: PriceKey, order_place: u64, size: f64) {
-        self.summary.cancels += 1;
-        let side_book = self.side_mut(side);
-        if let Some(probes) = side_book.probes.get_mut(&key) {
-            for probe in probes {
-                if order_place <= probe.place {
-                    probe.true_ahead = (probe.true_ahead - size).max(0.0);
-                }
+            removed.map(|(key, order)| (key, order.size))
+        };
+        let Some((key, reduction)) = reduction else {
+            return;
+        };
+        if reduction > EPS {
+            self.summary.cancels += 1;
+            for probe in self
+                .side_mut(side)
+                .probes
+                .get_mut(&key)
+                .into_iter()
+                .flatten()
+            {
                 probe.cancels_seen += 1;
             }
         }
     }
 
-    fn on_trade_order(&mut self, order_update: &OrderBookUpdate, trade_update: &TradeUpdate) {
+    fn on_trade_order(
+        &mut self,
+        update: &MarketDataUpdate,
+        order_update: &OrderBookUpdate,
+        trade_update: &TradeUpdate,
+    ) {
         self.summary.order_events += 1;
         self.summary.trades += 1;
-        let resting_side = match trade_update.side {
-            Side::Buy => Side::Sell,
-            Side::Sell => Side::Buy,
-        };
-        let price = trade_update.price;
+        let side = order_update.book_update.side;
+        // The maker's own price: a KURU print can differ from it.
+        let price = order_update.book_update.price;
+        let id = &order_update.order_id;
+        let left = order_update.order_qty_after;
+        let held = self.side_mut(side).get(id).map(|(_, order)| order.place);
+        let reached = held.map_or_else(|| reached_unheld_order(update), Reached::Place);
+        // Trades reach the models before the depth they removed.
         let key = PriceKey::new(price);
-        let fill_size = trade_update.size;
+        self.side_mut(side)
+            .apply_trade(side, key, trade_update.size, reached);
 
-        let traded_order = {
-            let sb = self.side_mut(resting_side);
-            sb.orders.get(&order_update.order_id).map(|&(k, idx)| {
-                let order = &sb.levels[&k][idx];
-                (order.place, order.size)
-            })
-        };
-
-        // Apply trade to model estimates first (trades-first).
-        {
-            let sb = self.side_mut(resting_side);
-            for (&probe_key, probes) in &mut sb.probes {
-                if SideBook::is_better(resting_side, probe_key, key) {
-                    for probe in probes {
-                        probe.true_filled = true;
-                        for (i, est) in probe.estimates.iter_mut().enumerate() {
-                            est.clear_through();
-                            probe.model_filled[i] = true;
-                        }
-                    }
-                } else if probe_key == key {
-                    for probe in probes {
-                        if let Some((place, _)) = traded_order {
-                            if place <= probe.place {
-                                probe.true_ahead = (probe.true_ahead - fill_size).max(0.0);
-                            } else {
-                                probe.true_filled = true;
-                            }
-                        } else if probe.true_ahead <= EPS {
-                            probe.true_filled = true;
-                        } else {
-                            probe.true_ahead = (probe.true_ahead - fill_size).max(0.0);
-                        }
-                        for (i, est) in probe.estimates.iter_mut().enumerate() {
-                            if est.on_trade(fill_size) > EPS {
-                                probe.model_filled[i] = true;
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        // Now apply the real order-book reduction from the trade. When a trade
-        // fully removes a maker, also remove any untraded dust remainder from
-        // `true_ahead` for probes behind it without counting it as trade volume.
-        if order_update.order_qty_after <= EPS {
-            self.side_mut(resting_side).remove(&order_update.order_id);
-            if let Some((place, old_size)) = traded_order {
-                let dust = (old_size - fill_size).max(0.0);
-                if dust > EPS
-                    && let Some(probes) = self.side_mut(resting_side).probes.get_mut(&key)
-                {
-                    for probe in probes {
-                        if place <= probe.place {
-                            probe.true_ahead = (probe.true_ahead - dust).max(0.0);
-                        }
-                    }
-                }
-            }
-        } else if self
-            .side_mut(resting_side)
-            .reduce_in_place(&order_update.order_id, order_update.order_qty_after)
-            .is_none()
-        {
-            // Crystal can emit a partial fill before a maker's buffered placement,
-            // carrying the positive remainder here and suppressing the later placement.
-            // It joins behind existing probes.
+        if left <= EPS {
+            // This also drops any dust the fill left uncovered.
+            self.side_mut(side).remove(id);
+        } else if held.is_some() {
+            self.side_mut(side).resize(id, left);
+        } else {
             let place = self.alloc_place();
-            self.side_mut(resting_side).insert(
-                order_update.order_id.clone(),
-                order_update.book_update.price,
-                order_update.order_qty_after,
-                place,
-            );
-        }
-    }
-
-    fn on_standalone_trade(&mut self, trade: &TradeUpdate, already_reduced: f64) {
-        self.summary.trades += 1;
-        let resting_side = match trade.side {
-            Side::Buy => Side::Sell,
-            Side::Sell => Side::Buy,
-        };
-        let key = PriceKey::new(trade.price);
-        let uncounted = (trade.size - already_reduced).max(0.0);
-        let sb = self.side_mut(resting_side);
-        for (&probe_key, probes) in &mut sb.probes {
-            if SideBook::is_better(resting_side, probe_key, key) {
-                for probe in probes {
-                    probe.true_filled = true;
-                    for (i, est) in probe.estimates.iter_mut().enumerate() {
-                        est.clear_through();
-                        probe.model_filled[i] = true;
-                    }
-                }
-            } else if probe_key == key {
-                for probe in probes {
-                    if uncounted > EPS {
-                        if uncounted - probe.true_ahead > EPS {
-                            probe.true_filled = true;
-                        }
-                        probe.true_ahead = (probe.true_ahead - uncounted).max(0.0);
-                    }
-                    for (i, est) in probe.estimates.iter_mut().enumerate() {
-                        if est.on_trade(trade.size) > EPS {
-                            probe.model_filled[i] = true;
-                        }
-                    }
-                }
-            }
+            let sequence = order_update.queue_sequence;
+            self.side_mut(side)
+                .insert(id.clone(), price, left, place, sequence);
         }
     }
 
     fn flush_levels(&mut self) {
-        for side in [Side::Buy, Side::Sell] {
-            let sb = self.side_mut(side);
-            let dirty: Vec<PriceKey> = sb.dirty.iter().copied().collect();
-            sb.dirty.clear();
-            for key in dirty {
-                let total = sb.total_at(key);
-                if let Some(probes) = sb.probes.get_mut(&key) {
-                    for probe in probes {
-                        for est in &mut probe.estimates {
-                            est.on_level(total);
-                        }
-                    }
-                }
-            }
-        }
+        self.bids.publish();
+        self.asks.publish();
         self.batch_deadline_ns = None;
     }
 
@@ -845,7 +857,8 @@ impl Calibrator {
                     Side::Sell => self.asks.total_at(key),
                 };
                 if qty > EPS {
-                    let probe = Probe::new(now, place, qty, &self.config.holds_sec);
+                    let visible = self.side_mut(side).visible_at(key);
+                    let probe = Probe::new(now, place, qty, visible, &self.config.holds_sec);
                     self.side_mut(side)
                         .probes
                         .entry(key)
@@ -878,15 +891,17 @@ impl Calibrator {
                 let mut next_due = Timestamp::MAX;
                 {
                     let sb = self.side_mut(side);
-                    if let Some(probes) = sb.probes.get_mut(&key) {
+                    if let Some(mut probes) = sb.probes.remove(&key) {
                         for probe in probes.iter_mut() {
                             while let Some(&hold) = probe.due_horizons.front() {
                                 if now >= probe.born_ns.saturating_add(hold * NS_PER_SEC) {
                                     probe.due_horizons.pop_front();
                                     completed.push((
                                         hold,
-                                        probe.start_ahead,
-                                        probe.true_ahead,
+                                        probe.start_quantity,
+                                        sb.quantity_ahead(key, probe.place),
+                                        probe.unattributed && !probe.true_filled,
+                                        probe.crossed,
                                         probe.true_filled,
                                         probe.cancels_seen,
                                         probe.estimates.each_ref().map(LevelQueueEstimate::ahead),
@@ -903,19 +918,34 @@ impl Calibrator {
                                 next_due = next_due.min(p.born_ns.saturating_add(h * NS_PER_SEC));
                             }
                         }
-                        if probes.is_empty() {
-                            sb.probes.remove(&key);
+                        if !probes.is_empty() {
+                            sb.probes.insert(key, probes);
                         }
                     }
                 }
                 self.next_due_ns = self.next_due_ns.min(next_due);
-                for (hold, start, true_ahead, true_filled, cancels, est_aheads, model_filled) in
-                    completed
+                for (
+                    hold,
+                    start,
+                    true_ahead,
+                    unattributed,
+                    crossed,
+                    true_filled,
+                    cancels,
+                    est_aheads,
+                    model_filled,
+                ) in completed
                 {
                     let stats = self.summary.horizons.entry(hold).or_default();
+                    if unattributed {
+                        stats.unattributed += 1;
+                        continue;
+                    }
                     stats.orders += 1;
                     if true_filled {
                         stats.really_filled += 1;
+                    } else if crossed {
+                        stats.crossed += 1;
                     }
                     for (i, &filled) in model_filled.iter().enumerate() {
                         match (filled, true_filled) {
@@ -925,7 +955,12 @@ impl Calibrator {
                             (false, false) => {}
                         }
                     }
-                    if !true_filled && cancels > 0 && true_ahead > EPS && true_ahead < total - EPS {
+                    if !true_filled
+                        && !crossed
+                        && cancels > 0
+                        && true_ahead > EPS
+                        && true_ahead < total - EPS
+                    {
                         // Orders held together share their luck, so a block is
                         // never shorter than the hold.
                         let block_ns = hold.max(60) * NS_PER_SEC;
@@ -975,9 +1010,15 @@ fn print_summary(instrument: &InstrumentId, summary: &CalibrationSummary) {
     for (&hold, stats) in &summary.horizons {
         let usable = stats.usable_count();
         println!(
-            "\nHeld {hold}s: {} probes, {} really filled, {usable} usable for queue error",
-            stats.orders, stats.really_filled
+            "\nHeld {hold}s: {} probes, {} really filled by trades, {} crossed by the book first, {usable} usable for queue error",
+            stats.orders, stats.really_filled, stats.crossed
         );
+        if stats.unattributed > 0 {
+            println!(
+                "  Left out {} more probes: a trade reached an order missing from the book",
+                stats.unattributed
+            );
+        }
         println!("  Queue position error (on {usable} usable orders):");
         println!("  {:<30}{:>12}{:>10}", "model", "avg error", "bias");
         for (i, spec) in MODELS.iter().enumerate() {
@@ -1027,7 +1068,7 @@ struct CliArgs {
     instrument: InstrumentId,
     start_ns: Timestamp,
     end_ns: Timestamp,
-    every_sec: f64,
+    every_ns: Timestamp,
     levels: usize,
     holds_sec: Vec<u64>,
     cadences: Vec<UpdateCadence>,
@@ -1082,6 +1123,10 @@ fn parse_args_from(args: impl IntoIterator<Item = String>) -> Result<Option<CliA
     if !(every_sec.is_finite() && every_sec > 0.0) {
         bail!("--every must be positive and finite; got {every_sec}");
     }
+    let every_ns = (every_sec * NS_PER_SEC as f64).round() as Timestamp;
+    if every_ns == 0 {
+        bail!("--every must be at least 1 ns; got {every_sec} seconds");
+    }
     if levels == 0 {
         bail!("--levels must be at least 1");
     }
@@ -1114,11 +1159,23 @@ fn parse_args_from(args: impl IntoIterator<Item = String>) -> Result<Option<CliA
         instrument,
         start_ns,
         end_ns,
-        every_sec,
+        every_ns,
         levels,
         holds_sec,
         cadences,
     }))
+}
+
+/// Without a starting snapshot the replayed book lacks every order placed
+/// earlier, so no probe's real queue is known.
+fn ensure_snapshot(packets: &[MarketDataPacket]) -> Result<()> {
+    let mut updates = packets.iter().flat_map(|packet| packet.updates());
+    if !updates.any(|update| update.as_book_snapshot().is_some()) {
+        bail!(
+            "the archive has no book snapshot at or before the start, so no queue can be measured"
+        );
+    }
+    Ok(())
 }
 
 fn main() -> Result<()> {
@@ -1136,12 +1193,13 @@ fn main() -> Result<()> {
             cli.end_ns
         );
     }
-    let every_ns = (cli.every_sec * NS_PER_SEC as f64).round() as Timestamp;
+    ensure_snapshot(&packets)?;
     for &cadence in &cli.cadences {
         let summary = run_calibration(
             &packets,
             CalibrationConfig {
-                every_ns,
+                start_ns: cli.start_ns,
+                every_ns: cli.every_ns,
                 levels: cli.levels,
                 holds_sec: cli.holds_sec.clone(),
                 cadence,
@@ -1155,7 +1213,10 @@ fn main() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use monte_engine::{MarketDataUpdate, MarketUpdateHeader, OrderUpdate, SourceEventType};
+    use monte_engine::{
+        Kuru2SourceEventType, KuruTradeOrderUpdate, MarketUpdateHeader, OrderUpdate,
+        SourceEventType,
+    };
     use monte_feed::{
         AddOrderUpdate, BookOrder, BookUpdate, FeedBookLevel, GenericSourceEventType,
     };
@@ -1223,6 +1284,7 @@ mod tests {
         let batched = run_calibration(
             &packets,
             CalibrationConfig {
+                start_ns: 0,
                 every_ns: 20 * NS_PER_SEC,
                 levels: 1,
                 holds_sec: vec![10],
@@ -1258,6 +1320,7 @@ mod tests {
         let batched = run_calibration(
             &packets,
             CalibrationConfig {
+                start_ns: 0,
                 every_ns: 20 * NS_PER_SEC,
                 levels: 1,
                 holds_sec: vec![10],
@@ -1288,6 +1351,7 @@ mod tests {
         let cancel_only = run_calibration(
             &packets,
             CalibrationConfig {
+                start_ns: 0,
                 every_ns: 20 * NS_PER_SEC,
                 levels: 1,
                 holds_sec: vec![10],
@@ -1310,6 +1374,7 @@ mod tests {
         let traded = run_calibration(
             &trade_through,
             CalibrationConfig {
+                start_ns: 0,
                 every_ns: 20 * NS_PER_SEC,
                 levels: 1,
                 holds_sec: vec![10],
@@ -1339,6 +1404,7 @@ mod tests {
         let summary = run_calibration(
             &packets,
             CalibrationConfig {
+                start_ns: 0,
                 every_ns: 20 * NS_PER_SEC,
                 levels: 1,
                 holds_sec: vec![10],
@@ -1356,6 +1422,8 @@ mod tests {
         assert!(parse_args_from(["-h".to_owned()]).unwrap().is_none());
         assert!(parse_args_from(["--every".to_owned(), "0".to_owned()]).is_err());
         assert!(parse_args_from(["--every".to_owned(), "-1".to_owned()]).is_err());
+        // Rounds to 0 ns, which would join probes forever.
+        assert!(parse_args_from(["--every".to_owned(), "0.0000000001".to_owned()]).is_err());
         assert!(parse_args_from(["--hold".to_owned(), "0".to_owned()]).is_err());
         assert!(parse_args_from(["--levels".to_owned(), "0".to_owned()]).is_err());
         let with_per_event = parse_args_from(["--per-event".to_owned()])
@@ -1389,6 +1457,7 @@ mod tests {
         let per_packet = run_calibration(
             &packets,
             CalibrationConfig {
+                start_ns: 0,
                 every_ns: 2 * NS_PER_SEC,
                 levels: 3,
                 holds_sec: vec![10, 60],
@@ -1398,6 +1467,7 @@ mod tests {
         let batched = run_calibration(
             &packets,
             CalibrationConfig {
+                start_ns: 0,
                 every_ns: 2 * NS_PER_SEC,
                 levels: 3,
                 holds_sec: vec![10, 60],
@@ -1407,6 +1477,7 @@ mod tests {
         let per_event = run_calibration(
             &packets,
             CalibrationConfig {
+                start_ns: 0,
                 every_ns: 2 * NS_PER_SEC,
                 levels: 3,
                 holds_sec: vec![10, 60],
@@ -1440,6 +1511,7 @@ mod tests {
         let summary = run_calibration(
             &late_trade,
             CalibrationConfig {
+                start_ns: 0,
                 every_ns: 20 * NS_PER_SEC,
                 levels: 1,
                 holds_sec: vec![10],
@@ -1463,6 +1535,7 @@ mod tests {
         let summary = run_calibration(
             &batch_before_probe,
             CalibrationConfig {
+                start_ns: 0,
                 every_ns: 20 * NS_PER_SEC,
                 levels: 1,
                 holds_sec: vec![10],
@@ -1480,55 +1553,254 @@ mod tests {
         assert!((h.avg_abs_error(AVERSE_IDX) - 0.5).abs() < 1e-9);
     }
 
-    #[test]
-    fn passive_band_fill_is_not_double_counted_or_flushed_as_cancel() {
-        let band_drop = MarketDataUpdate::kuru2_order_update(
-            "KURU2.MONUSDC",
-            Kuru2SourceEventType::PassiveBandUpdated,
-            OrderBookUpdate::new(
-                BookUpdate::new(NS_PER_SEC, Side::Buy, 100.0, 140.0, 100.0),
-                "passive-bid-100",
-                60.0,
-            ),
-        );
-        let passive_trade = MarketDataUpdate::trade_update(
-            "KURU2.MONUSDC",
-            TradeUpdate::new(NS_PER_SEC, Side::Sell, 100.0, 40.0),
-        );
-        let packets = vec![
-            snapshot_packet(0, vec![(100.0, vec![("passive-bid-100", 100.0)])]),
-            // Add 40 behind so the level is 140 before the passive fill.
-            order_packet(500 * NS_PER_MS, "behind-1", 100.0, 40.0),
-            // Passive fill of 40: band drops 100 -> 60, then standalone trade of 40.
-            MarketDataPacket::new(vec![band_drop, passive_trade]),
-            // Add a small order behind and cancel half so cancels_seen > 0 while
-            // true_ahead stays 60 (strictly between 0 and total 110).
-            order_packet(2 * NS_PER_SEC, "behind-2", 100.0, 20.0),
-            order_packet(3 * NS_PER_SEC, "behind-2", 100.0, 10.0),
-            order_packet(11 * NS_PER_SEC, "behind-3", 100.0, 5.0),
-        ];
-
-        for cadence in [UpdateCadence::PerPacket, UpdateCadence::PerEventDiagnostic] {
-            let summary = run_calibration(
-                &packets,
-                CalibrationConfig {
-                    every_ns: 20 * NS_PER_SEC,
-                    levels: 1,
-                    holds_sec: vec![10],
-                    cadence,
-                },
-            );
-            let h = &summary.horizons[&10];
-            assert_eq!(h.orders, 1);
-            assert_eq!(h.really_filled, 0);
-            assert_eq!(h.usable_count(), 1);
-            // True ahead is 60 (not 20). Neither default nor risk_averse saw
-            // the band drop as a cancel before its trade, so risk_averse is
-            // exact (0% error) and default stays close (only the 10-unit behind
-            // cancel moves it slightly).
-            assert!(h.avg_abs_error(AVERSE_IDX) < 1e-9);
-            assert!(h.avg_abs_error(DEFAULT_IDX) < 0.05);
+    fn config(cadence: UpdateCadence) -> CalibrationConfig {
+        CalibrationConfig {
+            start_ns: 0,
+            every_ns: 20 * NS_PER_SEC,
+            levels: 1,
+            holds_sec: vec![10],
+            cadence,
         }
+    }
+
+    fn sell_print(instrument: &str, ts: Timestamp, price: f64, size: f64) -> MarketDataUpdate {
+        MarketDataUpdate::trade_update(instrument, TradeUpdate::new(ts, Side::Sell, price, size))
+    }
+
+    /// The only probe on the bid at 100, and the real quantity ahead of it.
+    fn probe_at_100(cal: &Calibrator) -> (&Probe, f64) {
+        let key = PriceKey::new(100.0);
+        let [probe] = &cal.bids.probes[&key][..] else {
+            panic!("expected one probe");
+        };
+        (probe, cal.bids.quantity_ahead(key, probe.place))
+    }
+
+    #[test]
+    fn an_order_keeps_its_place_as_it_grows_unless_the_venue_requeues_it() {
+        let resized = |ts, qty, sequence| {
+            let mut update =
+                OrderBookUpdate::new(BookUpdate::new(ts, Side::Buy, 100.0, 0.0, qty), "a1", qty);
+            update.queue_sequence = sequence;
+            update
+        };
+        let mut cal = Calibrator::new(config(UpdateCadence::PerPacket));
+        cal.on_packet(&snapshot_packet(0, vec![(100.0, vec![("a1", 10.0)])]));
+        cal.on_order_update(&resized(1, 12.0, Some(1)));
+        assert_eq!(probe_at_100(&cal).1, 12.0);
+        assert_eq!(cal.summary.cancels, 0);
+
+        let mut cal = Calibrator::new(config(UpdateCadence::PerPacket));
+        cal.bids.insert("a1".into(), 100.0, 10.0, 0, Some(1));
+        cal.seeded = true;
+        cal.spawn_probes(0);
+        cal.on_order_update(&resized(1, 12.0, Some(2)));
+        assert_eq!(probe_at_100(&cal).1, 0.0);
+        assert_eq!(probe_at_100(&cal).0.cancels_seen, 1);
+    }
+
+    fn kuru_fill(ts: Timestamp, id: &str, print: f64, size: f64, left: f64) -> MarketDataUpdate {
+        MarketDataUpdate::kuru_trade_order(
+            "KURU1.MONUSDC",
+            KuruTradeOrderUpdate {
+                order_book_update: OrderBookUpdate::new(
+                    BookUpdate::new(ts, Side::Buy, 100.0, 0.0, left),
+                    id,
+                    left,
+                ),
+                trade_update: TradeUpdate::new(ts, Side::Sell, print, size),
+                order_id: 1,
+                maker: String::new(),
+                taker: String::new(),
+                maker_side: Side::Buy,
+                taker_side: Side::Sell,
+                price_raw: String::new(),
+                price: print,
+                filled_size_raw: String::new(),
+                filled_size: size,
+                remaining_size_raw: String::new(),
+                remaining_size: left,
+                notional: 0.0,
+            },
+        )
+    }
+
+    #[test]
+    fn a_fill_is_placed_at_its_makers_price_not_its_print() {
+        for print in [99.99, 100.01] {
+            let mut cal = Calibrator::new(config(UpdateCadence::PerPacket));
+            cal.on_packet(&snapshot_packet(0, vec![(100.0, vec![("a1", 10.0)])]));
+            cal.on_packet(&MarketDataPacket::new(vec![kuru_fill(
+                1, "a1", print, 4.0, 6.0,
+            )]));
+            let (probe, ahead) = probe_at_100(&cal);
+            assert_eq!(ahead, 6.0);
+            assert!(!probe.true_filled);
+            for est in &probe.estimates {
+                assert_eq!(est.ahead(), 6.0);
+            }
+        }
+    }
+
+    #[test]
+    fn a_fill_of_an_order_missing_from_the_book_is_left_out_except_on_crystal() {
+        let later = order_packet(11 * NS_PER_SEC, "b9", 99.0, 5.0);
+        let run = |fill: MarketDataUpdate| {
+            let snapshot = snapshot_packet(0, vec![(100.0, vec![("a1", 10.0)])]);
+            let packets = [snapshot, MarketDataPacket::new(vec![fill]), later.clone()];
+            let summary = run_calibration(&packets, config(UpdateCadence::PerPacket));
+            let h = &summary.horizons[&10];
+            (h.orders, h.really_filled, h.unattributed)
+        };
+        assert_eq!(run(kuru_fill(1, "missed", 100.0, 4.0, 6.0)), (0, 0, 1));
+        for (instrument, expected) in [
+            ("KURU2.MONUSDC", (0, 0, 1)),
+            ("AFTERMATHPERPS.BTCUSDCP", (0, 0, 1)),
+            ("CRYSTAL.MONUSDC", (1, 1, 0)),
+        ] {
+            let got = run(sell_print(instrument, 1, 100.0, 4.0));
+            assert_eq!(got, expected, "{instrument}");
+        }
+    }
+
+    #[test]
+    fn a_batched_probe_starts_from_the_depth_last_published() {
+        let mut cal = Calibrator::new(config(UpdateCadence::BatchedMs(100)));
+        cal.on_packet(&snapshot_packet(0, vec![(100.0, vec![("a1", 100.0)])]));
+        cal.bids.probes.clear();
+        cal.on_packet(&order_packet(10 * NS_PER_MS, "a2", 100.0, 100.0));
+        cal.spawn_probes(20 * NS_PER_MS);
+        let (probe, ahead) = probe_at_100(&cal);
+        assert_eq!(ahead, 200.0);
+        assert_eq!(probe.estimates[AVERSE_IDX].ahead(), 100.0);
+    }
+
+    #[test]
+    fn a_batched_probe_does_not_start_behind_quantity_already_traded() {
+        let mut cal = Calibrator::new(config(UpdateCadence::BatchedMs(100)));
+        cal.on_packet(&snapshot_packet(
+            0,
+            vec![(100.0, vec![("a1", 50.0), ("a2", 50.0)])],
+        ));
+        cal.bids.probes.clear();
+        cal.on_packet(&MarketDataPacket::new(vec![kuru_fill(
+            NS_PER_MS, "a1", 100.0, 50.0, 0.0,
+        )]));
+        cal.spawn_probes(2 * NS_PER_MS);
+        // An order joins behind before the batch shows both changes at once.
+        cal.on_packet(&order_packet(3 * NS_PER_MS, "a3", 100.0, 30.0));
+        cal.flush_levels();
+        let (probe, ahead) = probe_at_100(&cal);
+        assert_eq!(ahead, 50.0);
+        for est in &probe.estimates {
+            assert_eq!(est.ahead(), 50.0);
+        }
+        assert_eq!(cal.bids.visible_at(PriceKey::new(100.0)), 80.0);
+    }
+
+    #[test]
+    fn a_certain_fill_counts_even_after_a_trade_nobody_can_place() {
+        let packets = [
+            snapshot_packet(0, vec![(100.0, vec![("a1", 10.0)])]),
+            trade_packet(NS_PER_SEC, 100.0, 1.0),
+            trade_packet(2 * NS_PER_SEC, 99.0, 1.0),
+            order_packet(11 * NS_PER_SEC, "b9", 98.0, 5.0),
+        ];
+        let summary = run_calibration(&packets, config(UpdateCadence::PerPacket));
+        let h = &summary.horizons[&10];
+        assert_eq!((h.orders, h.really_filled, h.unattributed), (1, 1, 0));
+        assert_eq!(h.caught, [1; MODELS.len()]);
+    }
+
+    #[test]
+    fn a_book_needs_a_snapshot_which_may_be_empty() {
+        let order = order_packet(1, "a1", 100.0, 10.0);
+        assert!(ensure_snapshot(std::slice::from_ref(&order)).is_err());
+        let packets = [snapshot_packet(0, vec![]), order];
+        assert!(ensure_snapshot(&packets).is_ok());
+        let mut cal = Calibrator::new(CalibrationConfig {
+            every_ns: 1,
+            ..config(UpdateCadence::PerPacket)
+        });
+        for packet in &packets {
+            cal.on_packet(packet);
+        }
+        assert_eq!(probe_at_100(&cal).1, 10.0);
+    }
+
+    #[test]
+    fn rounding_never_puts_quantity_behind_the_last_probe() {
+        let key = PriceKey::new(100.0);
+        let mut book = SideBook::default();
+        let mut rng = StdRng::seed_from_u64(7);
+        book.insert("keep".into(), 100.0, 0.1, 0, None);
+        for place in 1..2_000_u64 {
+            let id = OrderId::from(place.to_string());
+            book.insert(id, 100.0, rng.random_range(0.1..1e6), place, None);
+            if place > 4 {
+                book.remove(&OrderId::from((place - 4).to_string()));
+            }
+            assert_eq!(book.total_at(key), book.quantity_ahead(key, place));
+        }
+    }
+
+    #[test]
+    fn an_ask_resting_at_the_probes_price_ends_its_queue() {
+        for (ask, crosses) in [(99.0, true), (100.0, true), (101.0, false)] {
+            let mut cal = Calibrator::new(config(UpdateCadence::PerPacket));
+            cal.on_packet(&snapshot_packet(0, vec![(100.0, vec![("a1", 10.0)])]));
+            cal.on_packet(&order_packet(1, "a1", 100.0, 0.0));
+            let update =
+                OrderBookUpdate::new(BookUpdate::new(2, Side::Sell, ask, 0.0, 5.0), "ask", 5.0);
+            cal.on_packet(&MarketDataPacket::new(vec![
+                MarketDataUpdate::kuru2_order_update(
+                    "KURU2.MONUSDC",
+                    Kuru2SourceEventType::OrderPlaced,
+                    update,
+                ),
+            ]));
+            // A later trade through the price fills only a probe still there.
+            cal.on_packet(&trade_packet(3, 98.0, 1.0));
+            let probe = &cal.bids.probes[&PriceKey::new(100.0)][0];
+            assert_eq!(probe.crossed, crosses, "ask {ask}");
+            assert_eq!(probe.true_filled, !crosses, "ask {ask}");
+            assert_eq!(probe.model_filled, [!crosses; MODELS.len()], "ask {ask}");
+        }
+    }
+
+    #[test]
+    fn probes_join_on_the_clock_between_packets() {
+        let mut cal = Calibrator::new(CalibrationConfig {
+            every_ns: 2 * NS_PER_SEC,
+            ..config(UpdateCadence::PerPacket)
+        });
+        cal.on_packet(&snapshot_packet(0, vec![(100.0, vec![("a1", 10.0)])]));
+        cal.on_packet(&order_packet(4_500 * NS_PER_MS, "a2", 100.0, 5.0));
+        let born: Vec<_> = cal.bids.probes[&PriceKey::new(100.0)]
+            .iter()
+            .map(|probe| probe.born_ns)
+            .collect();
+        assert_eq!(born, [0, 2 * NS_PER_SEC, 4 * NS_PER_SEC]);
+    }
+
+    #[test]
+    fn packets_before_the_start_only_build_the_book() {
+        let packets = [
+            snapshot_packet(0, vec![(100.0, vec![("a1", 50.0)])]),
+            order_packet(5 * NS_PER_SEC, "a2", 100.0, 20.0),
+            order_packet(30 * NS_PER_SEC, "a3", 100.0, 10.0),
+            order_packet(41 * NS_PER_SEC, "a4", 100.0, 10.0),
+        ];
+        let summary = run_calibration(
+            &packets,
+            CalibrationConfig {
+                start_ns: 30 * NS_PER_SEC,
+                ..config(UpdateCadence::PerPacket)
+            },
+        );
+        assert_eq!((summary.packets, summary.order_events), (2, 2));
+        assert_eq!(summary.first_ts, Some(30 * NS_PER_SEC));
+        assert_eq!(summary.horizons[&10].orders, 1);
     }
 
     #[test]
@@ -1550,6 +1822,7 @@ mod tests {
         )]);
 
         let mut cal = Calibrator::new(CalibrationConfig {
+            start_ns: 0,
             every_ns: 2 * NS_PER_SEC,
             levels: 1,
             holds_sec: vec![10],
@@ -1568,10 +1841,11 @@ mod tests {
 
         // At t=2s, probes spawn on asks (99.0) but not on the removed bid (100.0).
         cal.on_packet(&order_packet(2 * NS_PER_SEC, "b2", 98.0, 20.0));
-        assert!(cal.bids.probes.get(&PriceKey::new(98.0)).is_some());
-        let stale_probes = &cal.bids.probes[&PriceKey::new(100.0)];
-        assert_eq!(stale_probes.len(), 1);
-        assert_eq!(stale_probes[0].true_ahead, 0.0);
+        assert!(cal.bids.probes.contains_key(&PriceKey::new(98.0)));
+        // The probe there is crossed, which is not a fill by a trade.
+        let crossed = &cal.bids.probes[&PriceKey::new(100.0)];
+        assert_eq!(crossed.len(), 1);
+        assert!(crossed[0].crossed && !crossed[0].true_filled);
     }
 
     #[test]
@@ -1603,6 +1877,7 @@ mod tests {
             },
         );
         let mut cal = Calibrator::new(CalibrationConfig {
+            start_ns: 0,
             every_ns: 20 * NS_PER_SEC,
             levels: 1,
             holds_sec: vec![10],
@@ -1610,10 +1885,11 @@ mod tests {
         });
         cal.on_packet(&snapshot_packet(0, vec![(100.0, vec![("m1", 10.0)])]));
         cal.on_packet(&MarketDataPacket::new(vec![trade_order]));
-        let probe = &cal.bids.probes[&PriceKey::new(100.0)][0];
-        // The 1.0 dust tail is removed from true_ahead (10 - 9 - 1 = 0),
-        // without treating it as trade volume that would fill the probe.
-        assert!(probe.true_ahead.abs() < 1e-9);
+        let key = PriceKey::new(100.0);
+        let probe = &cal.bids.probes[&key][0];
+        // The 1.0 dust tail leaves the queue with its order, without counting
+        // as trade volume that would fill the probe.
+        assert_eq!(cal.bids.quantity_ahead(key, probe.place), 0.0);
         assert!(!probe.true_filled);
     }
 
@@ -1646,6 +1922,7 @@ mod tests {
             },
         );
         let mut cal = Calibrator::new(CalibrationConfig {
+            start_ns: 0,
             every_ns: 20 * NS_PER_SEC,
             levels: 1,
             holds_sec: vec![10],
@@ -1659,9 +1936,12 @@ mod tests {
         // The remainder is behind the existing probe, so canceling it must not
         // move the probe forward.
         let key = PriceKey::new(100.0);
-        let ahead = cal.bids.probes[&key][0].true_ahead;
+        let place = cal.bids.probes[&key][0].place;
+        assert_eq!(cal.bids.quantity_ahead(key, place), 10.0);
+        // It was also filled, so the trade passed the probe on its way there.
+        assert!(cal.bids.probes[&key][0].true_filled);
         cal.on_packet(&order_packet(2 * NS_PER_SEC, "m2", 100.0, 0.0));
         assert!((cal.bids.total_at(key) - 10.0).abs() < 1e-9);
-        assert_eq!(cal.bids.probes[&key][0].true_ahead, ahead);
+        assert_eq!(cal.bids.quantity_ahead(key, place), 10.0);
     }
 }
