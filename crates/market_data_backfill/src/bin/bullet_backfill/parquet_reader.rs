@@ -28,13 +28,6 @@ pub(crate) struct L2Group {
 }
 
 #[derive(Clone, Debug)]
-pub(crate) struct L2RowMeta {
-    pub ts_us: i64,
-    pub epoch: String,
-    pub is_snapshot: bool,
-}
-
-#[derive(Clone, Debug)]
 pub(crate) struct BulletTradeRow {
     pub ts_us: i64,
     pub trade_id: String,
@@ -125,11 +118,12 @@ fn field_by_name<'a>(row: &'a Row, name: &str) -> Result<&'a Field> {
 
 /// Stream `v1/l2` grouped messages overlapping `[min_us, max_us)` one row group
 /// at a time, invoking `on_group` for each complete `(ts_us, epoch, sequence, is_snapshot)` group.
+/// Return false to stop after a complete group.
 pub(crate) fn stream_l2_groups(
     path: &Path,
     min_us: i64,
     max_us: i64,
-    mut on_group: impl FnMut(L2Group) -> Result<()>,
+    mut on_group: impl FnMut(L2Group) -> Result<bool>,
 ) -> Result<()> {
     let file = File::open(path).with_context(|| format!("failed opening {}", path.display()))?;
     let reader = SerializedFileReader::new(file)
@@ -198,7 +192,9 @@ pub(crate) fn stream_l2_groups(
                     is_snapshot,
                     levels: vec![(is_bid, price_scaled, size_scaled)],
                 }) {
-                    on_group(prev)?;
+                    if !on_group(prev)? {
+                        return Ok(());
+                    }
                 }
             }
         }
@@ -209,57 +205,13 @@ pub(crate) fn stream_l2_groups(
     Ok(())
 }
 
-/// Find the first `v1/l2` row with `ts_event >= min_us` without reading the rest of the file.
-pub(crate) fn find_first_l2_meta_at_or_after(
-    path: &Path,
-    min_us: i64,
-) -> Result<Option<L2RowMeta>> {
-    let file = File::open(path).with_context(|| format!("failed opening {}", path.display()))?;
-    let reader = SerializedFileReader::new(file)
-        .with_context(|| format!("invalid Parquet file {}", path.display()))?;
-    let schema = reader.metadata().file_metadata().schema_descr();
-    let ts_col_idx = (0..schema.num_columns())
-        .find(|&i| schema.column(i).name() == "ts_event")
-        .context("v1/l2 Parquet missing ts_event column")?;
-
-    for rg_idx in 0..reader.num_row_groups() {
-        let meta = reader.metadata().row_group(rg_idx);
-        if let Some(Statistics::Int64(stats)) = meta.column(ts_col_idx).statistics() {
-            if let Some(&hi) = stats.max_opt() {
-                if hi < min_us {
-                    continue;
-                }
-            }
-        }
-        let rg = reader.get_row_group(rg_idx)?;
-        let iter = rg.get_row_iter(None)?;
-        for row_res in iter {
-            let row = row_res?;
-            let ts_us = ts_us_from_field(field_by_name(&row, "ts_event")?, "ts_event")?;
-            if ts_us < min_us {
-                continue;
-            }
-            let epoch = str_from_field(field_by_name(&row, "epoch")?, "epoch")?;
-            ensure!(
-                epoch.len() <= MAX_EPOCH_LEN,
-                "Bullet v1/l2 epoch length {} exceeds cap {MAX_EPOCH_LEN}",
-                epoch.len()
-            );
-            let epoch = epoch.to_owned();
-            let et = str_from_field(field_by_name(&row, "event_type")?, "event_type")?;
-            let is_snapshot = match et {
-                "snapshot" => true,
-                "delta" => false,
-                other => bail!("unknown Bullet v1/l2 event_type {other:?}"),
-            };
-            return Ok(Some(L2RowMeta {
-                ts_us,
-                epoch,
-                is_snapshot,
-            }));
-        }
-    }
-    Ok(None)
+pub(crate) fn first_l2_group(path: &Path, min_us: i64) -> Result<Option<L2Group>> {
+    let mut first = None;
+    stream_l2_groups(path, min_us, i64::MAX, |group| {
+        first = Some(group);
+        Ok(false)
+    })?;
+    Ok(first)
 }
 
 /// Read `v1/trades` rows in `[min_us, max_us)`, verifying every row's `symbol` matches `expected_symbol`.

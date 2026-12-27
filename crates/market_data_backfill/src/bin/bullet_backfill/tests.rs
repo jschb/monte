@@ -1466,3 +1466,121 @@ async fn recorded_instruments_comment_boundary_trade_and_parquet_caps() {
 
     fs::remove_dir_all(dir).unwrap();
 }
+
+fn midnight_case(name: &str, recovery_offset: i64) -> (PathBuf, BackfillConfig) {
+    let dir = temp_dir(name);
+    let archive = dir.join("archive");
+    let days = ["2026-12-20", "2026-12-21"];
+    write_markets_and_manifest(&archive, &days, &days);
+    let midnight = DAY_BASE_US + 24 * US_PER_HOUR;
+    write_l2_parquet(
+        &archive.join("v1/l2/symbol=BTC-USD/date=2026-12-20.parquet"),
+        &[(
+            midnight - 1200 * US_PER_SEC,
+            "ep",
+            1,
+            "snapshot",
+            "bid",
+            100.0,
+            1.0,
+        )],
+    );
+    write_l2_parquet(
+        &archive.join("v1/l2/symbol=BTC-USD/date=2026-12-21.parquet"),
+        &[
+            (
+                midnight + recovery_offset,
+                "ep",
+                2,
+                "snapshot",
+                "bid",
+                100.0,
+                1.0,
+            ),
+            (
+                midnight + recovery_offset,
+                "ep",
+                2,
+                "snapshot",
+                "ask",
+                101.0,
+                2.0,
+            ),
+        ],
+    );
+    write_trades_parquet(
+        &archive.join("v1/trades/symbol=BTC-USD/date=2026-12-20.parquet"),
+        &[
+            (midnight - 60 * US_PER_SEC, 1, "BTC-USD", 100.0, 0.2, true),
+            (midnight - 10_000, 2, "BTC-USD", 100.0, 0.1, true),
+        ],
+    );
+    write_trades_parquet(
+        &archive.join("v1/trades/symbol=BTC-USD/date=2026-12-21.parquet"),
+        &[(midnight + US_PER_SEC, 3, "BTC-USD", 100.0, 0.3, true)],
+    );
+    (
+        archive,
+        BackfillConfig {
+            market_data_root: dir.join("out"),
+            symbols: vec!["BTC-USD".to_owned()],
+            write_start_ns: (midnight - 1200 * US_PER_SEC) * 1000,
+            write_end_ns: (midnight + 301 * US_PER_SEC) * 1000,
+            segment_duration: Duration::from_secs(900),
+            codec: Codec::Null,
+            synthetic_delay_ms: 106,
+            overwrite: false,
+        },
+    )
+}
+
+#[tokio::test]
+async fn midnight_recovery_invalidates_before_late_trades() {
+    let (archive, cfg) = midnight_case("late_trade", 300 * US_PER_SEC);
+    let mut client = BulletArchiveClient::new(BulletArchiveOrigin::LocalDir(archive)).unwrap();
+    let sum = run_backfill(&mut client, &cfg).await.unwrap();
+    assert_eq!(sum.trades_written, 3);
+    assert_eq!(sum.holes, 1);
+    fs::remove_dir_all(cfg.market_data_root.parent().unwrap()).unwrap();
+}
+
+#[tokio::test]
+async fn midnight_requires_previous_trade_file_for_delayed_receives() {
+    let (archive, mut cfg) = midnight_case("missing_previous", 0);
+    cfg.write_start_ns = (DAY_BASE_US + 24 * US_PER_HOUR) * 1000;
+    fs::remove_file(archive.join("v1/trades/symbol=BTC-USD/date=2026-12-20.parquet")).unwrap();
+    let mut client = BulletArchiveClient::new(BulletArchiveOrigin::LocalDir(archive)).unwrap();
+    let err = run_backfill(&mut client, &cfg).await.unwrap_err();
+    assert!(err.to_string().contains("2026-12-20"));
+    fs::remove_dir_all(cfg.market_data_root.parent().unwrap()).unwrap();
+}
+
+#[tokio::test]
+async fn midnight_lookahead_compares_entire_hourly_snapshot() {
+    let (archive, mut cfg) = midnight_case("hourly_lookup", 0);
+    cfg.write_end_ns = (DAY_BASE_US + 24 * US_PER_HOUR - 120 * US_PER_SEC) * 1000;
+    let mut client = BulletArchiveClient::new(BulletArchiveOrigin::LocalDir(archive)).unwrap();
+    let sum = run_backfill(&mut client, &cfg).await.unwrap();
+    assert_eq!(sum.holes, 1);
+    assert_eq!(sum.snapshots_written, 2);
+
+    // An unchanged hourly image after the same silence is a quiet book.
+    let root = cfg.market_data_root.parent().unwrap();
+    write_l2_parquet(
+        &root.join("archive/v1/l2/symbol=BTC-USD/date=2026-12-21.parquet"),
+        &[(
+            DAY_BASE_US + 24 * US_PER_HOUR,
+            "ep",
+            2,
+            "snapshot",
+            "bid",
+            100.0,
+            1.0,
+        )],
+    );
+    cfg.market_data_root = root.join("quiet");
+    let quiet = run_backfill(&mut client, &cfg).await.unwrap();
+    assert_eq!(quiet.holes, 0);
+    assert!(quiet.snapshots_written > 2);
+    fs::remove_dir_all(cfg.market_data_root.parent().unwrap()).unwrap();
+}
