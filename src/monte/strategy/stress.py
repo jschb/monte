@@ -6,6 +6,7 @@ from dataclasses import dataclass, replace
 import hashlib
 import json
 import math
+import os
 from pathlib import Path
 import re
 from typing import Any, Literal, Mapping, Sequence
@@ -347,14 +348,30 @@ class StressTest:
                 expanded_names.add(expanded)
         object.__setattr__(self, "base", resolved_base)
 
-    def _stress_config_path(self) -> Path:
+    def _stress_root(self) -> Path:
+        dirs = [case.output.directory.resolve() for case in self.batch.cases]
+        try:
+            common_parent = Path(os.path.commonpath([str(d) for d in dirs]))
+        except ValueError as exc:
+            raise ValueError(
+                "stress test strategy output directories must share a common parent directory"
+            ) from exc
+        existing_lower = {str(d).lower() for d in dirs}
+        candidate = common_parent / "stress"
+        suffix = 2
+        while str(candidate.resolve()).lower() in existing_lower:
+            candidate = common_parent / f"stress_{suffix}"
+            suffix += 1
+        return candidate
+
+    def _stress_config_path(self, stress_root: Path) -> Path:
         if self.config_json is not None:
             return Path(self.config_json)
         if self.batch.config_json is not None:
             base_cfg = Path(self.batch.config_json)
             suffix = base_cfg.suffix or ".json"
-            return base_cfg.with_name(f"{base_cfg.stem}_stress{suffix}")
-        return self.batch.cases[0].output.directory / "stress_simulation.json"
+            return stress_root / f"{base_cfg.stem}_stress{suffix}"
+        return stress_root / "stress_simulation.json"
 
     def to_batch(self) -> StrategySimulationBatch:
         """Return an expanded ``StrategySimulationBatch`` covering every
@@ -372,22 +389,18 @@ class StressTest:
                 stacklevel=2,
             )
 
+        stress_root = self._stress_root()
         scenario_names = list(self.scenarios.keys())
-        used_dirs_lower: set[str] = {
-            str(case.output.directory.resolve()).lower() for case in self.batch.cases
-        }
+        used_strategy_segments_lower: set[str] = set()
         expanded_cases: list[SimulationCase] = []
 
         for case in self.batch.cases:
-            used_segments_lower: set[str] = set()
+            strategy_segment = _safe_dir_segment(case.name, used_strategy_segments_lower)
+            strategy_dir = stress_root / strategy_segment
+            used_scenario_segments_lower: set[str] = set()
             for scenario_name in scenario_names:
-                segment = _safe_dir_segment(scenario_name, used_segments_lower)
-                out_dir = case.output.directory / segment
-                while str(out_dir.resolve()).lower() in used_dirs_lower:
-                    segment = _safe_dir_segment(f"{scenario_name}_dup", used_segments_lower)
-                    out_dir = case.output.directory / segment
-                used_dirs_lower.add(str(out_dir.resolve()).lower())
-
+                scenario_segment = _safe_dir_segment(scenario_name, used_scenario_segments_lower)
+                out_dir = strategy_dir / scenario_segment
                 expanded_cases.append(
                     SimulationCase(
                         name=_expanded_case_name(case.name, scenario_name),
@@ -405,7 +418,7 @@ class StressTest:
             self.batch,
             cases=tuple(expanded_cases),
             simulator=self.scenarios[base_name],
-            config_json=self._stress_config_path(),
+            config_json=self._stress_config_path(stress_root),
         )
 
     def report(self, batch_result: SimulationBatchResult) -> StressReport:

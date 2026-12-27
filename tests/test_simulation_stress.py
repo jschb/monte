@@ -474,5 +474,122 @@ class SimulationStressTests(unittest.TestCase):
             StressReport.from_summaries(summaries, base="base")
 
 
+
+
+    def test_shared_stress_folder_preserves_original_remote_summaries(self) -> None:
+        import io
+        import tarfile
+        from unittest.mock import patch
+        from monte.signal_sampling.historical_research import (
+            _extract_remote_simulation_batch_results,
+            _local_simulation_batch_summary_path,
+        )
+
+        inst = "BYBIT.BTCUSDTP"
+        sim_base = SimulatorConfig(
+            inst, ConstantReceive(alo_submit_ms=50, non_alo_submit_ms=50, cancel_ms=50)
+        )
+        sim_slow = SimulatorConfig(
+            inst, ConstantReceive(alo_submit_ms=200, non_alo_submit_ms=200, cancel_ms=200)
+        )
+
+        for count in (1, 2):
+            with self.subTest(strategies=count), tempfile.TemporaryDirectory() as tmp:
+                runs = Path(tmp) / "runs"
+                names = ["a"] if count == 1 else ["a", "b"]
+                cases = [
+                    SimulationCase(
+                        name,
+                        _quoter_strategy(inst, 2.0 + i),
+                        SimulationOutput(runs / name),
+                    )
+                    for i, name in enumerate(names)
+                ]
+                # Pre-populate original summary.json and source_manifest.json
+                # in both the shared parent (runs/) and each strategy dir (runs/a, runs/b).
+                originals: dict[Path, bytes] = {}
+                for target_dir in [runs, *(runs / n for n in names)]:
+                    target_dir.mkdir(parents=True, exist_ok=True)
+                    for fname in ("summary.json", "source_manifest.json"):
+                        fpath = target_dir / fname
+                        content = f'{{"original": "{target_dir.name}/{fname}"}}\n'.encode()
+                        fpath.write_bytes(content)
+                        originals[fpath] = content
+
+                batch = StrategySimulationBatch(
+                    cases=cases,
+                    market_data_root=Path(tmp) / "md",
+                    start_ns=1,
+                    end_ns=2,
+                    simulator=sim_base,
+                    instruments=[inst],
+                    config_json=runs / "batch.json",
+                )
+                stress = StressTest(
+                    batch,
+                    scenarios={"base": sim_base, "slow": sim_slow},
+                    base="base",
+                )
+                expanded = stress.to_batch()
+                expected_stress_root = (runs / "a" / "stress") if count == 1 else (runs / "stress")
+                self.assertEqual(
+                    expanded.config_json,
+                    expected_stress_root / "batch_stress.json",
+                )
+
+                local_outputs = {case.name: case.output for case in expanded.cases}
+                summary_path = _local_simulation_batch_summary_path(local_outputs)
+                # Build a fake remote result tar.gz and extract it.
+                archive_path = Path(tmp) / "remote_results.tar.gz"
+                combined_summary = {
+                    "strategies": {
+                        case.name: {"pnl": 1.25, "instr_stats": {}}
+                        for case in expanded.cases
+                    }
+                }
+                with tarfile.open(archive_path, "w:gz") as tar:
+                    for arcname, payload in (
+                        ("summary.json", json.dumps(combined_summary).encode()),
+                        ("source_manifest.json", b'{"remote": true}\n'),
+                    ):
+                        info = tarfile.TarInfo(arcname)
+                        info.size = len(payload)
+                        tar.addfile(info, io.BytesIO(payload))
+
+                _extract_remote_simulation_batch_results(
+                    archive_path,
+                    outputs=local_outputs,
+                    case_dirs={case.name: f"case_{i}" for i, case in enumerate(expanded.cases)},
+                    summary_path=summary_path,
+                )
+
+                # Every original file must be untouched!
+                for fpath, expected in originals.items():
+                    self.assertEqual(fpath.read_bytes(), expected, f"overwrote {fpath}")
+                # Stress combined summary and manifest were written inside the stress folder.
+                self.assertTrue(summary_path.exists())
+                self.assertTrue((summary_path.parent / "source_manifest.json").exists())
+                self.assertIn("stress", summary_path.parts)
+
+        # No common parent (e.g. different Windows drives) raises a clear ValueError.
+        with tempfile.TemporaryDirectory() as tmp:
+            runs = Path(tmp) / "runs"
+            batch = StrategySimulationBatch(
+                cases=[
+                    SimulationCase("a", _quoter_strategy(inst, 2.0), SimulationOutput(runs / "a")),
+                    SimulationCase("b", _quoter_strategy(inst, 4.0), SimulationOutput(runs / "b")),
+                ],
+                market_data_root=Path(tmp) / "md",
+                start_ns=1,
+                end_ns=2,
+                simulator=sim_base,
+                instruments=[inst],
+            )
+            stress = StressTest(batch, scenarios={"base": sim_base}, base="base")
+            with patch("os.path.commonpath", side_effect=ValueError("Paths don't have the same drive")):
+                with self.assertRaisesRegex(ValueError, "common parent"):
+                    stress.to_batch()
+
+
 if __name__ == "__main__":
     unittest.main()

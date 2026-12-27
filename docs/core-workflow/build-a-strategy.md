@@ -447,19 +447,23 @@ to run every Strategy in a `StrategySimulationBatch` under several named
 simulator scenarios in one batch, then compare which Strategies hold up:
 
 ```python
-from monte.strategy import SimulatorConfig, StressTest
+from monte.strategy import ConstantReceive, SimulatorConfig, StressTest
 
-inst = "BYBIT.BTCUSDTP"
+inst = "KURU2.MONUSDC"
 stress = StressTest(
     batch,
     scenarios={
-        "base": SimulatorConfig(inst, submit_latency_ms=50, cancel_latency_ms=50),
-        "slow": SimulatorConfig(inst, submit_latency_ms=200, cancel_latency_ms=200),
-        "cautious queue": SimulatorConfig(
+        "fast": SimulatorConfig(
             inst,
-            submit_latency_ms=50,
-            cancel_latency_ms=50,
-            level_queue_model="risk_averse",
+            ConstantReceive(alo_submit_ms=200, non_alo_submit_ms=200, cancel_ms=200),
+        ),
+        "base": SimulatorConfig(
+            inst,
+            ConstantReceive(alo_submit_ms=400, non_alo_submit_ms=400, cancel_ms=400),
+        ),
+        "slow": SimulatorConfig(
+            inst,
+            ConstantReceive(alo_submit_ms=800, non_alo_submit_ms=800, cancel_ms=800),
         ),
     },
     base="base",
@@ -467,6 +471,10 @@ stress = StressTest(
 report = stress.run(repo)
 print(report.table())
 ```
+
+On venues that send price levels (L2), `level_queue_model` (for example
+`"risk_averse"` alongside the default `"power"`) can also be varied as a
+scenario.
 
 The report prints each Strategy's PnL in the `base` scenario, its lowest and
 highest PnL across scenarios, whether the sign flips, how many scenarios it
@@ -488,6 +496,9 @@ Keep three points in mind when choosing and reading scenarios:
   longer sample.
 - **Not mainly a speed feature.** A batch keeps scenario results together in
   one run, rather than serving primarily as a speedup over separate batches.
+
+Stress outputs and the default stress config are written under
+`<common parent>/stress` (or `output_dir` if you pass one to `StressTest`).
 
 For remote runs, call `expanded = stress.to_batch()`, pass `expanded` to
 `run_simulation_batch(...)`, and build the report with `stress.report(result)`.
