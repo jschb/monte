@@ -51,7 +51,8 @@ fn parse_required_i64_env(name: &str) -> Result<i64> {
 }
 
 fn parse_codec_env() -> Result<Codec> {
-    match env_non_empty("MARKET_DATA_AVRO_CODEC")
+    match env_non_empty("AVRO_CODEC")
+        .or_else(|| env_non_empty("MARKET_DATA_AVRO_CODEC"))
         .unwrap_or_else(|| "zstandard".to_owned())
         .to_ascii_lowercase()
         .as_str()
@@ -59,7 +60,7 @@ fn parse_codec_env() -> Result<Codec> {
         "zstandard" | "zstd" => Ok(Codec::Zstandard(Default::default())),
         "deflate" => Ok(Codec::Deflate),
         "null" | "none" => Ok(Codec::Null),
-        other => bail!("unsupported MARKET_DATA_AVRO_CODEC {other:?}"),
+        other => bail!("unsupported AVRO_CODEC {other:?}"),
     }
 }
 
@@ -133,14 +134,17 @@ async fn main() -> Result<()> {
 
     let summary = run_backfill(&mut client, &cfg).await?;
     eprintln!(
-        "bullet_backfill complete: markets={} segments={} snapshots={} l2_updates={} trades={} outages={} missing_hours={}",
+        "bullet_backfill complete: markets={} segments={} snapshots={} l2_updates={} trades={} holes={} hole_seconds={:.1} hourly_snaps_checked={} hourly_snap_mismatches={} hourly_snap_top100_mismatches={}",
         summary.markets_written,
         summary.segments_written,
         summary.snapshots_written,
         summary.l2_updates_written,
         summary.trades_written,
-        summary.outages,
-        summary.missing_hours,
+        summary.holes,
+        summary.hole_total_ns as f64 / 1e9,
+        summary.hourly_snapshots_checked,
+        summary.hourly_snapshot_mismatches,
+        summary.hourly_snapshot_top100_mismatches,
     );
     Ok(())
 }

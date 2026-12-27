@@ -5,6 +5,7 @@ use chrono::NaiveDate;
 use reqwest::StatusCode;
 use reqwest::header::RETRY_AFTER;
 use serde::Deserialize;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -12,8 +13,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 pub(crate) const DEFAULT_ARCHIVE_URL: &str = "https://data.bullet.xyz";
-/// Maximum size of `v1/markets.json` (16 MiB; real responses are a few KiB).
-pub(crate) const MAX_MARKETS_JSON_BYTES: u64 = 16 * 1024 * 1024;
+/// Maximum size of `v1/markets.json` and `v1/manifest.json` (16 MiB).
+pub(crate) const MAX_METADATA_JSON_BYTES: u64 = 16 * 1024 * 1024;
 /// Maximum size of a single daily Parquet download (1 GiB).
 /// Full-day `v1/l2` files for BTC/ZEC reach ~200-350 MiB compressed.
 pub(crate) const MAX_DOWNLOAD_BYTES: u64 = 1024 * 1024 * 1024;
@@ -37,6 +38,25 @@ pub(crate) struct ArchiveMarket {
 #[derive(Deserialize)]
 struct MarketsFile {
     markets: Vec<ArchiveMarket>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub(crate) struct ArchiveManifest {
+    pub datasets: HashMap<String, HashSet<String>>,
+}
+
+impl ArchiveManifest {
+    pub(crate) fn has_date(&self, dataset: &str, date: NaiveDate) -> bool {
+        let key = date.format("%Y-%m-%d").to_string();
+        self.datasets
+            .get(dataset)
+            .is_some_and(|dates| dates.contains(&key))
+    }
+}
+
+#[derive(Deserialize)]
+struct RawManifestFile {
+    datasets: HashMap<String, Vec<String>>,
 }
 
 #[derive(Clone, Debug)]
@@ -86,27 +106,43 @@ impl BulletArchiveClient {
         )
     }
 
-    pub(crate) async fn fetch_markets(&self) -> Result<Vec<ArchiveMarket>> {
-        let bytes = match &self.origin {
+    async fn fetch_metadata_json(&self, rel_path: &str) -> Result<Vec<u8>> {
+        match &self.origin {
             BulletArchiveOrigin::LocalDir(root) => {
-                let path = root.join("v1").join("markets.json");
+                let path = root.join(rel_path);
                 let meta = fs::metadata(&path)
                     .with_context(|| format!("failed stating {}", path.display()))?;
                 ensure!(
-                    meta.len() <= MAX_MARKETS_JSON_BYTES,
-                    "Bullet markets.json {} exceeds {MAX_MARKETS_JSON_BYTES}-byte cap",
+                    meta.len() <= MAX_METADATA_JSON_BYTES,
+                    "Bullet {rel_path} {} exceeds {MAX_METADATA_JSON_BYTES}-byte cap",
                     path.display()
                 );
-                fs::read(&path).with_context(|| format!("failed reading {}", path.display()))?
+                fs::read(&path).with_context(|| format!("failed reading {}", path.display()))
             }
             BulletArchiveOrigin::Http { base_url, .. } => {
-                let url = format!("{base_url}/v1/markets.json");
-                fetch_capped_bytes(&self.http, &url, MAX_MARKETS_JSON_BYTES).await?
+                let url = format!("{base_url}/{rel_path}");
+                fetch_capped_bytes(&self.http, &url, MAX_METADATA_JSON_BYTES).await
             }
-        };
+        }
+    }
+
+    pub(crate) async fn fetch_markets(&self) -> Result<Vec<ArchiveMarket>> {
+        let bytes = self.fetch_metadata_json("v1/markets.json").await?;
         let parsed: MarketsFile =
             serde_json::from_slice(&bytes).context("failed parsing Bullet v1/markets.json")?;
         Ok(parsed.markets)
+    }
+
+    pub(crate) async fn fetch_manifest(&self) -> Result<ArchiveManifest> {
+        let bytes = self.fetch_metadata_json("v1/manifest.json").await?;
+        let parsed: RawManifestFile =
+            serde_json::from_slice(&bytes).context("failed parsing Bullet v1/manifest.json")?;
+        let datasets = parsed
+            .datasets
+            .into_iter()
+            .map(|(k, v)| (k, v.into_iter().collect()))
+            .collect();
+        Ok(ArchiveManifest { datasets })
     }
 
     /// Fetch or resolve from cache `v1/{dataset}/symbol={symbol}/date={YYYY-MM-DD}.parquet`.

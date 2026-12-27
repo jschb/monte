@@ -1,15 +1,26 @@
-//! Bullet `v1/l2` + `v1/trades` -> Monte 15-minute Avro backfill.
+//! Streaming Bullet `v1/l2` + `v1/trades` -> Monte 15-minute Avro backfill.
 //!
-//! Conflates full-depth `v1/l2` changes onto Bullet's 100 ms `@depth100`
-//! schedule (at most 100 levels per side, with periodic >= 8 s full snapshots),
-//! records missing hours as explicit gaps (empty `Snapshot` markers) rather than
-//! quiet markets, and applies a documented fixed synthetic receive delay.
+//! - Streams `v1/l2` one row group at a time and flushes completed segments as
+//!   it goes, keeping peak memory well under 500 MB even on a full BTC day.
+//! - Conflates onto Bullet's 100 ms `@depth100` schedule (at most 100 levels
+//!   per side, with periodic >= 8 s full snapshots and UTC-minute quiet images).
+//! - Treats any `v1/l2` snapshot arriving > 1 s after a UTC hour (or an epoch
+//!   change) as the end of an archive hole: writes an empty `Snapshot` right
+//!   after the last row before the hole, stays invalid until the new snapshot,
+//!   keeps trades, and reports hole count and total hole duration.
+//! - Compares each normal hourly snapshot against the rebuilt book and reports
+//!   any differences.
+//! - Filters emitted rows strictly by synthetic receive time inside
+//!   `[write_start_ns, write_end_ns)` so back-to-back ranges `[a, b)` + `[b, c)`
+//!   never collide and replay identically to `[a, c)`.
+//! - Uses `v1/manifest.json` to distinguish "not published yet" from "missing"
+//!   and fails if `trades` is absent while `l2` exists.
 
 use crate::client::{ArchiveMarket, BulletArchiveClient};
 use crate::parquet_reader::{
-    BulletL2Row, BulletTradeRow, DECIMAL_SCALE, read_l2_parquet, read_trades_parquet,
+    BulletTradeRow, DECIMAL_SCALE, L2Group, read_trades_parquet, stream_l2_groups,
 };
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use apache_avro::types::{Record, Value as AvroValue};
 use apache_avro::{Codec, Schema, Writer};
 use chrono::{DateTime, Datelike, Duration as ChronoDuration, NaiveDate};
@@ -57,8 +68,12 @@ pub(crate) struct BackfillSummary {
     pub snapshots_written: usize,
     pub l2_updates_written: usize,
     pub trades_written: usize,
-    pub outages: usize,
+    pub holes: usize,
+    pub hole_total_ns: i64,
     pub missing_hours: usize,
+    pub hourly_snapshots_checked: usize,
+    pub hourly_snapshot_mismatches: usize,
+    pub hourly_snapshot_top100_mismatches: usize,
 }
 
 #[derive(Clone, Debug)]
@@ -209,506 +224,6 @@ fn dates_covering(start_us: i64, end_us: i64) -> Result<Vec<NaiveDate>> {
     Ok(dates)
 }
 
-fn hours_covering(start_us: i64, end_us: i64) -> Vec<i64> {
-    let first = start_us.div_euclid(US_PER_HOUR) * US_PER_HOUR;
-    let mut hours = Vec::new();
-    let mut h = first;
-    while h < end_us {
-        hours.push(h);
-        h += US_PER_HOUR;
-    }
-    hours
-}
-
-struct L2Group {
-    ts_us: i64,
-    epoch: String,
-    sequence: u64,
-    is_snapshot: bool,
-    levels: Vec<(bool, i128, i128)>,
-}
-
-fn group_l2_rows(rows: Vec<BulletL2Row>) -> Vec<L2Group> {
-    let mut groups: Vec<L2Group> = Vec::new();
-    for r in rows {
-        let same = groups.last().is_some_and(|g| {
-            g.ts_us == r.ts_us
-                && g.sequence == r.sequence
-                && g.is_snapshot == r.is_snapshot
-                && g.epoch == r.epoch
-        });
-        if same {
-            groups.last_mut().expect("non-empty").levels.push((
-                r.is_bid,
-                r.price_scaled,
-                r.size_scaled,
-            ));
-        } else {
-            groups.push(L2Group {
-                ts_us: r.ts_us,
-                epoch: r.epoch,
-                sequence: r.sequence,
-                is_snapshot: r.is_snapshot,
-                levels: vec![(r.is_bid, r.price_scaled, r.size_scaled)],
-            });
-        }
-    }
-    groups
-}
-
-/// Core 100 ms conflation, missing-hour gap marking, and trade-merge engine.
-fn build_market_rows(
-    l2_rows: Vec<BulletL2Row>,
-    trades: Vec<BulletTradeRow>,
-    write_start_ns: i64,
-    write_end_ns: i64,
-    delay_ns: i64,
-) -> (Vec<EmittedRow>, usize, usize) {
-    let start_us = write_start_ns.div_euclid(1_000);
-    let end_us = write_end_ns.div_euclid(1_000);
-    let groups = group_l2_rows(l2_rows);
-
-    // Track which UTC hours overlapping [start_us, end_us) have any L2 rows.
-    let target_hours = hours_covering(start_us, end_us);
-    let mut hour_has_l2: HashMap<i64, bool> = target_hours.iter().map(|&h| (h, false)).collect();
-    for g in &groups {
-        if g.ts_us >= start_us && g.ts_us < end_us {
-            let h = g.ts_us.div_euclid(US_PER_HOUR) * US_PER_HOUR;
-            if let Some(flag) = hour_has_l2.get_mut(&h) {
-                *flag = true;
-            }
-        }
-    }
-    let missing_hours = hour_has_l2.values().filter(|&&has| !has).count();
-
-    // Seed from the latest snapshot <= start_us (+ 100 ms grace if snapshot is right at hour edge).
-    let mut seed_idx: Option<usize> = None;
-    for (idx, g) in groups.iter().enumerate() {
-        if g.is_snapshot && g.ts_us <= start_us {
-            seed_idx = Some(idx);
-        } else if g.ts_us > start_us {
-            break;
-        }
-    }
-
-    let mut bids: BTreeMap<i128, i128> = BTreeMap::new();
-    let mut asks: BTreeMap<i128, i128> = BTreeMap::new();
-    let mut cur_epoch: Option<String> = None;
-    let mut valid = false;
-    let mut g_idx = 0usize;
-
-    if let Some(sidx) = seed_idx {
-        g_idx = sidx;
-        while g_idx < groups.len() && groups[g_idx].ts_us <= start_us {
-            let g = &groups[g_idx];
-            if g.is_snapshot {
-                bids.clear();
-                asks.clear();
-                for &(is_bid, p, s) in &g.levels {
-                    if s > 0 {
-                        (if is_bid { &mut bids } else { &mut asks }).insert(p, s);
-                    }
-                }
-                cur_epoch = Some(g.epoch.clone());
-                valid = !bids.is_empty() || !asks.is_empty();
-            } else if valid && cur_epoch.as_deref() == Some(g.epoch.as_str()) {
-                for &(is_bid, p, s) in &g.levels {
-                    let bk = if is_bid { &mut bids } else { &mut asks };
-                    if s > 0 {
-                        bk.insert(p, s);
-                    } else {
-                        bk.remove(&p);
-                    }
-                }
-            } else if cur_epoch.as_deref() != Some(g.epoch.as_str()) {
-                bids.clear();
-                asks.clear();
-                valid = false;
-            }
-            g_idx += 1;
-        }
-    } else {
-        while g_idx < groups.len() && groups[g_idx].ts_us <= start_us {
-            g_idx += 1;
-        }
-    }
-
-    let mut book_events: Vec<EmittedRow> = Vec::new();
-    let mut prev_top_b: BTreeMap<i128, i128> = BTreeMap::new();
-    let mut prev_top_a: BTreeMap<i128, i128> = BTreeMap::new();
-    let mut last_snap_ts_ns: Option<i64> = None;
-    let mut last_snap_recv_ns: Option<i64> = None;
-    let mut outages: usize = 0;
-
-    // First hour missing? Even if we seeded before start_us, a missing first hour
-    // invalidates the book at write_start_ns.
-    let first_hour = target_hours.first().copied();
-    let first_hour_missing = first_hour.is_some_and(|h| !hour_has_l2[&h]);
-    if first_hour_missing {
-        valid = false;
-        bids.clear();
-        asks.clear();
-    }
-
-    if valid {
-        let (tb, ta) = top_100(&bids, &asks);
-        let init_recv = write_start_ns + delay_ns;
-        book_events.push(EmittedRow {
-            source_sequence: None,
-            event_ts_ns: Some(write_start_ns),
-            ts_ns: write_start_ns,
-            recv_ns: init_recv,
-            payload: EmittedPayload::Snapshot {
-                bids: levels_vec(&tb, true),
-                asks: levels_vec(&ta, false),
-            },
-        });
-        prev_top_b = tb;
-        prev_top_a = ta;
-        last_snap_ts_ns = Some(write_start_ns);
-        last_snap_recv_ns = Some(init_recv);
-    } else {
-        // Opening gap: emit empty Snapshot at write_start_ns (only kept if any data exists).
-        outages += 1;
-        book_events.push(EmittedRow {
-            source_sequence: None,
-            event_ts_ns: None,
-            ts_ns: write_start_ns,
-            recv_ns: write_start_ns,
-            payload: EmittedPayload::Snapshot {
-                bids: Vec::new(),
-                asks: Vec::new(),
-            },
-        });
-    }
-
-    let mut cur_bucket: Option<i64> = None;
-    let mut bucket_last_ts_ns: i64 = 0;
-    let mut bucket_last_seq: u64 = 0;
-    let mut bucket_dirty = false;
-
-    let emit_quiet_images = |up_to_recv_ns: i64,
-                             valid_flag: bool,
-                             prev_b: &BTreeMap<i128, i128>,
-                             prev_a: &BTreeMap<i128, i128>,
-                             last_s_recv: &mut Option<i64>,
-                             out: &mut Vec<EmittedRow>| {
-        if !valid_flag {
-            return;
-        }
-        let Some(mut last_r) = *last_s_recv else {
-            return;
-        };
-        while up_to_recv_ns.saturating_sub(last_r) >= QUIET_IMAGE_INTERVAL_NS {
-            let img_ts = last_r + QUIET_IMAGE_INTERVAL_NS;
-            if img_ts >= write_end_ns {
-                break;
-            }
-            out.push(EmittedRow {
-                source_sequence: None,
-                event_ts_ns: None,
-                ts_ns: img_ts,
-                recv_ns: img_ts,
-                payload: EmittedPayload::Snapshot {
-                    bids: levels_vec(prev_b, true),
-                    asks: levels_vec(prev_a, false),
-                },
-            });
-            last_r = img_ts;
-            *last_s_recv = Some(img_ts);
-        }
-    };
-
-    let flush_bucket = |cur_bkt: &mut Option<i64>,
-                        dirty: &mut bool,
-                        last_ts_ns: i64,
-                        last_seq: u64,
-                        valid_flag: bool,
-                        bids_map: &BTreeMap<i128, i128>,
-                        asks_map: &BTreeMap<i128, i128>,
-                        prev_b: &mut BTreeMap<i128, i128>,
-                        prev_a: &mut BTreeMap<i128, i128>,
-                        last_s_ts: &mut Option<i64>,
-                        last_s_recv: &mut Option<i64>,
-                        out: &mut Vec<EmittedRow>| {
-        let Some(bkt) = cur_bkt.take() else {
-            return;
-        };
-        if !*dirty || !valid_flag {
-            *dirty = false;
-            return;
-        }
-        *dirty = false;
-        let (tb, ta) = top_100(bids_map, asks_map);
-        let changes = diff_top_100(prev_b, prev_a, &tb, &ta);
-        let force_snap =
-            last_s_ts.is_none_or(|t| last_ts_ns.saturating_sub(t) >= SNAPSHOT_INTERVAL_NS);
-        if changes.is_empty() && !force_snap {
-            return;
-        }
-        let bucket_end_ns = (bkt + 1) * (US_PER_BUCKET * 1_000);
-        let flush_recv_ns = bucket_end_ns.max(last_ts_ns) + delay_ns;
-        emit_quiet_images(flush_recv_ns, true, prev_b, prev_a, last_s_recv, out);
-        if force_snap {
-            out.push(EmittedRow {
-                source_sequence: Some(last_seq as i64),
-                event_ts_ns: Some(last_ts_ns),
-                ts_ns: last_ts_ns,
-                recv_ns: flush_recv_ns,
-                payload: EmittedPayload::Snapshot {
-                    bids: levels_vec(&tb, true),
-                    asks: levels_vec(&ta, false),
-                },
-            });
-            *last_s_ts = Some(last_ts_ns);
-            *last_s_recv = Some(flush_recv_ns);
-        } else {
-            out.push(EmittedRow {
-                source_sequence: Some(last_seq as i64),
-                event_ts_ns: Some(last_ts_ns),
-                ts_ns: last_ts_ns,
-                recv_ns: flush_recv_ns,
-                payload: EmittedPayload::L2Update { changes },
-            });
-        }
-        *prev_b = tb;
-        *prev_a = ta;
-    };
-
-    // Walk hour-by-hour so any missing hour immediately emits an explicit gap marker.
-    for &hour_us in &target_hours {
-        let hour_end_us = (hour_us + US_PER_HOUR).min(end_us);
-        let hour_start_ns = (hour_us * 1_000).max(write_start_ns);
-        if !hour_has_l2[&hour_us] {
-            flush_bucket(
-                &mut cur_bucket,
-                &mut bucket_dirty,
-                bucket_last_ts_ns,
-                bucket_last_seq,
-                valid,
-                &bids,
-                &asks,
-                &mut prev_top_b,
-                &mut prev_top_a,
-                &mut last_snap_ts_ns,
-                &mut last_snap_recv_ns,
-                &mut book_events,
-            );
-            if valid {
-                valid = false;
-                bids.clear();
-                asks.clear();
-                prev_top_b.clear();
-                prev_top_a.clear();
-                last_snap_ts_ns = None;
-                last_snap_recv_ns = None;
-                outages += 1;
-                book_events.push(EmittedRow {
-                    source_sequence: None,
-                    event_ts_ns: None,
-                    ts_ns: hour_start_ns,
-                    recv_ns: hour_start_ns + delay_ns,
-                    payload: EmittedPayload::Snapshot {
-                        bids: Vec::new(),
-                        asks: Vec::new(),
-                    },
-                });
-            }
-            continue;
-        }
-
-        while g_idx < groups.len() && groups[g_idx].ts_us < hour_end_us {
-            let g = &groups[g_idx];
-            g_idx += 1;
-            if g.ts_us < start_us {
-                continue;
-            }
-            let ts_ns = g.ts_us * 1_000;
-            let bkt = g.ts_us.div_euclid(US_PER_BUCKET);
-            if cur_bucket.is_some_and(|prev_bkt| prev_bkt != bkt) {
-                flush_bucket(
-                    &mut cur_bucket,
-                    &mut bucket_dirty,
-                    bucket_last_ts_ns,
-                    bucket_last_seq,
-                    valid,
-                    &bids,
-                    &asks,
-                    &mut prev_top_b,
-                    &mut prev_top_a,
-                    &mut last_snap_ts_ns,
-                    &mut last_snap_recv_ns,
-                    &mut book_events,
-                );
-            }
-
-            if g.is_snapshot {
-                bids.clear();
-                asks.clear();
-                for &(is_bid, p, s) in &g.levels {
-                    if s > 0 {
-                        (if is_bid { &mut bids } else { &mut asks }).insert(p, s);
-                    }
-                }
-                cur_epoch = Some(g.epoch.clone());
-                let was_valid = valid;
-                valid = !bids.is_empty() || !asks.is_empty();
-                cur_bucket = Some(bkt);
-                bucket_last_ts_ns = ts_ns;
-                bucket_last_seq = g.sequence;
-                bucket_dirty = true;
-                if !was_valid && valid {
-                    // Immediate reseed after an opening gap or missing hour.
-                    last_snap_ts_ns = None;
-                    flush_bucket(
-                        &mut cur_bucket,
-                        &mut bucket_dirty,
-                        bucket_last_ts_ns,
-                        bucket_last_seq,
-                        valid,
-                        &bids,
-                        &asks,
-                        &mut prev_top_b,
-                        &mut prev_top_a,
-                        &mut last_snap_ts_ns,
-                        &mut last_snap_recv_ns,
-                        &mut book_events,
-                    );
-                }
-            } else if valid && cur_epoch.as_deref() == Some(g.epoch.as_str()) {
-                for &(is_bid, p, s) in &g.levels {
-                    let bk = if is_bid { &mut bids } else { &mut asks };
-                    if s > 0 {
-                        bk.insert(p, s);
-                    } else {
-                        bk.remove(&p);
-                    }
-                }
-                cur_bucket = Some(bkt);
-                bucket_last_ts_ns = ts_ns;
-                bucket_last_seq = g.sequence;
-                bucket_dirty = true;
-            } else if valid && cur_epoch.as_deref() != Some(g.epoch.as_str()) {
-                // Unexpected epoch switch without snapshot -> explicit gap.
-                flush_bucket(
-                    &mut cur_bucket,
-                    &mut bucket_dirty,
-                    bucket_last_ts_ns,
-                    bucket_last_seq,
-                    valid,
-                    &bids,
-                    &asks,
-                    &mut prev_top_b,
-                    &mut prev_top_a,
-                    &mut last_snap_ts_ns,
-                    &mut last_snap_recv_ns,
-                    &mut book_events,
-                );
-                valid = false;
-                bids.clear();
-                asks.clear();
-                prev_top_b.clear();
-                prev_top_a.clear();
-                last_snap_ts_ns = None;
-                last_snap_recv_ns = None;
-                outages += 1;
-                book_events.push(EmittedRow {
-                    source_sequence: None,
-                    event_ts_ns: None,
-                    ts_ns,
-                    recv_ns: ts_ns + delay_ns,
-                    payload: EmittedPayload::Snapshot {
-                        bids: Vec::new(),
-                        asks: Vec::new(),
-                    },
-                });
-            }
-        }
-    }
-
-    flush_bucket(
-        &mut cur_bucket,
-        &mut bucket_dirty,
-        bucket_last_ts_ns,
-        bucket_last_seq,
-        valid,
-        &bids,
-        &asks,
-        &mut prev_top_b,
-        &mut prev_top_a,
-        &mut last_snap_ts_ns,
-        &mut last_snap_recv_ns,
-        &mut book_events,
-    );
-    emit_quiet_images(
-        write_end_ns,
-        valid,
-        &prev_top_b,
-        &prev_top_a,
-        &mut last_snap_recv_ns,
-        &mut book_events,
-    );
-
-    // If no real book updates or trades exist at all, return empty so no empty files are written.
-    let has_real_book = book_events.iter().any(|e| match &e.payload {
-        EmittedPayload::Snapshot { bids, asks } => !bids.is_empty() || !asks.is_empty(),
-        EmittedPayload::L2Update { changes } => !changes.is_empty(),
-        EmittedPayload::Trade { .. } => true,
-    });
-    if !has_real_book && trades.is_empty() {
-        return (Vec::new(), outages, missing_hours);
-    }
-
-    // Merge book events and trades by recv_ns (trades before book updates on tie).
-    let mut merged: Vec<EmittedRow> = Vec::with_capacity(book_events.len() + trades.len());
-    let mut tr_idx = 0usize;
-    for ev in book_events {
-        while tr_idx < trades.len() {
-            let tr = &trades[tr_idx];
-            let tr_ts_ns = tr.ts_us * 1_000;
-            let tr_recv_ns = tr_ts_ns + delay_ns;
-            if tr_recv_ns <= ev.recv_ns {
-                merged.push(EmittedRow {
-                    source_sequence: None,
-                    event_ts_ns: Some(tr_ts_ns),
-                    ts_ns: tr_ts_ns,
-                    recv_ns: tr_recv_ns,
-                    payload: EmittedPayload::Trade {
-                        is_sell_aggressor: tr.is_sell_aggressor,
-                        price: tr.price,
-                        size: tr.size,
-                        trade_id: tr.trade_id.clone(),
-                    },
-                });
-                tr_idx += 1;
-            } else {
-                break;
-            }
-        }
-        merged.push(ev);
-    }
-    while tr_idx < trades.len() {
-        let tr = &trades[tr_idx];
-        let tr_ts_ns = tr.ts_us * 1_000;
-        let tr_recv_ns = tr_ts_ns + delay_ns;
-        merged.push(EmittedRow {
-            source_sequence: None,
-            event_ts_ns: Some(tr_ts_ns),
-            ts_ns: tr_ts_ns,
-            recv_ns: tr_recv_ns,
-            payload: EmittedPayload::Trade {
-                is_sell_aggressor: tr.is_sell_aggressor,
-                price: tr.price,
-                size: tr.size,
-                trade_id: tr.trade_id.clone(),
-            },
-        });
-        tr_idx += 1;
-    }
-
-    (merged, outages, missing_hours)
-}
-
 fn avro_level_record(price: f64, size: f64) -> AvroValue {
     AvroValue::Record(vec![
         ("price".to_owned(), AvroValue::Double(price)),
@@ -831,84 +346,579 @@ fn avro_row_record<'a>(
     Ok(rec)
 }
 
-fn segment_path(root: &Path, pair: &str, seg_start_ns: i64, seg_end_ns: i64) -> Result<PathBuf> {
+fn segment_path(root: &Path, pair: &str, seg_start_ns: i64, seg_end_ns: i64) -> PathBuf {
     let dt = DateTime::from_timestamp_nanos(seg_start_ns);
-    Ok(root
-        .join("bullet")
+    root.join("bullet")
         .join("perp")
         .join("events")
         .join(pair)
         .join(format!("{:04}", dt.year()))
         .join(format!("{:02}", dt.month()))
         .join(format!("{:02}", dt.day()))
-        .join(format!("{seg_start_ns}_{seg_end_ns}.avro")))
+        .join(format!("{seg_start_ns}_{seg_end_ns}.avro"))
 }
 
-fn write_segments(
-    cfg: &BackfillConfig,
-    def: &MarketDefinition,
-    rows: &[EmittedRow],
-    summary: &mut BackfillSummary,
-) -> Result<()> {
-    let schema =
-        Schema::parse_str(BULLET_AVRO_SCHEMA).context("failed parsing bullet_market_event.avsc")?;
-    let def_json = serde_json::to_vec(def)?;
-    let inst_sym = def
-        .instrument
-        .strip_prefix("BULLET.")
-        .unwrap_or(&def.instrument);
-    let seg_ns =
-        i64::try_from(cfg.segment_duration.as_nanos()).context("segment_duration overflows i64")?;
-    ensure!(seg_ns > 0, "segment_duration must be positive");
+/// Streaming UTC-aligned Avro segment writer that keeps only one segment open
+/// in memory/disk at a time and strictly filters `recv_ns` to `[write_start_ns, write_end_ns)`.
+struct StreamingSegmentWriter<'a> {
+    schema: &'a Schema,
+    root: PathBuf,
+    pair: String,
+    inst: String,
+    inst_sym: String,
+    def_json: Vec<u8>,
+    codec: Codec,
+    seg_ns: i64,
+    write_start_ns: i64,
+    write_end_ns: i64,
+    delay_ms: u64,
+    overwrite: bool,
+    seq: i64,
+    active: Option<(i64, PathBuf, PathBuf, Writer<'a, File>)>,
+    /// Buffer rows until we see at least one real book/trade row so an empty range writes nothing.
+    deferred_until_real: Vec<EmittedRow>,
+    has_real_row: bool,
+    pub segments_written: usize,
+    pub snapshots_written: usize,
+    pub l2_updates_written: usize,
+    pub trades_written: usize,
+}
 
-    // Partition rows by UTC-aligned segment bucket of `recv_ns`.
-    let mut by_seg: BTreeMap<i64, Vec<&EmittedRow>> = BTreeMap::new();
-    for row in rows {
-        let seg_start = row.recv_ns.div_euclid(seg_ns) * seg_ns;
-        by_seg.entry(seg_start).or_default().push(row);
+impl<'a> StreamingSegmentWriter<'a> {
+    fn new(schema: &'a Schema, cfg: &BackfillConfig, def: &MarketDefinition) -> Result<Self> {
+        let seg_ns = i64::try_from(cfg.segment_duration.as_nanos())
+            .context("segment_duration overflows i64")?;
+        ensure!(seg_ns > 0, "segment_duration must be positive");
+        let inst_sym = def
+            .instrument
+            .strip_prefix("BULLET.")
+            .unwrap_or(&def.instrument)
+            .to_owned();
+        Ok(Self {
+            schema,
+            root: cfg.market_data_root.clone(),
+            pair: def.symbol.clone(),
+            inst: def.instrument.clone(),
+            inst_sym,
+            def_json: serde_json::to_vec(def)?,
+            codec: cfg.codec,
+            seg_ns,
+            write_start_ns: cfg.write_start_ns,
+            write_end_ns: cfg.write_end_ns,
+            delay_ms: cfg.synthetic_delay_ms,
+            overwrite: cfg.overwrite,
+            seq: 0,
+            active: None,
+            deferred_until_real: Vec::new(),
+            has_real_row: false,
+            segments_written: 0,
+            snapshots_written: 0,
+            l2_updates_written: 0,
+            trades_written: 0,
+        })
     }
 
-    let mut seq: i64 = 0;
-    for (seg_start, seg_rows) in by_seg {
-        let seg_end = seg_start + seg_ns;
-        let path = segment_path(&cfg.market_data_root, &def.symbol, seg_start, seg_end)?;
-        if path.exists() && !cfg.overwrite {
-            anyhow::bail!(
-                "refusing to overwrite existing segment {} (set BULLET_BACKFILL_OVERWRITE=true to replace)",
-                path.display()
-            );
+    fn is_real(row: &EmittedRow) -> bool {
+        match &row.payload {
+            EmittedPayload::Snapshot { bids, asks } => !bids.is_empty() || !asks.is_empty(),
+            EmittedPayload::L2Update { changes } => !changes.is_empty(),
+            EmittedPayload::Trade { .. } => true,
         }
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)?;
+    }
+
+    fn write_row(&mut self, row: EmittedRow) -> Result<()> {
+        if row.recv_ns < self.write_start_ns || row.recv_ns >= self.write_end_ns {
+            return Ok(());
         }
-        let tmp = path.with_extension(format!("avro.tmp.{}", std::process::id()));
+        if !self.has_real_row {
+            if Self::is_real(&row) {
+                self.has_real_row = true;
+                let buffered = std::mem::take(&mut self.deferred_until_real);
+                for b in buffered {
+                    self.write_row_direct(b)?;
+                }
+                self.write_row_direct(row)?;
+            } else {
+                self.deferred_until_real.push(row);
+            }
+            return Ok(());
+        }
+        self.write_row_direct(row)
+    }
+
+    fn close_active(&mut self) -> Result<()> {
+        if let Some((_, tmp, final_path, mut writer)) = self.active.take() {
+            writer.flush()?;
+            drop(writer);
+            fs::rename(&tmp, &final_path)?;
+            self.segments_written += 1;
+        }
+        Ok(())
+    }
+
+    fn write_row_direct(&mut self, row: EmittedRow) -> Result<()> {
+        let seg_start = row.recv_ns.div_euclid(self.seg_ns) * self.seg_ns;
+        if self
+            .active
+            .as_ref()
+            .is_some_and(|(s, _, _, _)| *s != seg_start)
         {
+            self.close_active()?;
+        }
+        if self.active.is_none() {
+            let seg_end = seg_start + self.seg_ns;
+            let final_path = segment_path(&self.root, &self.pair, seg_start, seg_end);
+            if final_path.exists() && !self.overwrite {
+                bail!(
+                    "refusing to overwrite existing segment {} (set BULLET_BACKFILL_OVERWRITE=true to replace)",
+                    final_path.display()
+                );
+            }
+            if let Some(parent) = final_path.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            let tmp = final_path.with_extension(format!("avro.tmp.{}", std::process::id()));
             let file = File::create(&tmp)?;
-            let mut writer = Writer::with_codec(&schema, file, cfg.codec);
-            writer.add_user_metadata("pair".to_owned(), def.symbol.as_bytes())?;
+            let mut writer = Writer::with_codec(self.schema, file, self.codec);
+            writer.add_user_metadata("pair".to_owned(), self.pair.as_bytes())?;
             writer.add_user_metadata("schema_version".to_owned(), b"v1")?;
-            writer.add_user_metadata("instrument".to_owned(), def.instrument.as_bytes())?;
-            writer.add_user_metadata("market_definition".to_owned(), def_json.clone())?;
+            writer.add_user_metadata("instrument".to_owned(), self.inst.as_bytes())?;
+            writer.add_user_metadata("market_definition".to_owned(), self.def_json.clone())?;
             writer.add_user_metadata(
                 "synthetic_receive_delay_ms".to_owned(),
-                cfg.synthetic_delay_ms.to_string().into_bytes(),
+                self.delay_ms.to_string().into_bytes(),
             )?;
-            for row in seg_rows {
-                seq += 1;
-                match row.payload {
-                    EmittedPayload::Snapshot { .. } => summary.snapshots_written += 1,
-                    EmittedPayload::L2Update { .. } => summary.l2_updates_written += 1,
-                    EmittedPayload::Trade { .. } => summary.trades_written += 1,
-                }
-                let rec = avro_row_record(&schema, seq, &def.symbol, inst_sym, row)?;
-                writer.append(rec)?;
-            }
-            writer.flush()?;
+            self.active = Some((seg_start, tmp, final_path, writer));
         }
-        fs::rename(&tmp, &path)?;
-        summary.segments_written += 1;
+
+        self.seq += 1;
+        match row.payload {
+            EmittedPayload::Snapshot { .. } => self.snapshots_written += 1,
+            EmittedPayload::L2Update { .. } => self.l2_updates_written += 1,
+            EmittedPayload::Trade { .. } => self.trades_written += 1,
+        }
+        let rec = avro_row_record(self.schema, self.seq, &self.pair, &self.inst_sym, &row)?;
+        let (_, _, _, writer) = self.active.as_mut().expect("active writer");
+        writer.append(rec)?;
+        Ok(())
     }
-    Ok(())
+
+    fn finish(mut self) -> Result<(usize, usize, usize, usize, bool)> {
+        self.close_active()?;
+        Ok((
+            self.segments_written,
+            self.snapshots_written,
+            self.l2_updates_written,
+            self.trades_written,
+            self.has_real_row,
+        ))
+    }
+}
+
+/// Incremental streaming processor for one market: handles 100 ms conflation,
+/// top-100 cap, hole detection (>1 s mid-hour snapshots & epoch changes),
+/// hourly snapshot verification, UTC-minute quiet images, and trade merging.
+struct MarketStreamProcessor<'a> {
+    writer: StreamingSegmentWriter<'a>,
+    trades: Vec<BulletTradeRow>,
+    trade_idx: usize,
+    write_start_ns: i64,
+    write_end_ns: i64,
+    delay_ns: i64,
+
+    bids: BTreeMap<i128, i128>,
+    asks: BTreeMap<i128, i128>,
+    prev_top_b: BTreeMap<i128, i128>,
+    prev_top_a: BTreeMap<i128, i128>,
+    cur_epoch: Option<String>,
+    valid: bool,
+
+    cur_bucket: Option<i64>,
+    bucket_last_ts_ns: i64,
+    bucket_last_seq: u64,
+    bucket_dirty: bool,
+
+    last_l2_ts_ns: Option<i64>,
+    last_emitted_recv_ns: Option<i64>,
+    last_snap_8s_slot: Option<i64>,
+    last_snap_recv_ns: Option<i64>,
+    opening_handled: bool,
+
+    pub holes: usize,
+    pub hole_total_ns: i64,
+    pub hourly_snapshots_checked: usize,
+    pub hourly_snapshot_mismatches: usize,
+    pub hourly_snapshot_top100_mismatches: usize,
+}
+
+impl<'a> MarketStreamProcessor<'a> {
+    fn new(
+        writer: StreamingSegmentWriter<'a>,
+        trades: Vec<BulletTradeRow>,
+        write_start_ns: i64,
+        write_end_ns: i64,
+        delay_ns: i64,
+    ) -> Self {
+        Self {
+            writer,
+            trades,
+            trade_idx: 0,
+            write_start_ns,
+            write_end_ns,
+            delay_ns,
+            bids: BTreeMap::new(),
+            asks: BTreeMap::new(),
+            prev_top_b: BTreeMap::new(),
+            prev_top_a: BTreeMap::new(),
+            cur_epoch: None,
+            valid: false,
+            cur_bucket: None,
+            bucket_last_ts_ns: 0,
+            bucket_last_seq: 0,
+            bucket_dirty: false,
+            last_l2_ts_ns: None,
+            last_emitted_recv_ns: None,
+            last_snap_8s_slot: None,
+            last_snap_recv_ns: None,
+            opening_handled: false,
+            holes: 0,
+            hole_total_ns: 0,
+            hourly_snapshots_checked: 0,
+            hourly_snapshot_mismatches: 0,
+            hourly_snapshot_top100_mismatches: 0,
+        }
+    }
+
+    fn emit_trades_up_to(&mut self, max_recv_ns: i64) -> Result<()> {
+        while self.trade_idx < self.trades.len() {
+            let tr = &self.trades[self.trade_idx];
+            let ts_ns = tr.ts_us * 1_000;
+            let recv_ns = ts_ns + self.delay_ns;
+            if recv_ns > max_recv_ns {
+                break;
+            }
+            let row = EmittedRow {
+                source_sequence: None,
+                event_ts_ns: Some(ts_ns),
+                ts_ns,
+                recv_ns,
+                payload: EmittedPayload::Trade {
+                    is_sell_aggressor: tr.is_sell_aggressor,
+                    price: tr.price,
+                    size: tr.size,
+                    trade_id: tr.trade_id.clone(),
+                },
+            };
+            self.trade_idx += 1;
+            self.writer.write_row(row)?;
+        }
+        Ok(())
+    }
+
+    fn emit_book_row(&mut self, row: EmittedRow) -> Result<()> {
+        self.emit_trades_up_to(row.recv_ns)?;
+        self.last_emitted_recv_ns = Some(row.recv_ns);
+        self.writer.write_row(row)
+    }
+
+    /// Emit deterministic UTC-minute quiet-period images between `last_snap_recv_ns` and `up_to_recv_ns`.
+    fn emit_quiet_images(&mut self, up_to_recv_ns: i64) -> Result<()> {
+        if !self.valid {
+            return Ok(());
+        }
+        let Some(last_r) = self.last_snap_recv_ns else {
+            return Ok(());
+        };
+        let mut next_min =
+            (last_r.div_euclid(QUIET_IMAGE_INTERVAL_NS) + 1) * QUIET_IMAGE_INTERVAL_NS;
+        while next_min < up_to_recv_ns && next_min < self.write_end_ns {
+            let row = EmittedRow {
+                source_sequence: None,
+                event_ts_ns: None,
+                ts_ns: next_min,
+                recv_ns: next_min,
+                payload: EmittedPayload::Snapshot {
+                    bids: levels_vec(&self.prev_top_b, true),
+                    asks: levels_vec(&self.prev_top_a, false),
+                },
+            };
+            self.last_snap_recv_ns = Some(next_min);
+            self.emit_book_row(row)?;
+            next_min += QUIET_IMAGE_INTERVAL_NS;
+        }
+        Ok(())
+    }
+
+    fn ensure_opening_handled(
+        &mut self,
+        next_event_recv_ns: i64,
+        next_event_ts_ns: i64,
+    ) -> Result<()> {
+        if self.opening_handled {
+            return Ok(());
+        }
+        if next_event_recv_ns < self.write_start_ns {
+            return Ok(());
+        }
+        self.opening_handled = true;
+        if self.valid {
+            // Emit deterministic UTC-minute image if write_start_ns is on a minute boundary
+            // and we haven't already emitted one at write_start_ns.
+            if self.write_start_ns.rem_euclid(QUIET_IMAGE_INTERVAL_NS) == 0
+                && self.last_snap_recv_ns != Some(self.write_start_ns)
+            {
+                let row = EmittedRow {
+                    source_sequence: None,
+                    event_ts_ns: None,
+                    ts_ns: self.write_start_ns,
+                    recv_ns: self.write_start_ns,
+                    payload: EmittedPayload::Snapshot {
+                        bids: levels_vec(&self.prev_top_b, true),
+                        asks: levels_vec(&self.prev_top_a, false),
+                    },
+                };
+                self.last_snap_recv_ns = Some(self.write_start_ns);
+                self.emit_book_row(row)?;
+            }
+        } else if next_event_ts_ns > self.write_start_ns {
+            // Opening gap: no valid book at write_start_ns and first valid snapshot is late.
+            let row = EmittedRow {
+                source_sequence: None,
+                event_ts_ns: None,
+                ts_ns: self.write_start_ns,
+                recv_ns: self.write_start_ns,
+                payload: EmittedPayload::Snapshot {
+                    bids: Vec::new(),
+                    asks: Vec::new(),
+                },
+            };
+            self.emit_book_row(row)?;
+        }
+        Ok(())
+    }
+
+    fn flush_bucket(&mut self) -> Result<()> {
+        let Some(bkt) = self.cur_bucket.take() else {
+            return Ok(());
+        };
+        if !self.bucket_dirty || !self.valid {
+            self.bucket_dirty = false;
+            return Ok(());
+        }
+        self.bucket_dirty = false;
+        let (tb, ta) = top_100(&self.bids, &self.asks);
+        let changes = diff_top_100(&self.prev_top_b, &self.prev_top_a, &tb, &ta);
+        let slot_8s = self.bucket_last_ts_ns.div_euclid(SNAPSHOT_INTERVAL_NS);
+        let force_snap = self.last_snap_8s_slot.is_none_or(|prev| slot_8s > prev);
+        if changes.is_empty() && !force_snap {
+            return Ok(());
+        }
+        let bucket_end_ns = (bkt + 1) * (US_PER_BUCKET * 1_000);
+        let flush_recv_ns = bucket_end_ns.max(self.bucket_last_ts_ns) + self.delay_ns;
+        self.ensure_opening_handled(flush_recv_ns, self.bucket_last_ts_ns)?;
+        self.emit_quiet_images(flush_recv_ns)?;
+        let row = if force_snap {
+            self.last_snap_8s_slot = Some(slot_8s);
+            self.last_snap_recv_ns = Some(flush_recv_ns);
+            EmittedRow {
+                source_sequence: Some(self.bucket_last_seq as i64),
+                event_ts_ns: Some(self.bucket_last_ts_ns),
+                ts_ns: self.bucket_last_ts_ns,
+                recv_ns: flush_recv_ns,
+                payload: EmittedPayload::Snapshot {
+                    bids: levels_vec(&tb, true),
+                    asks: levels_vec(&ta, false),
+                },
+            }
+        } else {
+            EmittedRow {
+                source_sequence: Some(self.bucket_last_seq as i64),
+                event_ts_ns: Some(self.bucket_last_ts_ns),
+                ts_ns: self.bucket_last_ts_ns,
+                recv_ns: flush_recv_ns,
+                payload: EmittedPayload::L2Update { changes },
+            }
+        };
+        self.prev_top_b = tb;
+        self.prev_top_a = ta;
+        self.emit_book_row(row)
+    }
+
+    fn emit_hole_invalidation(&mut self, hole_start_ns: i64, hole_end_ns: i64) -> Result<()> {
+        // Count hole if it overlaps [write_start_ns, write_end_ns).
+        let clamped_start = hole_start_ns.max(self.write_start_ns);
+        let clamped_end = hole_end_ns.min(self.write_end_ns);
+        if clamped_end > clamped_start {
+            self.holes += 1;
+            self.hole_total_ns += clamped_end - clamped_start;
+        }
+        let inv_ts_ns = hole_start_ns.saturating_add(1);
+        let min_recv = self
+            .last_emitted_recv_ns
+            .map_or(inv_ts_ns + self.delay_ns, |r| r.saturating_add(1));
+        let inv_recv_ns = (inv_ts_ns + self.delay_ns).max(min_recv);
+        self.valid = false;
+        self.bids.clear();
+        self.asks.clear();
+        self.prev_top_b.clear();
+        self.prev_top_a.clear();
+        self.last_snap_8s_slot = None;
+        self.last_snap_recv_ns = None;
+        let row = EmittedRow {
+            source_sequence: None,
+            event_ts_ns: None,
+            ts_ns: inv_ts_ns,
+            recv_ns: inv_recv_ns,
+            payload: EmittedPayload::Snapshot {
+                bids: Vec::new(),
+                asks: Vec::new(),
+            },
+        };
+        self.emit_book_row(row)
+    }
+
+    fn on_group(&mut self, g: L2Group) -> Result<()> {
+        let ts_ns = g.ts_us * 1_000;
+        let bkt = g.ts_us.div_euclid(US_PER_BUCKET);
+        let is_mid_hour_snap = g.is_snapshot && g.ts_us.rem_euclid(US_PER_HOUR) > US_PER_SEC;
+        let epoch_changed = self
+            .cur_epoch
+            .as_deref()
+            .is_some_and(|e| e != g.epoch.as_str());
+
+        // Flush previous 100 ms bucket if bucket changed or a hole/snapshot is starting.
+        if self.cur_bucket.is_some_and(|prev| prev != bkt) || is_mid_hour_snap || epoch_changed {
+            self.flush_bucket()?;
+        }
+
+        if g.is_snapshot {
+            let mut snap_b: BTreeMap<i128, i128> = BTreeMap::new();
+            let mut snap_a: BTreeMap<i128, i128> = BTreeMap::new();
+            for &(is_bid, p, s) in &g.levels {
+                if s > 0 {
+                    (if is_bid { &mut snap_b } else { &mut snap_a }).insert(p, s);
+                }
+            }
+
+            if is_mid_hour_snap || epoch_changed {
+                // Mid-hour (>1s after hour) snapshot or epoch change marks the END of a hole.
+                let hole_start_ns = self.last_l2_ts_ns.unwrap_or(self.write_start_ns);
+                if self.valid || self.last_l2_ts_ns.is_some() {
+                    self.emit_hole_invalidation(hole_start_ns, ts_ns)?;
+                } else {
+                    // First snapshot itself is >1s after write_start_ns -> opening hole.
+                    let clamped_end = ts_ns.min(self.write_end_ns);
+                    if clamped_end > self.write_start_ns {
+                        self.holes += 1;
+                        self.hole_total_ns += clamped_end - self.write_start_ns;
+                    }
+                }
+            } else if self.valid {
+                // Normal hourly snapshot: compare with rebuilt book before replacing!
+                self.hourly_snapshots_checked += 1;
+                if snap_b != self.bids || snap_a != self.asks {
+                    self.hourly_snapshot_mismatches += 1;
+                    if top_100(&snap_b, &snap_a) != top_100(&self.bids, &self.asks) {
+                        self.hourly_snapshot_top100_mismatches += 1;
+                    }
+                }
+            }
+
+            self.bids = snap_b;
+            self.asks = snap_a;
+            self.cur_epoch = Some(g.epoch);
+            let was_valid = self.valid;
+            let now_valid = !self.bids.is_empty() || !self.asks.is_empty();
+            self.last_l2_ts_ns = Some(ts_ns);
+
+            if !was_valid && now_valid {
+                // Emit immediate snapshot when seeding or recovering from a hole.
+                let (tb, ta) = top_100(&self.bids, &self.asks);
+                let recv_ns = ts_ns + self.delay_ns;
+                self.ensure_opening_handled(recv_ns, ts_ns)?;
+                self.valid = true;
+                self.last_snap_8s_slot = Some(ts_ns.div_euclid(SNAPSHOT_INTERVAL_NS));
+                self.last_snap_recv_ns = Some(recv_ns);
+                self.prev_top_b = tb.clone();
+                self.prev_top_a = ta.clone();
+                self.emit_book_row(EmittedRow {
+                    source_sequence: Some(g.sequence as i64),
+                    event_ts_ns: Some(ts_ns),
+                    ts_ns,
+                    recv_ns,
+                    payload: EmittedPayload::Snapshot {
+                        bids: levels_vec(&tb, true),
+                        asks: levels_vec(&ta, false),
+                    },
+                })?;
+            } else {
+                self.valid = now_valid;
+                if self.valid {
+                    self.cur_bucket = Some(bkt);
+                    self.bucket_last_ts_ns = ts_ns;
+                    self.bucket_last_seq = g.sequence;
+                    self.bucket_dirty = true;
+                }
+            }
+        } else if self.valid && !epoch_changed {
+            for &(is_bid, p, s) in &g.levels {
+                let bk = if is_bid {
+                    &mut self.bids
+                } else {
+                    &mut self.asks
+                };
+                if s > 0 {
+                    bk.insert(p, s);
+                } else {
+                    bk.remove(&p);
+                }
+            }
+            self.cur_bucket = Some(bkt);
+            self.bucket_last_ts_ns = ts_ns;
+            self.bucket_last_seq = g.sequence;
+            self.bucket_dirty = true;
+            self.last_l2_ts_ns = Some(ts_ns);
+        } else if self.valid && epoch_changed {
+            // Unexpected epoch switch on a delta without snapshot -> hole until next snapshot.
+            let hole_start_ns = self.last_l2_ts_ns.unwrap_or(ts_ns);
+            self.emit_hole_invalidation(hole_start_ns, ts_ns)?;
+            self.cur_epoch = Some(g.epoch);
+        }
+        Ok(())
+    }
+
+    fn finish(
+        mut self,
+    ) -> Result<(
+        usize,
+        usize,
+        usize,
+        usize,
+        bool,
+        usize,
+        i64,
+        usize,
+        usize,
+        usize,
+    )> {
+        self.flush_bucket()?;
+        self.ensure_opening_handled(self.write_end_ns, self.write_end_ns)?;
+        self.emit_quiet_images(self.write_end_ns)?;
+        self.emit_trades_up_to(self.write_end_ns.saturating_sub(1))?;
+        let (segs, snaps, l2s, trs, wrote_any) = self.writer.finish()?;
+        Ok((
+            segs,
+            snaps,
+            l2s,
+            trs,
+            wrote_any,
+            self.holes,
+            self.hole_total_ns,
+            self.hourly_snapshots_checked,
+            self.hourly_snapshot_mismatches,
+            self.hourly_snapshot_top100_mismatches,
+        ))
+    }
 }
 
 pub(crate) async fn run_backfill(
@@ -916,18 +926,27 @@ pub(crate) async fn run_backfill(
     cfg: &BackfillConfig,
 ) -> Result<BackfillSummary> {
     let all_markets = client.fetch_markets().await?;
+    let manifest = client.fetch_manifest().await?;
     let by_sym: HashMap<String, ArchiveMarket> = all_markets
         .into_iter()
         .map(|m| (m.symbol.clone(), m))
         .collect();
 
-    let start_us = cfg.write_start_ns.div_euclid(1_000);
-    let end_us = cfg.write_end_ns.div_euclid(1_000);
-    let l2_dates = dates_covering(start_us - SEED_LOOKBACK_US, end_us)?;
-    let trade_dates = dates_covering(start_us, end_us)?;
     let delay_ns = i64::try_from(cfg.synthetic_delay_ms)
         .context("synthetic_delay_ms overflows i64")?
         .saturating_mul(NS_PER_MS);
+    let delay_us = delay_ns.div_euclid(1_000);
+
+    // Source exchange timestamps needed to cover receive times in [write_start_ns, write_end_ns).
+    let l2_min_us = cfg.write_start_ns.div_euclid(1_000) - delay_us - SEED_LOOKBACK_US;
+    let l2_max_us = cfg.write_end_ns.div_euclid(1_000) - delay_us;
+    let tr_min_us = cfg.write_start_ns.div_euclid(1_000) - delay_us;
+    let tr_max_us = cfg.write_end_ns.div_euclid(1_000) - delay_us;
+
+    let l2_dates = dates_covering(l2_min_us, l2_max_us)?;
+    let trade_dates = dates_covering(tr_min_us, tr_max_us)?;
+    let schema =
+        Schema::parse_str(BULLET_AVRO_SCHEMA).context("failed parsing bullet_market_event.avsc")?;
 
     let mut summary = BackfillSummary::default();
     for sym in &cfg.symbols {
@@ -936,35 +955,75 @@ pub(crate) async fn run_backfill(
             .with_context(|| format!("unknown Bullet archive symbol {sym:?} in v1/markets.json"))?;
         let def = market_definition_from_archive(archive_market)?;
 
-        let mut l2_rows = Vec::new();
+        // Fetch daily Parquet paths and verify trades exist whenever l2 exists.
+        let mut l2_paths: Vec<(NaiveDate, PathBuf)> = Vec::new();
         for &date in &l2_dates {
-            if let Some(path) = client.fetch_daily_parquet("l2", sym, date).await? {
-                let mut part = read_l2_parquet(&path, start_us - SEED_LOOKBACK_US, end_us)?;
-                l2_rows.append(&mut part);
+            if let Some(p) = client.fetch_daily_parquet("l2", sym, date).await? {
+                l2_paths.push((date, p));
             }
         }
         let mut trades = Vec::new();
         for &date in &trade_dates {
-            if let Some(path) = client.fetch_daily_parquet("trades", sym, date).await? {
-                let mut part = read_trades_parquet(&path, sym, start_us, end_us)?;
-                trades.append(&mut part);
+            let l2_exists_for_day = l2_paths.iter().any(|(d, _)| *d == date);
+            match client.fetch_daily_parquet("trades", sym, date).await? {
+                Some(p) => {
+                    let mut part = read_trades_parquet(&p, sym, tr_min_us, tr_max_us)?;
+                    trades.append(&mut part);
+                }
+                None if l2_exists_for_day => {
+                    if !manifest.has_date("trades", date) {
+                        bail!(
+                            "Bullet trades for {sym} on {date} are not published yet in v1/manifest.json (v1/l2 exists)"
+                        );
+                    } else {
+                        bail!(
+                            "Bullet trades file for {sym} on {date} is missing (404) despite being listed in v1/manifest.json (v1/l2 exists)"
+                        );
+                    }
+                }
+                None => {}
             }
         }
+        trades.sort_by_key(|t| t.ts_us);
 
-        let (emitted, outages, missing_hours) = build_market_rows(
-            l2_rows,
+        let writer = StreamingSegmentWriter::new(&schema, cfg, &def)?;
+        let mut proc = MarketStreamProcessor::new(
+            writer,
             trades,
             cfg.write_start_ns,
             cfg.write_end_ns,
             delay_ns,
         );
-        summary.outages += outages;
-        summary.missing_hours += missing_hours;
-        if emitted.is_empty() {
-            continue;
+
+        for (_, l2_path) in &l2_paths {
+            stream_l2_groups(l2_path, l2_min_us, l2_max_us, |g| proc.on_group(g))?;
         }
-        write_segments(cfg, &def, &emitted, &mut summary)?;
-        summary.markets_written += 1;
+
+        let (
+            segs,
+            snaps,
+            l2s,
+            trs,
+            wrote_any,
+            holes,
+            hole_total_ns,
+            checked,
+            mismatches,
+            top100_mismatches,
+        ) = proc.finish()?;
+
+        summary.segments_written += segs;
+        summary.snapshots_written += snaps;
+        summary.l2_updates_written += l2s;
+        summary.trades_written += trs;
+        summary.holes += holes;
+        summary.hole_total_ns += hole_total_ns;
+        summary.hourly_snapshots_checked += checked;
+        summary.hourly_snapshot_mismatches += mismatches;
+        summary.hourly_snapshot_top100_mismatches += top100_mismatches;
+        if wrote_any {
+            summary.markets_written += 1;
+        }
     }
     Ok(summary)
 }
