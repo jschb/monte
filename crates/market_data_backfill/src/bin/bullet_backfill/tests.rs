@@ -654,7 +654,8 @@ async fn rejects_wrong_symbol_in_trades_and_enforces_http_caps() {
 }
 
 #[tokio::test]
-async fn range_ending_inside_hole_marks_invalidation_via_next_day_lookahead_and_trailing_threshold() {
+async fn range_ending_inside_hole_marks_invalidation_via_next_day_lookahead_and_trailing_threshold()
+{
     // Part A: hole crosses midnight into next day's v1/l2 file (mid-hour snapshot at 00:05:00 Dec 21).
     let dir = temp_dir("end_inside_hole_next_day");
     let archive = dir.join("archive");
@@ -766,6 +767,90 @@ async fn range_ending_inside_hole_marks_invalidation_via_next_day_lookahead_and_
     assert_eq!(sum_b.hole_total_ns, 300 * 1_000_000_000);
 
     fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn recovery_inside_the_same_100ms_bucket_replays_after_the_old_book() {
+    // The old book's last update and the new book arrive 9 ms apart, in one 100 ms bucket.
+    for new_epoch in ["ep1", "ep2"] {
+        let dir = temp_dir(&format!("same_bucket_recovery_{new_epoch}"));
+        let archive = dir.join("archive");
+        write_markets_and_manifest(&archive, &["2026-12-20"], &["2026-12-20"]);
+        let start_us = DAY_BASE_US + 600 * US_PER_SEC;
+        let old_us = start_us + 2 * US_PER_SEC + 10_000;
+        let new_us = old_us + 9_000;
+        let later_us = new_us + 20_000; // still the same bucket
+        write_l2_parquet(
+            &archive.join("v1/l2/symbol=BTC-USD/date=2026-12-20.parquet"),
+            &[
+                (DAY_BASE_US, "ep1", 1, "snapshot", "bid", 100.0, 2.0),
+                (DAY_BASE_US, "ep1", 1, "snapshot", "ask", 101.0, 2.0),
+                (old_us, "ep1", 2, "delta", "bid", 100.0, 3.0),
+                (new_us, new_epoch, 9, "snapshot", "bid", 102.0, 1.0),
+                (new_us, new_epoch, 9, "snapshot", "ask", 103.0, 1.0),
+                (later_us, new_epoch, 10, "delta", "bid", 102.0, 5.0),
+            ],
+        );
+        write_trades_parquet(
+            &archive.join("v1/trades/symbol=BTC-USD/date=2026-12-20.parquet"),
+            &[(start_us, 10, "BTC-USD", 100.5, 0.5, true)],
+        );
+        let end_us = start_us + 10 * US_PER_SEC;
+        let received_us = |ts_us: i64| ts_us + 100_000;
+        // Also cut the import between the old book and the new one.
+        for (part, cuts) in [
+            ("whole", vec![start_us, end_us]),
+            ("split", vec![start_us, received_us(old_us) + 5_000, end_us]),
+        ] {
+            let root = dir.join(part);
+            for range in cuts.windows(2) {
+                let mut client =
+                    BulletArchiveClient::new(BulletArchiveOrigin::LocalDir(archive.clone()))
+                        .unwrap();
+                let cfg = BackfillConfig {
+                    market_data_root: root.clone(),
+                    symbols: vec!["BTC-USD".to_owned()],
+                    write_start_ns: range[0] * 1_000,
+                    write_end_ns: range[1] * 1_000,
+                    segment_duration: Duration::from_secs(900),
+                    codec: Codec::Null,
+                    synthetic_delay_ms: 100,
+                    overwrite: false,
+                };
+                run_backfill(&mut client, &cfg).await.unwrap();
+            }
+            let packets = HistoricalMarketDataReader::new(Some(root))
+                .unwrap()
+                .load_packets(
+                    &InstrumentId::from("BULLET.BTCUSDCP"),
+                    (start_us * 1_000) as u64,
+                    (end_us * 1_000) as u64,
+                )
+                .unwrap();
+            let books: Vec<(i64, Option<f64>)> = packets
+                .iter()
+                .flat_map(|p| p.updates())
+                .filter_map(|u| {
+                    let snapshot = u.as_book_snapshot()?;
+                    let best_bid = snapshot.bids.first().map(|level| level.price);
+                    Some((u.timestamp() as i64, best_bid))
+                })
+                .collect();
+            let new_book_ns = received_us(new_us) * 1_000;
+            let ended = books
+                .iter()
+                .position(|(_, bid)| bid.is_none())
+                .expect("the old book is ended");
+            assert!(books[ended].0 <= new_book_ns + 1, "{new_epoch} {part}");
+            assert_eq!(books[ended + 1].1, Some(102.0), "{new_epoch} {part}");
+            assert!(
+                (new_book_ns..=new_book_ns + 2).contains(&books[ended + 1].0),
+                "{new_epoch} {part}: {books:?}"
+            );
+            assert!(books[ended + 1].0 > books[ended].0, "{new_epoch} {part}");
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
 }
 
 #[tokio::test]
@@ -979,12 +1064,7 @@ async fn two_ranges_split_inside_hole_replay_same_as_single_range() {
                         }
                     } else {
                         currently_invalid = false;
-                        out.push(format!(
-                            "SNAP@{}|{:?}|{:?}",
-                            u.timestamp(),
-                            s.bids,
-                            s.asks
-                        ));
+                        out.push(format!("SNAP@{}|{:?}|{:?}", u.timestamp(), s.bids, s.asks));
                     }
                 } else if let Some(d) = u.as_book_update() {
                     out.push(format!("DELTA@{}|{:?}", u.timestamp(), d));
@@ -1088,8 +1168,16 @@ async fn clamped_partial_segments_and_mid_minute_start_replay_identically() {
     .unwrap();
 
     let seg_dir = out_split.join("bullet/perp/events/BTC-USD/2026/12/20");
-    assert!(seg_dir.join(format!("{}_{}.avro", t0 * 1_000, t_mid * 1_000)).exists());
-    assert!(seg_dir.join(format!("{}_{}.avro", t_mid * 1_000, t_end * 1_000)).exists());
+    assert!(
+        seg_dir
+            .join(format!("{}_{}.avro", t0 * 1_000, t_mid * 1_000))
+            .exists()
+    );
+    assert!(
+        seg_dir
+            .join(format!("{}_{}.avro", t_mid * 1_000, t_end * 1_000))
+            .exists()
+    );
 
     let inst = InstrumentId::from("BULLET.BTCUSDCP");
     let p_split = HistoricalMarketDataReader::new(Some(out_split))
@@ -1151,8 +1239,24 @@ async fn invalidation_only_range_preserves_hole_marker_and_empty_archive_writes_
         &[
             (h0, "ep1", 1, "snapshot", "bid", 100.0, 2.0),
             (h0, "ep1", 1, "snapshot", "ask", 101.0, 2.0),
-            (h1 + 2400 * US_PER_SEC, "ep1", 10, "snapshot", "bid", 102.0, 1.0),
-            (h1 + 2400 * US_PER_SEC, "ep1", 10, "snapshot", "ask", 103.0, 1.0),
+            (
+                h1 + 2400 * US_PER_SEC,
+                "ep1",
+                10,
+                "snapshot",
+                "bid",
+                102.0,
+                1.0,
+            ),
+            (
+                h1 + 2400 * US_PER_SEC,
+                "ep1",
+                10,
+                "snapshot",
+                "ask",
+                103.0,
+                1.0,
+            ),
         ],
     );
     write_trades_parquet(

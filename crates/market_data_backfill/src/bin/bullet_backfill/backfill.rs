@@ -663,6 +663,13 @@ impl<'a> MarketStreamProcessor<'a> {
     }
 
     fn emit_book_row(&mut self, row: EmittedRow) -> Result<()> {
+        if let Some(last_recv_ns) = self.last_emitted_recv_ns {
+            ensure!(
+                row.recv_ns >= last_recv_ns,
+                "book row received at {} would follow one received at {last_recv_ns}",
+                row.recv_ns
+            );
+        }
         self.emit_trades_up_to(row.recv_ns)?;
         self.last_emitted_recv_ns = Some(row.recv_ns);
         self.writer.write_row(row)
@@ -742,7 +749,10 @@ impl<'a> MarketStreamProcessor<'a> {
         Ok(())
     }
 
-    fn flush_bucket(&mut self) -> Result<()> {
+    /// Emit the pending 100 ms bucket, stamped at the bucket's end. When a new book follows
+    /// inside the same bucket, `replaced_at_ns` stamps it at that moment instead, so the old
+    /// book is never received after the one that replaces it.
+    fn flush_bucket(&mut self, replaced_at_ns: Option<i64>) -> Result<()> {
         let Some(bkt) = self.cur_bucket.take() else {
             return Ok(());
         };
@@ -759,7 +769,8 @@ impl<'a> MarketStreamProcessor<'a> {
             return Ok(());
         }
         let bucket_end_ns = (bkt + 1) * (US_PER_BUCKET * 1_000);
-        let flush_recv_ns = bucket_end_ns.max(self.bucket_last_ts_ns) + self.delay_ns;
+        let due_ns = replaced_at_ns.map_or(bucket_end_ns, |ns| bucket_end_ns.min(ns));
+        let flush_recv_ns = due_ns.max(self.bucket_last_ts_ns) + self.delay_ns;
         self.ensure_opening_handled(flush_recv_ns, self.bucket_last_ts_ns)?;
         self.emit_quiet_images(flush_recv_ns)?;
         let row = if force_snap {
@@ -839,8 +850,9 @@ impl<'a> MarketStreamProcessor<'a> {
             .is_some_and(|e| e != g.epoch.as_str());
 
         // Flush previous 100 ms bucket if bucket changed or a hole/snapshot is starting.
-        if self.cur_bucket.is_some_and(|prev| prev != bkt) || is_mid_hour_snap || epoch_changed {
-            self.flush_bucket()?;
+        let ends_book = is_mid_hour_snap || epoch_changed;
+        if ends_book || self.cur_bucket.is_some_and(|prev| prev != bkt) {
+            self.flush_bucket(ends_book.then_some(ts_ns))?;
         }
 
         if g.is_snapshot {
@@ -887,8 +899,12 @@ impl<'a> MarketStreamProcessor<'a> {
 
             if !was_valid && now_valid {
                 // Emit immediate snapshot when seeding or recovering from a hole.
+                // It must come after the empty snapshot that ended the previous book.
                 let (tb, ta) = top_100(&self.bids, &self.asks);
-                let recv_ns = ts_ns + self.delay_ns;
+                let recv_ns = (ts_ns + self.delay_ns).max(
+                    self.last_emitted_recv_ns
+                        .map_or(i64::MIN, |r| r.saturating_add(1)),
+                );
                 self.ensure_opening_handled(recv_ns, ts_ns)?;
                 self.valid = true;
                 self.last_snap_8s_slot = Some(ts_ns.div_euclid(SNAPSHOT_INTERVAL_NS));
@@ -942,7 +958,7 @@ impl<'a> MarketStreamProcessor<'a> {
     }
 
     fn on_missing_l2_day(&mut self, date: NaiveDate) -> Result<()> {
-        self.flush_bucket()?;
+        self.flush_bucket(None)?;
         let day_start_ns = date
             .and_hms_opt(0, 0, 0)
             .expect("midnight")
@@ -986,16 +1002,23 @@ impl<'a> MarketStreamProcessor<'a> {
         usize,
         usize,
     )> {
-        self.flush_bucket()?;
+        let next_ends_book = lookahead.as_ref().is_some_and(|next| {
+            let is_mid_hour_snap =
+                next.is_snapshot && next.ts_us.rem_euclid(US_PER_HOUR) > US_PER_SEC;
+            let epoch_changed = self
+                .cur_epoch
+                .as_deref()
+                .is_some_and(|e| e != next.epoch.as_str());
+            is_mid_hour_snap || epoch_changed
+        });
+        let replaced_at_ns = lookahead
+            .as_ref()
+            .filter(|_| next_ends_book)
+            .map(|next| next.ts_us * 1_000);
+        self.flush_bucket(replaced_at_ns)?;
 
         match lookahead {
             Some(next) => {
-                let is_mid_hour_snap =
-                    next.is_snapshot && next.ts_us.rem_euclid(US_PER_HOUR) > US_PER_SEC;
-                let epoch_changed = self
-                    .cur_epoch
-                    .as_deref()
-                    .is_some_and(|e| e != next.epoch.as_str());
                 let next_ts_ns = next.ts_us * 1_000;
                 let hourly_hole = || {
                     if !next.is_snapshot || !self.long_silence_before(next_ts_ns) {
@@ -1004,7 +1027,7 @@ impl<'a> MarketStreamProcessor<'a> {
                     let (bids, asks) = next.snapshot_book();
                     bids != self.bids || asks != self.asks
                 };
-                if is_mid_hour_snap || epoch_changed || hourly_hole() {
+                if next_ends_book || hourly_hole() {
                     let hole_start_ns = self.last_l2_ts_ns.unwrap_or(self.write_start_ns);
                     if self.valid || self.last_l2_ts_ns.is_some() {
                         self.emit_hole_invalidation(hole_start_ns, next_ts_ns)?;
