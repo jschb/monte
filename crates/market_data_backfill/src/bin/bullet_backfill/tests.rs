@@ -1,7 +1,8 @@
 //! Invented-data unit and integration tests for `bullet_backfill`.
 
 use crate::backfill::{
-    BackfillConfig, DEFAULT_SYNTHETIC_RECEIVE_DELAY_MS, MAX_DEPTH_PER_SIDE, run_backfill,
+    BackfillConfig, DEFAULT_SYNTHETIC_RECEIVE_DELAY_MS, MAX_BOOK_LEVELS_PER_SIDE,
+    MAX_DEPTH_PER_SIDE, run_backfill,
 };
 use crate::client::{
     BulletArchiveClient, BulletArchiveOrigin, MAX_RETRY_AFTER, fetch_capped_bytes,
@@ -926,6 +927,158 @@ async fn quiet_opening_emits_the_pre_hole_book_before_invalidation_and_recovery(
     assert!(books.windows(2).all(|pair| pair[0].0 < pair[1].0));
 
     fs::remove_dir_all(dir).unwrap();
+}
+
+/// Import `range_us` of `rows` and `trades`, all timed from the start of the day, and return
+/// each replayed row as (receive time, kind, bid size at 100).
+async fn replay_rows(
+    name: &str,
+    rows: &[(i64, &str, u64, &str, &str, f64, f64)],
+    trades: &[(i64, i64, &str, f64, f64, bool)],
+    range_us: std::ops::Range<i64>,
+) -> anyhow::Result<Vec<(i64, &'static str, Option<f64>)>> {
+    let dir = temp_dir(name);
+    let archive = dir.join("archive");
+    write_markets_and_manifest(&archive, &["2026-12-20"], &["2026-12-20"]);
+    let mut rows = rows.to_vec();
+    rows.iter_mut().for_each(|row| row.0 += DAY_BASE_US);
+    write_l2_parquet(
+        &archive.join("v1/l2/symbol=BTC-USD/date=2026-12-20.parquet"),
+        &rows,
+    );
+    let mut trades = trades.to_vec();
+    trades.iter_mut().for_each(|trade| trade.0 += DAY_BASE_US);
+    write_trades_parquet(
+        &archive.join("v1/trades/symbol=BTC-USD/date=2026-12-20.parquet"),
+        &trades,
+    );
+    let (start_ns, end_ns) = (
+        (DAY_BASE_US + range_us.start) * 1_000,
+        (DAY_BASE_US + range_us.end) * 1_000,
+    );
+    let root = dir.join("out");
+    let result = run_backfill(
+        &mut BulletArchiveClient::new(BulletArchiveOrigin::LocalDir(archive))?,
+        &BackfillConfig {
+            market_data_root: root.clone(),
+            symbols: vec!["BTC-USD".to_owned()],
+            write_start_ns: start_ns,
+            write_end_ns: end_ns,
+            segment_duration: Duration::from_secs(900),
+            codec: Codec::Null,
+            synthetic_delay_ms: DEFAULT_SYNTHETIC_RECEIVE_DELAY_MS,
+            overwrite: false,
+        },
+    )
+    .await;
+    let replayed = result.and_then(|_| {
+        Ok(HistoricalMarketDataReader::new(Some(root))?
+            .load_packets(
+                &InstrumentId::from("BULLET.BTCUSDCP"),
+                start_ns as u64,
+                end_ns as u64,
+            )?
+            .iter()
+            .flat_map(|packet| packet.updates())
+            .map(|update| {
+                let at_us = update.timestamp() as i64 / 1_000 - DAY_BASE_US;
+                let Some(snapshot) = update.as_book_snapshot() else {
+                    let is_trade = update.as_trade_update().is_some();
+                    return (at_us, if is_trade { "trade" } else { "delta" }, None);
+                };
+                let kind = if update.header.venue_timestamp_ns.is_some() {
+                    "snapshot"
+                } else {
+                    "image"
+                };
+                let bid = snapshot.bids.iter().find(|level| level.price == 100.0);
+                (at_us, kind, bid.map(|level| level.quantity()))
+            })
+            .collect())
+    });
+    fs::remove_dir_all(dir)?;
+    replayed
+}
+
+#[tokio::test]
+async fn minute_image_waits_for_the_update_that_includes_the_latest_trade() {
+    let rows = [
+        (0, "ep1", 1, "snapshot", "bid", 100.0, 10.0),
+        (0, "ep1", 1, "snapshot", "ask", 101.0, 2.0),
+        (55_000_000, "ep1", 2, "delta", "ask", 101.0, 3.0),
+        (59_850_000, "ep1", 3, "delta", "bid", 100.0, 4.0),
+    ];
+    // Received 44 ms before the minute. The update that includes it follows 6 ms after.
+    let trades = [(59_850_000, 10, "BTC-USD", 100.0, 6.0, true)];
+    let expected = [
+        (59_956_000, "trade", None),
+        (60_006_000, "delta", None),
+        (60_006_000, "image", Some(4.0)),
+    ];
+    let whole = replay_rows("image_waits", &rows, &trades, 0..61_000_000)
+        .await
+        .unwrap();
+    assert_eq!(whole[whole.len() - 3..], expected);
+    // An import that starts just after the trade writes the same rows from there on.
+    let late = replay_rows("image_waits_late", &rows, &trades, 59_970_000..61_000_000)
+        .await
+        .unwrap();
+    assert_eq!(late[0], (59_970_000, "image", Some(10.0)));
+    assert_eq!(late[1..], expected[1..]);
+}
+
+#[tokio::test]
+async fn full_snapshots_are_at_least_eight_seconds_apart() {
+    let rows = [
+        (0, "ep1", 1, "snapshot", "bid", 100.0, 1.0),
+        (0, "ep1", 1, "snapshot", "ask", 101.0, 2.0),
+        // A new book ends a hole at 7.95 s and restarts the count.
+        (7_950_000, "ep2", 9, "snapshot", "bid", 100.0, 2.0),
+        (7_950_000, "ep2", 9, "snapshot", "ask", 101.0, 2.0),
+        (8_010_000, "ep2", 10, "delta", "bid", 100.0, 3.0),
+        (15_850_000, "ep2", 11, "delta", "bid", 100.0, 4.0),
+        (16_010_000, "ep2", 12, "delta", "bid", 100.0, 5.0),
+    ];
+    let trades = [(1_000_000, 10, "BTC-USD", 100.0, 0.1, true)];
+    let replayed = replay_rows("snapshots_eight_seconds", &rows, &trades, 0..20_000_000)
+        .await
+        .unwrap();
+    assert_eq!(
+        replayed[replayed.len() - 4..],
+        [
+            (8_056_000, "snapshot", Some(2.0)),
+            (8_206_000, "delta", None),
+            (16_006_000, "delta", None),
+            (16_206_000, "snapshot", Some(5.0)),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn too_many_book_levels_stop_the_import() {
+    let mut rows = vec![
+        (0, "ep1", 1, "snapshot", "bid", 1.0, 1.0),
+        (0, "ep1", 1, "snapshot", "ask", 2e6, 1.0),
+    ];
+    // Each group stays under the per-group cap, but the bids add up past the book's.
+    for i in 0..MAX_BOOK_LEVELS_PER_SIDE {
+        let group = 1 + (i / 150_000) as i64;
+        let price = 2.0 + i as f64;
+        rows.push((
+            group * US_PER_SEC,
+            "ep1",
+            1 + group as u64,
+            "delta",
+            "bid",
+            price,
+            1.0,
+        ));
+    }
+    let trades = [(1_000_000, 10, "BTC-USD", 100.0, 0.1, true)];
+    let error = replay_rows("too_many_levels", &rows, &trades, 0..5_000_000)
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("levels per side"), "{error}");
 }
 
 #[tokio::test]

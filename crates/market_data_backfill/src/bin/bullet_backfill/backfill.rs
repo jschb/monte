@@ -47,6 +47,9 @@ const TRAILING_HOLE_THRESHOLD_NS: i64 = 30 * NS_PER_SEC;
 const SEED_LOOKBACK_US: i64 = US_PER_HOUR;
 /// Maximum levels per side emitted, matching Bullet's `@depth100` feed.
 pub(crate) const MAX_DEPTH_PER_SIDE: usize = 100;
+/// Most prices the rebuilt book may hold per side, so a corrupt archive file cannot
+/// exhaust memory.
+pub(crate) const MAX_BOOK_LEVELS_PER_SIDE: usize = 200_000;
 /// Fixed synthetic receive delay (106 ms = 86 ms median `recv - E` + 20 ms
 /// median `E - T` from our 2026-12-26 live recordings). This is NOT a measured
 /// receive timestamp; `data.bullet.xyz` archives contain only exchange time `T`.
@@ -566,6 +569,12 @@ impl L2Group {
     }
 }
 
+/// End of the 100 ms bucket holding `ts_ns`, when the book update that includes it is due.
+fn bucket_end_ns(ts_ns: i64) -> i64 {
+    let bucket_ns = US_PER_BUCKET * 1_000;
+    (ts_ns.div_euclid(bucket_ns) + 1) * bucket_ns
+}
+
 /// Incremental streaming processor for one market: handles 100 ms conflation,
 /// top-100 cap, hole detection (>1 s mid-hour snapshots & epoch changes),
 /// hourly snapshot verification, UTC-minute quiet images, and trade merging.
@@ -590,8 +599,11 @@ struct MarketStreamProcessor<'a> {
 
     last_l2_ts_ns: Option<i64>,
     last_emitted_recv_ns: Option<i64>,
-    last_snap_8s_slot: Option<i64>,
+    /// Start of the 8 s wait for the next full snapshot. Archive snapshots restart it,
+    /// so an import that begins later writes the same rows.
+    snapshot_clock_ns: Option<i64>,
     last_snap_recv_ns: Option<i64>,
+    last_trade_ts_ns: Option<i64>,
     opening_handled: bool,
 
     pub holes: usize,
@@ -628,8 +640,9 @@ impl<'a> MarketStreamProcessor<'a> {
             bucket_dirty: false,
             last_l2_ts_ns: None,
             last_emitted_recv_ns: None,
-            last_snap_8s_slot: None,
+            snapshot_clock_ns: None,
             last_snap_recv_ns: None,
+            last_trade_ts_ns: None,
             opening_handled: false,
             holes: 0,
             hole_total_ns: 0,
@@ -645,6 +658,7 @@ impl<'a> MarketStreamProcessor<'a> {
         while let Some(tr) = self.trades.next_through(through_us)? {
             let ts_ns = tr.ts_us * 1_000;
             let recv_ns = ts_ns + self.delay_ns;
+            self.last_trade_ts_ns = Some(ts_ns);
             let row = EmittedRow {
                 source_sequence: None,
                 event_ts_ns: Some(ts_ns),
@@ -676,6 +690,10 @@ impl<'a> MarketStreamProcessor<'a> {
     }
 
     /// Emit deterministic UTC-minute quiet-period images between `last_snap_recv_ns` and `up_to_recv_ns`.
+    ///
+    /// A trade arrives before the 100 ms book update that includes it. An image between the
+    /// two would restore size the trade already took, so it waits for that update, as in the
+    /// live recorder.
     fn emit_quiet_images(&mut self, up_to_recv_ns: i64) -> Result<()> {
         if !self.valid {
             return Ok(());
@@ -683,22 +701,31 @@ impl<'a> MarketStreamProcessor<'a> {
         let Some(last_r) = self.last_snap_recv_ns else {
             return Ok(());
         };
-        let mut next_min =
-            (last_r.div_euclid(QUIET_IMAGE_INTERVAL_NS) + 1) * QUIET_IMAGE_INTERVAL_NS;
-        while next_min < up_to_recv_ns && next_min < self.write_end_ns {
+        let next_minute =
+            |ns: i64| (ns.div_euclid(QUIET_IMAGE_INTERVAL_NS) + 1) * QUIET_IMAGE_INTERVAL_NS;
+        let mut due_ns = next_minute(last_r);
+        while due_ns < up_to_recv_ns && due_ns < self.write_end_ns {
+            self.emit_trades_up_to(due_ns)?;
+            let includes_trades_ns = self
+                .last_trade_ts_ns
+                .map_or(due_ns, |ts_ns| bucket_end_ns(ts_ns) + self.delay_ns);
+            if includes_trades_ns > due_ns {
+                due_ns = includes_trades_ns;
+                continue;
+            }
             let row = EmittedRow {
                 source_sequence: None,
                 event_ts_ns: None,
-                ts_ns: next_min,
-                recv_ns: next_min,
+                ts_ns: due_ns,
+                recv_ns: due_ns,
                 payload: EmittedPayload::Snapshot {
                     bids: levels_vec(&self.prev_top_b, true),
                     asks: levels_vec(&self.prev_top_a, false),
                 },
             };
-            self.last_snap_recv_ns = Some(next_min);
+            self.last_snap_recv_ns = Some(due_ns);
             self.emit_book_row(row)?;
-            next_min += QUIET_IMAGE_INTERVAL_NS;
+            due_ns = next_minute(due_ns);
         }
         Ok(())
     }
@@ -753,9 +780,9 @@ impl<'a> MarketStreamProcessor<'a> {
     /// inside the same bucket, `replaced_at_ns` stamps it at that moment instead, so the old
     /// book is never received after the one that replaces it.
     fn flush_bucket(&mut self, replaced_at_ns: Option<i64>) -> Result<()> {
-        let Some(bkt) = self.cur_bucket.take() else {
+        if self.cur_bucket.take().is_none() {
             return Ok(());
-        };
+        }
         if !self.bucket_dirty || !self.valid {
             self.bucket_dirty = false;
             return Ok(());
@@ -763,18 +790,21 @@ impl<'a> MarketStreamProcessor<'a> {
         self.bucket_dirty = false;
         let (tb, ta) = top_100(&self.bids, &self.asks);
         let changes = diff_top_100(&self.prev_top_b, &self.prev_top_a, &tb, &ta);
-        let slot_8s = self.bucket_last_ts_ns.div_euclid(SNAPSHOT_INTERVAL_NS);
-        let force_snap = self.last_snap_8s_slot.is_none_or(|prev| slot_8s > prev);
+        let bucket_end_ns = bucket_end_ns(self.bucket_last_ts_ns);
+        let due_ns = replaced_at_ns
+            .map_or(bucket_end_ns, |ns| bucket_end_ns.min(ns))
+            .max(self.bucket_last_ts_ns);
+        let force_snap = self
+            .snapshot_clock_ns
+            .is_none_or(|start_ns| due_ns - start_ns >= SNAPSHOT_INTERVAL_NS);
         if changes.is_empty() && !force_snap {
             return Ok(());
         }
-        let bucket_end_ns = (bkt + 1) * (US_PER_BUCKET * 1_000);
-        let due_ns = replaced_at_ns.map_or(bucket_end_ns, |ns| bucket_end_ns.min(ns));
-        let flush_recv_ns = due_ns.max(self.bucket_last_ts_ns) + self.delay_ns;
+        let flush_recv_ns = due_ns + self.delay_ns;
         self.ensure_opening_handled(flush_recv_ns, self.bucket_last_ts_ns)?;
         self.emit_quiet_images(flush_recv_ns)?;
         let row = if force_snap {
-            self.last_snap_8s_slot = Some(slot_8s);
+            self.snapshot_clock_ns = Some(due_ns);
             self.last_snap_recv_ns = Some(flush_recv_ns);
             EmittedRow {
                 source_sequence: Some(self.bucket_last_seq as i64),
@@ -821,7 +851,7 @@ impl<'a> MarketStreamProcessor<'a> {
         self.asks.clear();
         self.prev_top_b.clear();
         self.prev_top_a.clear();
-        self.last_snap_8s_slot = None;
+        self.snapshot_clock_ns = None;
         self.last_snap_recv_ns = None;
         let row = EmittedRow {
             source_sequence: None,
@@ -896,6 +926,7 @@ impl<'a> MarketStreamProcessor<'a> {
             self.bids = snap_b;
             self.asks = snap_a;
             self.cur_epoch = Some(g.epoch);
+            self.snapshot_clock_ns = Some(bucket_end_ns(ts_ns));
             let was_valid = self.valid;
             let now_valid = !self.bids.is_empty() || !self.asks.is_empty();
             self.last_l2_ts_ns = Some(ts_ns);
@@ -910,7 +941,6 @@ impl<'a> MarketStreamProcessor<'a> {
                 );
                 self.ensure_opening_handled(recv_ns, ts_ns)?;
                 self.valid = true;
-                self.last_snap_8s_slot = Some(ts_ns.div_euclid(SNAPSHOT_INTERVAL_NS));
                 self.last_snap_recv_ns = Some(recv_ns);
                 self.prev_top_b = tb.clone();
                 self.prev_top_a = ta.clone();
@@ -942,6 +972,10 @@ impl<'a> MarketStreamProcessor<'a> {
                 };
                 if s > 0 {
                     bk.insert(p, s);
+                    ensure!(
+                        bk.len() <= MAX_BOOK_LEVELS_PER_SIDE,
+                        "Bullet v1/l2 book exceeds cap of {MAX_BOOK_LEVELS_PER_SIDE} levels per side"
+                    );
                 } else {
                     bk.remove(&p);
                 }
@@ -1103,7 +1137,8 @@ pub(crate) async fn run_backfill(
     let req_min_us = (cfg.write_start_ns - delay_ns).div_euclid(1_000);
     let l2_min_us = req_min_us - SEED_LOOKBACK_US;
     let l2_max_us = div_ceil_i64(cfg.write_end_ns - delay_ns, 1_000);
-    let tr_min_us = req_min_us;
+    // One bucket earlier: a trade just before the range can still postpone a minute image.
+    let tr_min_us = req_min_us - US_PER_BUCKET;
     let tr_max_us = div_ceil_i64(cfg.write_end_ns - delay_ns, 1_000);
 
     let l2_dates = dates_covering(l2_min_us, l2_max_us)?;
