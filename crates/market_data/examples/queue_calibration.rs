@@ -756,9 +756,21 @@ impl Calibrator {
                     }
                 }
             }
-        } else {
-            self.side_mut(resting_side)
-                .reduce_in_place(&order_update.order_id, order_update.order_qty_after);
+        } else if self
+            .side_mut(resting_side)
+            .reduce_in_place(&order_update.order_id, order_update.order_qty_after)
+            .is_none()
+        {
+            // Crystal can emit a partial fill before a maker's buffered placement,
+            // carrying the positive remainder here and suppressing the later placement.
+            let place = self.next_place;
+            self.next_place += 1;
+            self.side_mut(resting_side).insert(
+                order_update.order_id.clone(),
+                order_update.book_update.price,
+                order_update.order_qty_after,
+                place,
+            );
         }
     }
 
@@ -1603,5 +1615,45 @@ mod tests {
         // without treating it as trade volume that would fill the probe.
         assert!(probe.true_ahead.abs() < 1e-9);
         assert!(!probe.true_filled);
+    }
+
+    #[test]
+    fn crystal_partial_fill_inserts_missing_maker_remainder() {
+        let trade_order = MarketDataUpdate::kuru2_trade_order(
+            "CRYSTAL.MONUSDC",
+            monte_engine::Kuru2TradeOrderUpdate {
+                order_book_update: OrderBookUpdate::new(
+                    BookUpdate::new(NS_PER_SEC, Side::Buy, 100.0, 10.0, 6.0),
+                    "m2",
+                    6.0,
+                ),
+                trade_update: TradeUpdate::new(NS_PER_SEC, Side::Sell, 100.0, 4.0),
+                trade_id: 2,
+                order_id: 2,
+                maker_account_id: 1,
+                taker_account_id: 2,
+                maker_side: Side::Buy,
+                taker_side: Side::Sell,
+                price_raw: 100,
+                price: 100.0,
+                filled_size_raw: 4,
+                filled_size: 4.0,
+                remaining_size_raw: 6,
+                remaining_size: 6.0,
+                notional: 400.0,
+                maker_fee_pps: 0,
+                maker_fee_quote: 0.0,
+            },
+        );
+        let mut cal = Calibrator::new(CalibrationConfig {
+            every_ns: 20 * NS_PER_SEC,
+            levels: 1,
+            holds_sec: vec![10],
+            cadence: UpdateCadence::PerPacket,
+        });
+        cal.on_packet(&snapshot_packet(0, vec![(100.0, vec![("m1", 10.0)])]));
+        cal.on_packet(&MarketDataPacket::new(vec![trade_order]));
+        // The 6.0 remainder of unseen maker "m2" must now be in the book (10 + 6 = 16).
+        assert!((cal.bids.total_at(PriceKey::new(100.0)) - 16.0).abs() < 1e-9);
     }
 }
