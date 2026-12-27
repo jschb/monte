@@ -9708,6 +9708,194 @@ fn bullet_refill_within_one_update_keeps_queue_ahead() {
     );
 }
 
+/// A Bullet trade received at `at`, executed at chain time `venue`.
+fn bullet_trade(
+    sim: &mut OrderBookExchangeSimulator,
+    at: Timestamp,
+    venue: Timestamp,
+    taker_side: Side,
+    price: f64,
+    quantity: f64,
+) {
+    let mut update = MarketDataUpdate::trade_update(
+        sim.instrument().clone(),
+        TradeUpdate::new(at, taker_side, price, quantity),
+    );
+    update.header.venue_timestamp_ns = Some(venue);
+    sim.on_market_data_update(&update);
+}
+
+/// A Bullet delta received at `at`, netting every change up to chain time
+/// `venue`.
+fn bullet_delta(
+    sim: &mut OrderBookExchangeSimulator,
+    at: Timestamp,
+    venue: Timestamp,
+    changes: &[(Side, f64, f64)],
+) {
+    let changes = changes
+        .iter()
+        .map(|&(side, price, quantity)| BookUpdate::new(at, side, price, 0., quantity))
+        .collect();
+    let mut update = MarketDataUpdate::multi_level_book_update(
+        sim.instrument().clone(),
+        MultiLevelBookUpdate::new(at, changes),
+    );
+    update.header.venue_timestamp_ns = Some(venue);
+    sim.on_market_data_update(&update);
+}
+
+/// Bids of 10 at 99 and 100, and asks of 10 at 105 and 106.
+fn bullet_book() -> OrderBookExchangeSimulator {
+    let mut sim = level_simulator("BULLET.BTCUSDCP");
+    let levels = |prices: [f64; 2]| prices.map(|p| FeedBookLevel::aggregate(p, 10.)).to_vec();
+    sim.on_market_data_update(&MarketDataUpdate::book_snapshot(BookSnapshot::new(
+        MS,
+        "BULLET.BTCUSDCP",
+        levels([100., 99.]),
+        levels([105., 106.]),
+    )));
+    sim
+}
+
+/// The quantity ahead of a new bid at `price`, sent at `at`.
+fn bullet_joins_behind(
+    sim: &mut OrderBookExchangeSimulator,
+    at: Timestamp,
+    id: &str,
+    price: f64,
+) -> Option<f64> {
+    sim.submit_order(at, GenericOrder::new(id, Side::Buy, price, 1.))
+        .unwrap();
+    sim.advance_to(at);
+    ahead(sim, id)
+}
+
+#[test]
+fn bullet_new_order_joins_behind_a_refill_the_delta_leaves_out() {
+    // The delta can share the trade's chain time or come after it.
+    for delta_venue in [40 * MS, 90 * MS] {
+        let mut sim = bullet_book();
+        bullet_trade(&mut sim, 50 * MS, 40 * MS, Side::Sell, 100., 10.);
+        assert_eq!(
+            bullet_joins_behind(&mut sim, 60 * MS, "before", 100.),
+            Some(0.)
+        );
+        // Another maker refills 10, so 100 has no net change.
+        bullet_delta(&mut sim, 100 * MS, delta_venue, &[(Side::Sell, 106., 6.)]);
+        assert_eq!(ahead(&sim, "before"), Some(0.));
+        assert_eq!(
+            bullet_joins_behind(&mut sim, 150 * MS, "after", 100.),
+            Some(10.)
+        );
+        sim.poll_events();
+
+        bullet_trade(&mut sim, 200 * MS, 190 * MS, Side::Sell, 100., 2.);
+        assert_eq!(
+            filled_quantities(&sim.poll_events()),
+            vec![("before".into(), 1.)]
+        );
+    }
+}
+
+#[test]
+fn bullet_trade_through_restores_better_levels_the_delta_leaves_out() {
+    let mut sim = bullet_book();
+    bullet_trade(&mut sim, 50 * MS, 40 * MS, Side::Sell, 99., 4.);
+    bullet_delta(&mut sim, 100 * MS, 90 * MS, &[(Side::Sell, 106., 6.)]);
+    assert_eq!(
+        bullet_joins_behind(&mut sim, 150 * MS, "best", 100.),
+        Some(10.)
+    );
+    assert_eq!(
+        bullet_joins_behind(&mut sim, 150 * MS, "next", 99.),
+        Some(10.)
+    );
+}
+
+#[test]
+fn bullet_post_only_order_is_rejected_by_a_refill_the_delta_leaves_out() {
+    let mut sim = bullet_book();
+    bullet_trade(&mut sim, 50 * MS, 40 * MS, Side::Buy, 105., 10.);
+    bullet_delta(&mut sim, 100 * MS, 90 * MS, &[(Side::Buy, 99., 6.)]);
+    sim.submit(SubmitOrderRequest {
+        timestamp: 150 * MS,
+        post_only: true,
+        price: 105.,
+        ..submit_request("bid", "BULLET.BTCUSDCP", Side::Buy)
+    })
+    .unwrap();
+    bullet_delta(&mut sim, 1_200 * MS, 1_190 * MS, &[(Side::Buy, 99., 7.)]);
+    assert!(sim.live_order(&InternalOrderId::from("bid")).is_none());
+    assert!(sim.fill_log().is_empty());
+    assert!(matches!(
+        sim.poll_order_events().as_slice(),
+        [OrderEvent::Rejected { .. }]
+    ));
+}
+
+#[test]
+fn bullet_delta_from_before_a_trade_keeps_the_trade_deducted() {
+    // One stale delta leaves 100 out. The other names it, with 2 more that
+    // joined before the trade.
+    for (stale, left) in [((Side::Sell, 106., 6.), 4.), ((Side::Buy, 100., 12.), 6.)] {
+        let mut sim = bullet_book();
+        bullet_trade(&mut sim, 50 * MS, 40 * MS, Side::Sell, 100., 6.);
+        bullet_delta(&mut sim, 55 * MS, 39 * MS, &[stale]);
+        assert_eq!(
+            bullet_joins_behind(&mut sim, 60 * MS, "bid", 100.),
+            Some(left)
+        );
+    }
+}
+
+#[test]
+fn bullet_delta_between_two_trades_restores_only_the_first() {
+    let mut sim = bullet_book();
+    bullet_trade(&mut sim, 50 * MS, 40 * MS, Side::Sell, 100., 3.);
+    bullet_trade(&mut sim, 90 * MS, 80 * MS, Side::Sell, 100., 2.);
+    bullet_delta(&mut sim, 100 * MS, 70 * MS, &[(Side::Sell, 106., 6.)]);
+    assert_eq!(
+        bullet_joins_behind(&mut sim, 110 * MS, "bid", 100.),
+        Some(8.)
+    );
+}
+
+#[test]
+fn bullet_cases_sharing_a_book_restore_a_refill_alike() {
+    use monte_engine::MarketDataPacket;
+    let mut cases = [bullet_book(), bullet_book()];
+    let timed = |mut update: MarketDataUpdate, venue| {
+        update.header.venue_timestamp_ns = Some(venue);
+        MarketDataPacket::single(update)
+    };
+    let image = MarketDataPacket::book_snapshot(BookSnapshot::new(
+        2 * MS,
+        "BULLET.BTCUSDCP",
+        vec![FeedBookLevel::aggregate(100., 10.)],
+        vec![FeedBookLevel::aggregate(105., 10.)],
+    ));
+    let trade = MarketDataUpdate::trade_update(
+        "BULLET.BTCUSDCP",
+        TradeUpdate::new(50 * MS, Side::Sell, 100., 10.),
+    );
+    let delta = MarketDataUpdate::multi_level_book_update(
+        "BULLET.BTCUSDCP",
+        MultiLevelBookUpdate::new(
+            100 * MS,
+            vec![BookUpdate::new(100 * MS, Side::Sell, 105., 10., 6.)],
+        ),
+    );
+    for packet in [image, timed(trade, 40 * MS), timed(delta, 90 * MS)] {
+        let [a, b] = &mut cases;
+        OrderBookExchangeSimulator::replay_level_batch(&mut [a, b], &packet);
+    }
+    assert!(cases[0].shares_depth_with(&cases[1]));
+    for sim in &mut cases {
+        assert_eq!(bullet_joins_behind(sim, 150 * MS, "bid", 100.), Some(10.));
+    }
+}
+
 #[test]
 fn bullet_feed_gap_does_not_create_fill() {
     let mut sim = bid_behind_five("BULLET.BTCUSDCP");

@@ -63,6 +63,7 @@ impl QueueModel {
                     SourceExchange::Atlas => Matching::Sequence,
                     SourceExchange::Upbit => Matching::SnapshotInterval,
                     SourceExchange::Hyperliquid if book_lead_ns > 0 => Matching::Exact,
+                    SourceExchange::Bullet => Matching::NetChanges,
                     _ => Matching::ReceiveTime,
                 },
                 is_kraken_futures: false,
@@ -226,14 +227,21 @@ pub(super) enum Matching {
     Exact,
     Sequence,
     SnapshotInterval,
+    /// Each book message nets every change up to its venue time and leaves out
+    /// a level that ended where it began. One at or after a trade's venue time
+    /// includes the trade, whether or not it names the level. An earlier one
+    /// does not, even if it arrives later.
+    NetChanges,
 }
 
 impl Matching {
     pub(super) fn batch(self, update: &monte_engine::MarketDataUpdate) -> Option<u64> {
         match self {
             Self::ReceiveTime => None,
-            Self::Exact if update.as_book_snapshot().is_some() => None,
-            Self::Exact | Self::SnapshotInterval => update.header.venue_timestamp_ns,
+            Self::Exact | Self::NetChanges if update.as_book_snapshot().is_some() => None,
+            Self::Exact | Self::SnapshotInterval | Self::NetChanges => {
+                update.header.venue_timestamp_ns
+            }
             Self::Sequence => update.header.source_sequence,
         }
     }
@@ -804,6 +812,11 @@ impl LevelBook {
         // edge past which a level is out of view.
         self.feed.images = false;
         self.expire(timestamp);
+        // Before the changes, which can name a level whose trades are newer.
+        let nets_until = batch.filter(|_| self.feed.matching == Matching::NetChanges);
+        if let Some(at) = nets_until {
+            self.traded.retain(|_, traded| traded.retain_after(at));
+        }
         for change in changes {
             let price = self.feed.matching_price(change.price);
             let key = LevelKey::new(change.side, price);
@@ -822,7 +835,8 @@ impl LevelBook {
                     && batch.is_some_and(|at| {
                         let before = self.quantities.get(&key).copied().unwrap_or_default();
                         traded.reconcile(at, before, change.qty_after)
-                    });
+                    })
+                    || nets_until.is_some() && traded.is_timed();
                 if !pending {
                     self.traded.remove(&key);
                 }
@@ -978,6 +992,7 @@ impl LevelBook {
         batch: Option<Timestamp>,
     ) {
         let mut inserted_traded = false;
+        let better_batch = batch.filter(|_| self.feed.matching == Matching::NetChanges);
         let may_have_better = match resting_side {
             Side::Buy => self.best_bid_bound.is_some_and(|b| b > price),
             Side::Sell => self.best_ask_bound.is_some_and(|a| a < price),
@@ -992,7 +1007,7 @@ impl LevelBook {
                 self.traded
                     .entry(key)
                     .or_default()
-                    .add(timestamp, None, f64::INFINITY);
+                    .add(timestamp, better_batch, f64::INFINITY);
                 inserted_traded = true;
                 found_better = true;
             }
