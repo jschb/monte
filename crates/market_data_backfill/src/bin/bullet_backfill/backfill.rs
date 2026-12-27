@@ -75,7 +75,7 @@ pub(crate) struct BackfillSummary {
     pub holes: usize,
     pub hole_total_ns: i64,
     pub trailing_holes: usize,
-    pub missing_hours: usize,
+    pub missing_l2_dates: Vec<NaiveDate>,
     pub hourly_snapshots_checked: usize,
     pub hourly_snapshot_mismatches: usize,
     pub hourly_snapshot_top100_mismatches: usize,
@@ -462,7 +462,9 @@ impl<'a> StreamingSegmentWriter<'a> {
     }
 
     fn write_row_direct(&mut self, row: EmittedRow) -> Result<()> {
-        let seg_start = row.recv_ns.div_euclid(self.seg_ns) * self.seg_ns;
+        let bucket_start = row.recv_ns.div_euclid(self.seg_ns) * self.seg_ns;
+        let seg_start = bucket_start.max(self.write_start_ns);
+        let seg_end = (bucket_start + self.seg_ns).min(self.write_end_ns);
         if self
             .active
             .as_ref()
@@ -471,7 +473,6 @@ impl<'a> StreamingSegmentWriter<'a> {
             self.close_active()?;
         }
         if self.active.is_none() {
-            let seg_end = seg_start + self.seg_ns;
             let final_path = segment_path(&self.root, &self.pair, seg_start, seg_end);
             if final_path.exists() && !self.overwrite {
                 bail!(
@@ -508,7 +509,14 @@ impl<'a> StreamingSegmentWriter<'a> {
         Ok(())
     }
 
-    fn finish(mut self) -> Result<(usize, usize, usize, usize, bool)> {
+    fn finish(mut self, flush_deferred: bool) -> Result<(usize, usize, usize, usize, bool)> {
+        if flush_deferred && !self.has_real_row && !self.deferred_until_real.is_empty() {
+            let buffered = std::mem::take(&mut self.deferred_until_real);
+            for b in buffered {
+                self.write_row_direct(b)?;
+            }
+            self.has_real_row = true;
+        }
         self.close_active()?;
         Ok((
             self.segments_written,
@@ -596,6 +604,19 @@ impl<'a> MarketStreamProcessor<'a> {
         }
     }
 
+    fn set_day_trades(&mut self, trades: Vec<BulletTradeRow>) {
+        // Flush any remaining trades from the previous day first is handled by caller
+        // before loading the next day's trades.
+        self.trades = trades;
+        self.trade_idx = 0;
+    }
+
+    fn flush_remaining_day_trades(&mut self) -> Result<()> {
+        self.flush_bucket()?;
+        let max_recv = self.write_end_ns.saturating_sub(1);
+        self.emit_trades_up_to(max_recv)
+    }
+
     fn emit_trades_up_to(&mut self, max_recv_ns: i64) -> Result<()> {
         while self.trade_idx < self.trades.len() {
             let tr = &self.trades[self.trade_idx];
@@ -669,11 +690,9 @@ impl<'a> MarketStreamProcessor<'a> {
         }
         self.opening_handled = true;
         if self.valid {
-            // Emit deterministic UTC-minute image if write_start_ns is on a minute boundary
-            // and we haven't already emitted one at write_start_ns.
-            if self.write_start_ns.rem_euclid(QUIET_IMAGE_INTERVAL_NS) == 0
-                && self.last_snap_recv_ns != Some(self.write_start_ns)
-            {
+            // Always emit a complete opening snapshot at write_start_ns (whether on a whole
+            // minute or mid-minute) so replay never begins with L2Update rows without a book.
+            if self.last_snap_recv_ns != Some(self.write_start_ns) {
                 let row = EmittedRow {
                     source_sequence: None,
                     event_ts_ns: None,
@@ -822,11 +841,22 @@ impl<'a> MarketStreamProcessor<'a> {
                 }
             } else if self.valid {
                 // Normal hourly snapshot: compare with rebuilt book before replacing!
-                self.hourly_snapshots_checked += 1;
-                if snap_b != self.bids || snap_a != self.asks {
-                    self.hourly_snapshot_mismatches += 1;
-                    if top_100(&snap_b, &snap_a) != top_100(&self.bids, &self.asks) {
-                        self.hourly_snapshot_top100_mismatches += 1;
+                let differs = snap_b != self.bids || snap_a != self.asks;
+                let silence_ns = self
+                    .last_l2_ts_ns
+                    .map_or(0, |prev| ts_ns.saturating_sub(prev));
+                if differs && silence_ns > TRAILING_HOLE_THRESHOLD_NS {
+                    // Hourly snapshot after >30 s of silence that differs from the rebuilt book
+                    // indicates missed updates during that silent stretch -> treat as a hole.
+                    let hole_start_ns = self.last_l2_ts_ns.unwrap_or(self.write_start_ns);
+                    self.emit_hole_invalidation(hole_start_ns, ts_ns)?;
+                } else {
+                    self.hourly_snapshots_checked += 1;
+                    if differs {
+                        self.hourly_snapshot_mismatches += 1;
+                        if top_100(&snap_b, &snap_a) != top_100(&self.bids, &self.asks) {
+                            self.hourly_snapshot_top100_mismatches += 1;
+                        }
                     }
                 }
             }
@@ -894,9 +924,38 @@ impl<'a> MarketStreamProcessor<'a> {
         Ok(())
     }
 
+    fn on_missing_l2_day(&mut self, date: NaiveDate) -> Result<()> {
+        self.flush_bucket()?;
+        let day_start_ns = date
+            .and_hms_opt(0, 0, 0)
+            .expect("midnight")
+            .and_utc()
+            .timestamp_nanos_opt()
+            .context("missing day start overflows i64")?;
+        let day_end_ns = (date + ChronoDuration::days(1))
+            .and_hms_opt(0, 0, 0)
+            .expect("next midnight")
+            .and_utc()
+            .timestamp_nanos_opt()
+            .context("missing day end overflows i64")?;
+        if self.valid {
+            let hole_start_ns = self.last_l2_ts_ns.unwrap_or(day_start_ns);
+            self.emit_hole_invalidation(hole_start_ns, day_end_ns)?;
+        } else {
+            let clamped_start = day_start_ns.max(self.write_start_ns);
+            let clamped_end = day_end_ns.min(self.write_end_ns);
+            if clamped_end > clamped_start {
+                self.holes += 1;
+                self.hole_total_ns += clamped_end - clamped_start;
+            }
+        }
+        Ok(())
+    }
+
     fn finish(
         mut self,
         lookahead: Option<L2RowMeta>,
+        archive_had_data: bool,
     ) -> Result<(
         usize,
         usize,
@@ -949,7 +1008,8 @@ impl<'a> MarketStreamProcessor<'a> {
         self.ensure_opening_handled(self.write_end_ns, self.write_end_ns)?;
         self.emit_quiet_images(self.write_end_ns)?;
         self.emit_trades_up_to(self.write_end_ns.saturating_sub(1))?;
-        let (segs, snaps, l2s, trs, wrote_any) = self.writer.finish()?;
+        let flush_deferred = archive_had_data && self.holes > 0;
+        let (segs, snaps, l2s, trs, wrote_any) = self.writer.finish(flush_deferred)?;
         Ok((
             segs,
             snaps,
@@ -966,6 +1026,12 @@ impl<'a> MarketStreamProcessor<'a> {
     }
 }
 
+fn div_ceil_i64(a: i64, b: i64) -> i64 {
+    let q = a.div_euclid(b);
+    let r = a.rem_euclid(b);
+    if r == 0 { q } else { q + 1 }
+}
+
 pub(crate) async fn run_backfill(
     client: &mut BulletArchiveClient,
     cfg: &BackfillConfig,
@@ -980,15 +1046,21 @@ pub(crate) async fn run_backfill(
     let delay_ns = i64::try_from(cfg.synthetic_delay_ms)
         .context("synthetic_delay_ms overflows i64")?
         .saturating_mul(NS_PER_MS);
-    let delay_us = delay_ns.div_euclid(1_000);
 
     // Source exchange timestamps needed to cover receive times in [write_start_ns, write_end_ns).
-    let l2_min_us = cfg.write_start_ns.div_euclid(1_000) - delay_us - SEED_LOOKBACK_US;
-    let l2_max_us = cfg.write_end_ns.div_euclid(1_000) - delay_us;
-    let tr_min_us = cfg.write_start_ns.div_euclid(1_000) - delay_us;
-    let tr_max_us = cfg.write_end_ns.div_euclid(1_000) - delay_us;
+    // Round exclusive upper bounds UP so sub-microsecond write_end_ns never drops a boundary row;
+    // the exact receive-time filter in StreamingSegmentWriter enforces recv_ns < write_end_ns.
+    let req_min_us = (cfg.write_start_ns - delay_ns).div_euclid(1_000);
+    let l2_min_us = req_min_us - SEED_LOOKBACK_US;
+    let l2_max_us = div_ceil_i64(cfg.write_end_ns - delay_ns, 1_000);
+    let tr_min_us = req_min_us;
+    let tr_max_us = div_ceil_i64(cfg.write_end_ns - delay_ns, 1_000);
 
     let l2_dates = dates_covering(l2_min_us, l2_max_us)?;
+    let requested_dates = dates_covering(
+        cfg.write_start_ns.div_euclid(1_000),
+        div_ceil_i64(cfg.write_end_ns, 1_000),
+    )?;
     let trade_dates = dates_covering(tr_min_us, tr_max_us)?;
     let schema =
         Schema::parse_str(BULLET_AVRO_SCHEMA).context("failed parsing bullet_market_event.avsc")?;
@@ -1000,54 +1072,91 @@ pub(crate) async fn run_backfill(
             .with_context(|| format!("unknown Bullet archive symbol {sym:?} in v1/markets.json"))?;
         let def = market_definition_from_archive(archive_market)?;
 
-        // Fetch daily Parquet paths and verify trades exist whenever l2 exists.
-        let mut l2_paths: Vec<(NaiveDate, PathBuf)> = Vec::new();
+        // Fetch daily v1/l2 paths across l2_dates.
+        let mut day_l2: Vec<(NaiveDate, Option<PathBuf>)> = Vec::with_capacity(l2_dates.len());
+        let mut any_l2_exists = false;
         for &date in &l2_dates {
-            if let Some(p) = client.fetch_daily_parquet("l2", sym, date).await? {
-                l2_paths.push((date, p));
+            let p = client.fetch_daily_parquet("l2", sym, date).await?;
+            if p.is_some() {
+                any_l2_exists = true;
             }
+            day_l2.push((date, p));
         }
-        let mut trades = Vec::new();
-        for &date in &trade_dates {
-            let l2_exists_for_day = l2_paths.iter().any(|(d, _)| *d == date);
-            match client.fetch_daily_parquet("trades", sym, date).await? {
-                Some(p) => {
-                    let mut part = read_trades_parquet(&p, sym, tr_min_us, tr_max_us)?;
-                    trades.append(&mut part);
-                }
-                None if l2_exists_for_day => {
-                    if !manifest.has_date("trades", date) {
-                        bail!(
-                            "Bullet trades for {sym} on {date} are not published yet in v1/manifest.json (v1/l2 exists)"
-                        );
-                    } else {
-                        bail!(
-                            "Bullet trades file for {sym} on {date} is missing (404) despite being listed in v1/manifest.json (v1/l2 exists)"
-                        );
-                    }
-                }
-                None => {}
-            }
-        }
-        trades.sort_by_key(|t| t.ts_us);
 
+        // Process one UTC day at a time so trades are never retained across multiple days.
         let writer = StreamingSegmentWriter::new(&schema, cfg, &def)?;
         let mut proc = MarketStreamProcessor::new(
             writer,
-            trades,
+            Vec::new(),
             cfg.write_start_ns,
             cfg.write_end_ns,
             delay_ns,
         );
+        let mut seen_any_l2 = false;
+        let mut seen_any_trades = false;
+        let mut last_present_l2: Option<PathBuf> = None;
 
-        for (_, l2_path) in &l2_paths {
-            stream_l2_groups(l2_path, l2_min_us, l2_max_us, |g| proc.on_group(g))?;
+        let last_day_idx = day_l2.len().saturating_sub(1);
+        for (idx, (date, l2_opt)) in day_l2.iter().enumerate() {
+            let is_requested_day = requested_dates.contains(date);
+            let is_trade_day = trade_dates.contains(date);
+            let l2_exists = l2_opt.is_some();
+
+            // Load only this day's trades (if this day overlaps the requested trade range).
+            if is_trade_day {
+                match client.fetch_daily_parquet("trades", sym, *date).await? {
+                    Some(tr_path) => {
+                        let day_trades = read_trades_parquet(&tr_path, sym, tr_min_us, tr_max_us)?;
+                        if !day_trades.is_empty() {
+                            seen_any_trades = true;
+                        }
+                        proc.set_day_trades(day_trades);
+                    }
+                    None if l2_exists && is_requested_day => {
+                        if !manifest.has_date("trades", *date) {
+                            bail!(
+                                "Bullet trades for {sym} on {date} are not published yet in v1/manifest.json (v1/l2 exists)"
+                            );
+                        } else {
+                            bail!(
+                                "Bullet trades file for {sym} on {date} is missing (404) despite being listed in v1/manifest.json (v1/l2 exists)"
+                            );
+                        }
+                    }
+                    None => {
+                        proc.set_day_trades(Vec::new());
+                    }
+                }
+            }
+
+            if let Some(l2_path) = l2_opt {
+                seen_any_l2 = true;
+                last_present_l2 = Some(l2_path.clone());
+                stream_l2_groups(l2_path, l2_min_us, l2_max_us, |g| proc.on_group(g))?;
+            } else if is_requested_day && any_l2_exists {
+                // Missing v1/l2 day inside a requested range where the market has archive data:
+                // mark as a hole (if after first listing) and list in summary, never carrying
+                // the previous book across it.
+                if seen_any_l2 {
+                    proc.on_missing_l2_day(*date)?;
+                }
+                if !summary.missing_l2_dates.contains(date) {
+                    summary.missing_l2_dates.push(*date);
+                }
+            }
+
+            // Flush this day's remaining trades before loading the next day's trades;
+            // on the final day, proc.finish(lookahead) flushes trades after lookahead
+            // hole invalidation and quiet images so receive order stays strictly monotonic.
+            if is_trade_day && idx < last_day_idx {
+                proc.flush_remaining_day_trades()?;
+            }
         }
 
         // Look ahead to the next v1/l2 row at or after l2_max_us (including the next UTC day)
         // so ranges ending inside an archive hole still invalidate the book at the hole start.
         let mut lookahead: Option<L2RowMeta> = None;
-        if let Some((_, last_path)) = l2_paths.last() {
+        if let Some(last_path) = &last_present_l2 {
             lookahead = find_first_l2_meta_at_or_after(last_path, l2_max_us)?;
         }
         if lookahead.is_none() {
@@ -1059,6 +1168,7 @@ pub(crate) async fn run_backfill(
             }
         }
 
+        let archive_had_data = seen_any_l2 || seen_any_trades || lookahead.is_some();
         let (
             segs,
             snaps,
@@ -1071,7 +1181,7 @@ pub(crate) async fn run_backfill(
             checked,
             mismatches,
             top100_mismatches,
-        ) = proc.finish(lookahead)?;
+        ) = proc.finish(lookahead, archive_had_data)?;
 
         summary.segments_written += segs;
         summary.snapshots_written += snaps;

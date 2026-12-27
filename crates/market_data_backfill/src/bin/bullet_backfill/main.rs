@@ -33,7 +33,31 @@ struct RecordedInstrument {
 
 #[derive(Deserialize)]
 struct RecordedInstrumentsFile {
-    instruments: Vec<RecordedInstrument>,
+    instruments: Vec<serde_json::Value>,
+}
+
+/// Match `monte_market_data::recorded_instruments::load_recorded`: allow an optional
+/// string `"comment"` on each entry, reject non-string comments and unknown fields.
+pub(crate) fn parse_recorded_instruments(raw: &str) -> Result<Vec<String>> {
+    let parsed: RecordedInstrumentsFile = serde_json::from_str(raw)?;
+    ensure!(
+        !parsed.instruments.is_empty(),
+        "MARKET_DATA_RECORDED_INSTRUMENTS must list at least one Bullet symbol"
+    );
+    let mut symbols = Vec::with_capacity(parsed.instruments.len());
+    for mut entry in parsed.instruments {
+        if let Some(obj) = entry.as_object_mut() {
+            if let Some(comment) = obj.remove("comment") {
+                ensure!(
+                    comment.is_string(),
+                    "instrument entry `comment` must be a string"
+                );
+            }
+        }
+        let inst: RecordedInstrument = serde_json::from_value(entry)?;
+        symbols.push(inst.symbol);
+    }
+    Ok(symbols)
 }
 
 fn env_non_empty(name: &str) -> Option<String> {
@@ -78,12 +102,8 @@ async fn main() -> Result<()> {
         .context("MARKET_DATA_RECORDED_INSTRUMENTS must be set")?;
     let raw = fs::read_to_string(&instruments_path)
         .with_context(|| format!("failed reading {instruments_path}"))?;
-    let parsed: RecordedInstrumentsFile =
-        serde_json::from_str(&raw).with_context(|| format!("failed parsing {instruments_path}"))?;
-    ensure!(
-        !parsed.instruments.is_empty(),
-        "MARKET_DATA_RECORDED_INSTRUMENTS must list at least one Bullet symbol"
-    );
+    let symbols = parse_recorded_instruments(&raw)
+        .with_context(|| format!("failed parsing {instruments_path}"))?;
 
     let write_start_ns = parse_required_i64_env("WRITE_START_NS")?;
     let write_end_ns = parse_required_i64_env("WRITE_END_NS")?;
@@ -119,7 +139,6 @@ async fn main() -> Result<()> {
 
     let origin = BulletArchiveOrigin::from_url(&archive_url, cache_dir)?;
     let mut client = BulletArchiveClient::new(origin)?;
-    let symbols: Vec<String> = parsed.instruments.into_iter().map(|i| i.symbol).collect();
 
     let cfg = BackfillConfig {
         market_data_root,
@@ -133,8 +152,18 @@ async fn main() -> Result<()> {
     };
 
     let summary = run_backfill(&mut client, &cfg).await?;
+    let missing_dates = if summary.missing_l2_dates.is_empty() {
+        "none".to_owned()
+    } else {
+        summary
+            .missing_l2_dates
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join(",")
+    };
     eprintln!(
-        "bullet_backfill complete: markets={} segments={} snapshots={} l2_updates={} trades={} holes={} hole_seconds={:.1} trailing_holes={} hourly_snaps_checked={} hourly_snap_mismatches={} hourly_snap_top100_mismatches={}",
+        "bullet_backfill complete: markets={} segments={} snapshots={} l2_updates={} trades={} holes={} hole_seconds={:.1} trailing_holes={} missing_l2_dates={} hourly_snaps_checked={} hourly_snap_mismatches={} hourly_snap_top100_mismatches={}",
         summary.markets_written,
         summary.segments_written,
         summary.snapshots_written,
@@ -143,6 +172,7 @@ async fn main() -> Result<()> {
         summary.holes,
         summary.hole_total_ns as f64 / 1e9,
         summary.trailing_holes,
+        missing_dates,
         summary.hourly_snapshots_checked,
         summary.hourly_snapshot_mismatches,
         summary.hourly_snapshot_top100_mismatches,

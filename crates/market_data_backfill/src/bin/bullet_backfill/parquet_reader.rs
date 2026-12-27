@@ -12,6 +12,11 @@ use std::path::Path;
 
 /// Scale factor for Bullet's `Decimal(38, 9)` prices and sizes.
 pub(crate) const DECIMAL_SCALE: f64 = 1e9;
+/// Safety caps against crafted/corrupt compressed Parquet files.
+pub(crate) const MAX_LEVELS_PER_GROUP: usize = 200_000;
+pub(crate) const MAX_EPOCH_LEN: usize = 256;
+pub(crate) const MAX_TRADE_ID_LEN: usize = 128;
+pub(crate) const MAX_TRADES_PER_DAY: usize = 5_000_000;
 
 #[derive(Clone, Debug)]
 pub(crate) struct L2Group {
@@ -149,6 +154,11 @@ pub(crate) fn stream_l2_groups(
                 continue;
             }
             let epoch = str_from_field(field_by_name(&row, "epoch")?, "epoch")?;
+            ensure!(
+                epoch.len() <= MAX_EPOCH_LEN,
+                "Bullet v1/l2 epoch length {} exceeds cap {MAX_EPOCH_LEN}",
+                epoch.len()
+            );
             let sequence = u64_from_field(field_by_name(&row, "sequence")?, "sequence")?;
             let et = str_from_field(field_by_name(&row, "event_type")?, "event_type")?;
             let is_snapshot = match et {
@@ -174,11 +184,12 @@ pub(crate) fn stream_l2_groups(
                     && g.epoch == epoch
             });
             if same {
-                current.as_mut().expect("non-empty").levels.push((
-                    is_bid,
-                    price_scaled,
-                    size_scaled,
-                ));
+                let g = current.as_mut().expect("non-empty");
+                ensure!(
+                    g.levels.len() < MAX_LEVELS_PER_GROUP,
+                    "Bullet v1/l2 group exceeds cap of {MAX_LEVELS_PER_GROUP} levels"
+                );
+                g.levels.push((is_bid, price_scaled, size_scaled));
             } else {
                 if let Some(prev) = current.replace(L2Group {
                     ts_us,
@@ -228,7 +239,13 @@ pub(crate) fn find_first_l2_meta_at_or_after(
             if ts_us < min_us {
                 continue;
             }
-            let epoch = str_from_field(field_by_name(&row, "epoch")?, "epoch")?.to_owned();
+            let epoch = str_from_field(field_by_name(&row, "epoch")?, "epoch")?;
+            ensure!(
+                epoch.len() <= MAX_EPOCH_LEN,
+                "Bullet v1/l2 epoch length {} exceeds cap {MAX_EPOCH_LEN}",
+                epoch.len()
+            );
+            let epoch = epoch.to_owned();
             let et = str_from_field(field_by_name(&row, "event_type")?, "event_type")?;
             let is_snapshot = match et {
                 "snapshot" => true,
@@ -284,6 +301,15 @@ pub(crate) fn read_trades_parquet(
                 Field::Long(v) => v.to_string(),
                 other => bail!("unexpected trade_id type {other:?}"),
             };
+            ensure!(
+                trade_id.len() <= MAX_TRADE_ID_LEN,
+                "Bullet v1/trades trade_id length {} exceeds cap {MAX_TRADE_ID_LEN}",
+                trade_id.len()
+            );
+            ensure!(
+                rows.len() < MAX_TRADES_PER_DAY,
+                "Bullet v1/trades row count exceeds per-day cap {MAX_TRADES_PER_DAY}"
+            );
             let is_sell_aggressor =
                 bool_from_field(field_by_name(&row, "is_buyer_maker")?, "is_buyer_maker")?;
             let price =

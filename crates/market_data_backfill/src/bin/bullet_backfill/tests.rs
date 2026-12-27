@@ -388,6 +388,8 @@ async fn mid_hour_snapshot_and_hourly_comparison_mark_holes_and_keep_trades() {
             103.0,
             4.0,
         ),
+        // 00:59:50 delta (<30s before 01:00:00, so the 01:00:00 diff is a normal hourly mismatch)
+        (h1 - 10 * US_PER_SEC, "ep1", 19, "delta", "bid", 102.0, 4.0),
         // 01:00:00.050 normal hourly snapshot (<=1s after hour) with a deliberate mismatch (bid 102=5 instead of 4)
         (h1 + 50_000, "ep1", 20, "snapshot", "bid", 102.0, 5.0),
         (h1 + 50_000, "ep1", 20, "snapshot", "ask", 103.0, 4.0),
@@ -1002,6 +1004,465 @@ async fn two_ranges_split_inside_hole_replay_same_as_single_range() {
         t_single.iter().filter(|s| s.starts_with("TRADE@")).count(),
         4
     );
+
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn clamped_partial_segments_and_mid_minute_start_replay_identically() {
+    let dir = temp_dir("clamped_partial_segments");
+    let archive = dir.join("archive");
+    write_markets_and_manifest(&archive, &["2026-12-20"], &["2026-12-20"]);
+
+    let t0 = DAY_BASE_US + 12 * US_PER_HOUR; // 12:00:00
+    let t_mid = t0 + 420 * US_PER_SEC; // 12:07:00
+    let t_end = t0 + 900 * US_PER_SEC; // 12:15:00
+    write_l2_parquet(
+        &archive.join("v1/l2/symbol=BTC-USD/date=2026-12-20.parquet"),
+        &[
+            (t0, "ep1", 1, "snapshot", "bid", 100.0, 2.0),
+            (t0, "ep1", 1, "snapshot", "ask", 101.0, 2.0),
+            (t0 + 20 * US_PER_SEC, "ep1", 2, "delta", "bid", 100.0, 3.0),
+            (t0 + 45 * US_PER_SEC, "ep1", 3, "delta", "ask", 101.0, 4.0),
+            (t_mid + 5 * US_PER_SEC, "ep1", 4, "delta", "bid", 100.0, 5.0),
+            (t_end - 5 * US_PER_SEC, "ep1", 5, "delta", "ask", 101.0, 6.0),
+        ],
+    );
+    write_trades_parquet(
+        &archive.join("v1/trades/symbol=BTC-USD/date=2026-12-20.parquet"),
+        &[
+            (t0 + 100 * US_PER_SEC, 1, "BTC-USD", 100.5, 0.1, true),
+            (t_mid + 10 * US_PER_SEC, 2, "BTC-USD", 100.5, 0.2, false),
+        ],
+    );
+
+    let mut client = BulletArchiveClient::new(BulletArchiveOrigin::LocalDir(archive)).unwrap();
+    let out_split = dir.join("split");
+    let out_whole = dir.join("whole");
+
+    // 12:00-12:07 and 12:07-12:15 with 900s segments must clamp filenames and not collide.
+    run_backfill(
+        &mut client,
+        &BackfillConfig {
+            market_data_root: out_split.clone(),
+            symbols: vec!["BTC-USD".to_owned()],
+            write_start_ns: t0 * 1_000,
+            write_end_ns: t_mid * 1_000,
+            segment_duration: Duration::from_secs(900),
+            codec: Codec::Null,
+            synthetic_delay_ms: 100,
+            overwrite: false,
+        },
+    )
+    .await
+    .unwrap();
+    run_backfill(
+        &mut client,
+        &BackfillConfig {
+            market_data_root: out_split.clone(),
+            symbols: vec!["BTC-USD".to_owned()],
+            write_start_ns: t_mid * 1_000,
+            write_end_ns: t_end * 1_000,
+            segment_duration: Duration::from_secs(900),
+            codec: Codec::Null,
+            synthetic_delay_ms: 100,
+            overwrite: false,
+        },
+    )
+    .await
+    .unwrap();
+    run_backfill(
+        &mut client,
+        &BackfillConfig {
+            market_data_root: out_whole.clone(),
+            symbols: vec!["BTC-USD".to_owned()],
+            write_start_ns: t0 * 1_000,
+            write_end_ns: t_end * 1_000,
+            segment_duration: Duration::from_secs(900),
+            codec: Codec::Null,
+            synthetic_delay_ms: 100,
+            overwrite: false,
+        },
+    )
+    .await
+    .unwrap();
+
+    let seg_dir = out_split.join("bullet/perp/events/BTC-USD/2026/12/20");
+    assert!(seg_dir.join(format!("{}_{}.avro", t0 * 1_000, t_mid * 1_000)).exists());
+    assert!(seg_dir.join(format!("{}_{}.avro", t_mid * 1_000, t_end * 1_000)).exists());
+
+    let inst = InstrumentId::from("BULLET.BTCUSDCP");
+    let p_split = HistoricalMarketDataReader::new(Some(out_split))
+        .unwrap()
+        .load_packets(&inst, (t0 * 1_000) as u64, (t_end * 1_000) as u64)
+        .unwrap();
+    let p_whole = HistoricalMarketDataReader::new(Some(out_whole))
+        .unwrap()
+        .load_packets(&inst, (t0 * 1_000) as u64, (t_end * 1_000) as u64)
+        .unwrap();
+    assert_eq!(p_split, p_whole);
+
+    // Mid-minute start (12:00:30) must begin with a full opening snapshot before any L2Update.
+    let out_mid = dir.join("mid_min");
+    let mid_start = t0 + 30 * US_PER_SEC;
+    run_backfill(
+        &mut client,
+        &BackfillConfig {
+            market_data_root: out_mid.clone(),
+            symbols: vec!["BTC-USD".to_owned()],
+            write_start_ns: mid_start * 1_000,
+            write_end_ns: (t0 + 60 * US_PER_SEC) * 1_000,
+            segment_duration: Duration::from_secs(900),
+            codec: Codec::Null,
+            synthetic_delay_ms: 100,
+            overwrite: false,
+        },
+    )
+    .await
+    .unwrap();
+    let p_mid = HistoricalMarketDataReader::new(Some(out_mid))
+        .unwrap()
+        .load_packets(
+            &inst,
+            (mid_start * 1_000) as u64,
+            ((t0 + 60 * US_PER_SEC) * 1_000) as u64,
+        )
+        .unwrap();
+    let first_upd = p_mid[0].updates().first().expect("first update");
+    let first_snap = first_upd
+        .as_book_snapshot()
+        .expect("mid-minute start must begin with a full snapshot");
+    assert!(!first_snap.bids.is_empty() && !first_snap.asks.is_empty());
+    assert_eq!(first_upd.timestamp(), (mid_start * 1_000) as u64);
+
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn invalidation_only_range_preserves_hole_marker_and_empty_archive_writes_nothing() {
+    let dir = temp_dir("invalidation_only_and_empty");
+    let archive = dir.join("archive");
+    write_markets_and_manifest(&archive, &["2026-12-20"], &["2026-12-20"]);
+
+    let h0 = DAY_BASE_US;
+    let h1 = h0 + US_PER_HOUR;
+    write_l2_parquet(
+        &archive.join("v1/l2/symbol=BTC-USD/date=2026-12-20.parquet"),
+        &[
+            (h0, "ep1", 1, "snapshot", "bid", 100.0, 2.0),
+            (h0, "ep1", 1, "snapshot", "ask", 101.0, 2.0),
+            (h1 + 2400 * US_PER_SEC, "ep1", 10, "snapshot", "bid", 102.0, 1.0),
+            (h1 + 2400 * US_PER_SEC, "ep1", 10, "snapshot", "ask", 103.0, 1.0),
+        ],
+    );
+    write_trades_parquet(
+        &archive.join("v1/trades/symbol=BTC-USD/date=2026-12-20.parquet"),
+        &[],
+    );
+
+    let mut client = BulletArchiveClient::new(BulletArchiveOrigin::LocalDir(archive)).unwrap();
+    // Inside hole [01:00, 01:30) with ZERO trades -> still writes the empty Snapshot marker.
+    let out_inv = dir.join("inv_only");
+    let sum = run_backfill(
+        &mut client,
+        &BackfillConfig {
+            market_data_root: out_inv.clone(),
+            symbols: vec!["BTC-USD".to_owned()],
+            write_start_ns: h1 * 1_000,
+            write_end_ns: (h1 + 1800 * US_PER_SEC) * 1_000,
+            segment_duration: Duration::from_secs(900),
+            codec: Codec::Null,
+            synthetic_delay_ms: 100,
+            overwrite: false,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(sum.holes, 1);
+    assert_eq!(sum.segments_written, 1);
+    assert_eq!(sum.snapshots_written, 1);
+
+    // Date with no archive data at all -> writes no files.
+    let out_empty = dir.join("empty_day");
+    let d_empty = DAY_BASE_US + 5 * 24 * US_PER_HOUR;
+    let sum_empty = run_backfill(
+        &mut client,
+        &BackfillConfig {
+            market_data_root: out_empty.clone(),
+            symbols: vec!["BTC-USD".to_owned()],
+            write_start_ns: d_empty * 1_000,
+            write_end_ns: (d_empty + 900 * US_PER_SEC) * 1_000,
+            segment_duration: Duration::from_secs(900),
+            codec: Codec::Null,
+            synthetic_delay_ms: 100,
+            overwrite: false,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(sum_empty.segments_written, 0);
+    assert_eq!(sum_empty.markets_written, 0);
+    assert!(!out_empty.exists());
+
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn missing_middle_day_same_epoch_and_silent_hourly_mismatch_mark_holes() {
+    let dir = temp_dir("missing_middle_day_and_silent_mismatch");
+    let archive = dir.join("archive");
+    write_markets_and_manifest(
+        &archive,
+        &["2026-12-20", "2026-12-21", "2026-12-22"],
+        &["2026-12-20", "2026-12-21", "2026-12-22"],
+    );
+    let d0 = DAY_BASE_US;
+    let d1 = d0 + 24 * US_PER_HOUR;
+    let d2 = d1 + 24 * US_PER_HOUR;
+
+    // Day 0: normal book at 23:00 and 23:55, plus a silent (>30s) hourly mismatch at 01:00.
+    write_l2_parquet(
+        &archive.join("v1/l2/symbol=BTC-USD/date=2026-12-20.parquet"),
+        &[
+            (d0, "ep1", 1, "snapshot", "bid", 100.0, 2.0),
+            (d0, "ep1", 1, "snapshot", "ask", 101.0, 2.0),
+            // >30s silence before 01:00:00 hourly snapshot that differs -> treated as a hole!
+            (d0 + US_PER_HOUR, "ep1", 2, "snapshot", "bid", 100.0, 9.0),
+            (d0 + US_PER_HOUR, "ep1", 2, "snapshot", "ask", 101.0, 2.0),
+            (d1 - 300 * US_PER_SEC, "ep1", 3, "delta", "bid", 100.0, 5.0),
+        ],
+    );
+    write_trades_parquet(
+        &archive.join("v1/trades/symbol=BTC-USD/date=2026-12-20.parquet"),
+        &[],
+    );
+    // Day 1 (2026-12-21): MISSING v1/l2!
+    // Day 2 (2026-12-22): normal hourly snapshot at 00:00:00 in the SAME epoch "ep1".
+    write_l2_parquet(
+        &archive.join("v1/l2/symbol=BTC-USD/date=2026-12-22.parquet"),
+        &[
+            (d2, "ep1", 100, "snapshot", "bid", 110.0, 1.0),
+            (d2, "ep1", 100, "snapshot", "ask", 111.0, 1.0),
+            (d2 + 50 * US_PER_SEC, "ep1", 101, "delta", "bid", 110.0, 2.0),
+        ],
+    );
+    write_trades_parquet(
+        &archive.join("v1/trades/symbol=BTC-USD/date=2026-12-22.parquet"),
+        &[],
+    );
+
+    let out = dir.join("out");
+    let mut client = BulletArchiveClient::new(BulletArchiveOrigin::LocalDir(archive)).unwrap();
+    let sum = run_backfill(
+        &mut client,
+        &BackfillConfig {
+            market_data_root: out.clone(),
+            symbols: vec!["BTC-USD".to_owned()],
+            write_start_ns: d0 * 1_000,
+            write_end_ns: (d2 + 60 * US_PER_SEC) * 1_000,
+            segment_duration: Duration::from_secs(3600),
+            codec: Codec::Null,
+            synthetic_delay_ms: 100,
+            overwrite: false,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(sum.holes, 2); // 1 silent hourly mismatch + 1 missing day
+    assert_eq!(sum.hourly_snapshot_mismatches, 0);
+    assert_eq!(
+        sum.missing_l2_dates,
+        vec![chrono::NaiveDate::from_ymd_opt(2026, 12, 21).unwrap()]
+    );
+
+    // Day 1 (2026-12-21) must have NO valid book events at all (no carried-forward quiet images).
+    let reader = HistoricalMarketDataReader::new(Some(out)).unwrap();
+    let p_day1 = reader
+        .load_packets(
+            &InstrumentId::from("BULLET.BTCUSDCP"),
+            (d1 * 1_000) as u64,
+            (d2 * 1_000) as u64,
+        )
+        .unwrap();
+    let valid_in_day1 = p_day1
+        .iter()
+        .flat_map(|p| p.updates())
+        .filter(|u| {
+            u.as_book_update().is_some()
+                || u.as_book_snapshot()
+                    .is_some_and(|s| !s.bids.is_empty() || !s.asks.is_empty())
+        })
+        .count();
+    assert_eq!(valid_in_day1, 0);
+
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn first_archive_day_and_mid_range_new_listing_import_normally() {
+    let dir = temp_dir("first_day_and_new_listing");
+    let archive = dir.join("archive");
+    write_markets_and_manifest(
+        &archive,
+        &["2026-12-20", "2026-12-21"],
+        &["2026-12-20", "2026-12-21"],
+    );
+    let d0 = DAY_BASE_US;
+    let d1 = d0 + 24 * US_PER_HOUR;
+
+    // 1. First archive day (2026-12-20; seed-only Dec 19 missing is normal, no error/hole).
+    write_l2_parquet(
+        &archive.join("v1/l2/symbol=BTC-USD/date=2026-12-20.parquet"),
+        &[
+            (d0, "ep1", 1, "snapshot", "bid", 100.0, 2.0),
+            (d0, "ep1", 1, "snapshot", "ask", 101.0, 2.0),
+            (d0 + 50 * US_PER_SEC, "ep1", 2, "delta", "bid", 100.0, 3.0),
+        ],
+    );
+    write_trades_parquet(
+        &archive.join("v1/trades/symbol=BTC-USD/date=2026-12-20.parquet"),
+        &[],
+    );
+
+    let mut client =
+        BulletArchiveClient::new(BulletArchiveOrigin::LocalDir(archive.clone())).unwrap();
+    let sum_first = run_backfill(
+        &mut client,
+        &BackfillConfig {
+            market_data_root: dir.join("out_first"),
+            symbols: vec!["BTC-USD".to_owned()],
+            write_start_ns: d0 * 1_000,
+            write_end_ns: (d0 + 60 * US_PER_SEC) * 1_000,
+            segment_duration: Duration::from_secs(900),
+            codec: Codec::Null,
+            synthetic_delay_ms: 100,
+            overwrite: false,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(sum_first.holes, 0);
+    assert!(sum_first.missing_l2_dates.is_empty());
+    assert_eq!(sum_first.markets_written, 1);
+
+    // 2. Market first listed on Day 1 (2026-12-21) while range covers Day 0..Day 1.
+    fs::remove_file(archive.join("v1/l2/symbol=BTC-USD/date=2026-12-20.parquet")).unwrap();
+    fs::remove_file(archive.join("v1/trades/symbol=BTC-USD/date=2026-12-20.parquet")).unwrap();
+    write_l2_parquet(
+        &archive.join("v1/l2/symbol=BTC-USD/date=2026-12-21.parquet"),
+        &[
+            (d1, "ep1", 1, "snapshot", "bid", 200.0, 1.0),
+            (d1, "ep1", 1, "snapshot", "ask", 201.0, 1.0),
+            (d1 + 2 * US_PER_SEC, "ep1", 2, "delta", "bid", 200.0, 2.0),
+            (d1 + 50 * US_PER_SEC, "ep1", 3, "delta", "ask", 201.0, 3.0),
+        ],
+    );
+    write_trades_parquet(
+        &archive.join("v1/trades/symbol=BTC-USD/date=2026-12-21.parquet"),
+        &[],
+    );
+    let sum_mid = run_backfill(
+        &mut client,
+        &BackfillConfig {
+            market_data_root: dir.join("out_mid_listing"),
+            symbols: vec!["BTC-USD".to_owned()],
+            write_start_ns: (d1 - 600 * US_PER_SEC) * 1_000,
+            write_end_ns: (d1 + 60 * US_PER_SEC) * 1_000,
+            segment_duration: Duration::from_secs(900),
+            codec: Codec::Null,
+            synthetic_delay_ms: 100,
+            overwrite: false,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(sum_mid.markets_written, 1);
+    assert_eq!(sum_mid.l2_updates_written, 1);
+
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn recorded_instruments_comment_boundary_trade_and_parquet_caps() {
+    // 1. parse_recorded_instruments matches load_recorded comment handling.
+    let ok = crate::parse_recorded_instruments(
+        r#"{"instruments":[{"symbol":"BTC-USD","comment":"Bitcoin"}]}"#,
+    )
+    .unwrap();
+    assert_eq!(ok, vec!["BTC-USD".to_owned()]);
+    assert!(
+        crate::parse_recorded_instruments(
+            r#"{"instruments":[{"symbol":"BTC-USD","comment":123}]}"#
+        )
+        .is_err()
+    );
+    assert!(
+        crate::parse_recorded_instruments(
+            r#"{"instruments":[{"symbol":"BTC-USD","extra":"nope"}]}"#
+        )
+        .is_err()
+    );
+
+    // 2. End-boundary trade when write_end_ns is 1 ns after trade's synthetic receive time.
+    let dir = temp_dir("boundary_trade_and_caps");
+    let archive = dir.join("archive");
+    write_markets_and_manifest(&archive, &["2026-12-20"], &["2026-12-20"]);
+    let t0 = DAY_BASE_US;
+    let tr_us = t0 + 5 * US_PER_SEC;
+    write_l2_parquet(
+        &archive.join("v1/l2/symbol=BTC-USD/date=2026-12-20.parquet"),
+        &[
+            (t0, "ep1", 1, "snapshot", "bid", 100.0, 1.0),
+            (t0, "ep1", 1, "snapshot", "ask", 101.0, 1.0),
+        ],
+    );
+    write_trades_parquet(
+        &archive.join("v1/trades/symbol=BTC-USD/date=2026-12-20.parquet"),
+        &[(tr_us, 1, "BTC-USD", 100.5, 0.5, false)],
+    );
+    let mut client =
+        BulletArchiveClient::new(BulletArchiveOrigin::LocalDir(archive.clone())).unwrap();
+    let delay_ms = 100u64;
+    let end_ns = tr_us * 1_000 + (delay_ms as i64) * 1_000_000 + 1;
+    let sum = run_backfill(
+        &mut client,
+        &BackfillConfig {
+            market_data_root: dir.join("out_boundary"),
+            symbols: vec!["BTC-USD".to_owned()],
+            write_start_ns: t0 * 1_000,
+            write_end_ns: end_ns,
+            segment_duration: Duration::from_secs(900),
+            codec: Codec::Null,
+            synthetic_delay_ms: delay_ms,
+            overwrite: false,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(sum.trades_written, 1);
+
+    // 3. Epoch length cap in v1/l2.
+    let long_epoch = "e".repeat(crate::parquet_reader::MAX_EPOCH_LEN + 1);
+    write_l2_parquet(
+        &archive.join("v1/l2/symbol=BTC-USD/date=2026-12-20.parquet"),
+        &[(t0, &long_epoch, 1, "snapshot", "bid", 100.0, 1.0)],
+    );
+    let err = run_backfill(
+        &mut client,
+        &BackfillConfig {
+            market_data_root: dir.join("out_cap"),
+            symbols: vec!["BTC-USD".to_owned()],
+            write_start_ns: t0 * 1_000,
+            write_end_ns: (t0 + 60 * US_PER_SEC) * 1_000,
+            segment_duration: Duration::from_secs(900),
+            codec: Codec::Null,
+            synthetic_delay_ms: 100,
+            overwrite: false,
+        },
+    )
+    .await
+    .unwrap_err();
+    assert!(format!("{err:#}").contains("epoch length"), "got: {err:#}");
 
     fs::remove_dir_all(dir).unwrap();
 }
