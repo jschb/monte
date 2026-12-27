@@ -470,8 +470,11 @@ recorded field each venue uses.
 For each simulated instrument, the simulator checks segments overlapping
 `[start_ns, end_ns]` for a recorded tick size (falling back to
 `legacy-market.json` when a segment predates `market_definition` headers).
-Signal-only instruments are not checked. If the recorded tick changes inside
-the replay window, `tick_sizes` must be set to a common multiple.
+Signal-only instruments and instruments replaying from an `external` archive
+(`archive_source: "external"`, which falls back to `tick_sizes` or
+`default_tick_size` with the usual warning) are not checked against native
+recordings. If the recorded tick changes inside the replay window,
+`tick_sizes` must be set to a common multiple.
 
 Recorded ticks are read from:
 

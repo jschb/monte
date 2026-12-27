@@ -302,6 +302,8 @@ impl SimulationSpec {
     /// overlapping `[start_ns, end_ns]`, extending the Kraken Futures rule to
     /// every other venue with a single fixed recorded tick.
     fn resolve_recorded_ticks(&mut self) -> Result<()> {
+        let feed_sources =
+            super::run::combined_feed_sources(&self.strategy_cases, &self.instruments)?;
         let simulated: Vec<InstrumentId> = self
             .simulators
             .iter()
@@ -311,13 +313,20 @@ impl SimulationSpec {
             if self.kraken_futures.contains_key(&instrument) {
                 continue;
             }
-            let recorded = recorded_tick_sizes(
-                &self.market_data_root,
-                instrument.as_str(),
-                self.start_ns,
-                self.end_ns,
-            )
-            .with_context(|| format!("failed to read {instrument}'s recorded tick size"))?;
+            let is_external = feed_sources.get(&instrument).is_some_and(|source| {
+                source.source == monte_market_data::replay::HistoricalArchiveSource::External
+            });
+            let recorded = if is_external {
+                Vec::new()
+            } else {
+                recorded_tick_sizes(
+                    &self.market_data_root,
+                    instrument.as_str(),
+                    self.start_ns,
+                    self.end_ns,
+                )
+                .with_context(|| format!("failed to read {instrument}'s recorded tick size"))?
+            };
             if recorded.is_empty() {
                 if !self.tick_sizes.contains_key(&instrument) {
                     eprintln!(
@@ -2493,7 +2502,7 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
-    fn write_test_avro_with_def(path: &Path, definition: &serde_json::Value) {
+    fn write_test_avro_with_raw_def(path: &Path, def_bytes: &[u8]) {
         fn push_varint(buf: &mut Vec<u8>, value: i64) {
             let mut n = ((value << 1) ^ (value >> 63)) as u64;
             while (n & !0x7f) != 0 {
@@ -2510,17 +2519,21 @@ mod tests {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent).unwrap();
         }
-        let def_bytes = serde_json::to_vec(definition).unwrap();
         let mut buf = Vec::new();
         buf.extend_from_slice(b"Obj\x01");
         push_varint(&mut buf, 2);
         push_bytes(&mut buf, b"avro.schema");
         push_bytes(&mut buf, br#"{"type":"record","name":"R","fields":[]}"#);
         push_bytes(&mut buf, b"market_definition");
-        push_bytes(&mut buf, &def_bytes);
+        push_bytes(&mut buf, def_bytes);
         buf.push(0);
         buf.extend_from_slice(&[0u8; 16]);
         fs::write(path, buf).unwrap();
+    }
+
+    fn write_test_avro_with_def(path: &Path, definition: &serde_json::Value) {
+        let def_bytes = serde_json::to_vec(definition).unwrap();
+        write_test_avro_with_raw_def(path, &def_bytes);
     }
 
     fn write_tick_spec(
@@ -2657,6 +2670,106 @@ mod tests {
             !spec
                 .tick_sizes
                 .contains_key(&InstrumentId::from("HYPERLIQUID.BTCUSDCP"))
+        );
+
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn external_archive_source_skips_broken_or_changed_native_ticks() {
+        let dir = test_dir("external_skip_native_ticks");
+        let md = dir.join("md");
+
+        let write_external_spec = |sub: &str, md_dir: &Path, tick_size: Option<f64>| -> PathBuf {
+            let case_dir = dir.join(sub);
+            fs::create_dir_all(&case_dir).unwrap();
+            let strategy_path = case_dir.join("strategy.json");
+            fs::write(
+                &strategy_path,
+                serde_json::to_string(&serde_json::json!({
+                    "actors": [],
+                    "signals": [],
+                    "feeds": [{"instrument": "BYBIT.BTCUSDTP"}],
+                    "feed_settings": {
+                        "BYBIT.BTCUSDTP": {"archive_source": "external"}
+                    },
+                    "pnl_monitor_params": {"drawdown_reduce": 1, "drawdown_shutdown": 2}
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+            let mut tick_sizes = serde_json::Map::new();
+            if let Some(t) = tick_size {
+                tick_sizes.insert("BYBIT.BTCUSDTP".to_owned(), serde_json::json!(t));
+            }
+            let cfg = serde_json::json!({
+                "strategy_path": "strategy.json",
+                "market_data_root": md_dir,
+                "instruments": ["BYBIT.BTCUSDTP"],
+                "start_ns": 10,
+                "end_ns": 190,
+                "default_tick_size": 0.25,
+                "tick_sizes": tick_sizes,
+                "simulator": {
+                    "instrument": "BYBIT.BTCUSDTP",
+                    "latency_model": {
+                        "type": "constant_receive",
+                        "alo_submit_ms": 0,
+                        "non_alo_submit_ms": 0,
+                        "cancel_ms": 0
+                    }
+                }
+            });
+            let path = case_dir.join("simulation.json");
+            fs::write(&path, serde_json::to_string_pretty(&cfg).unwrap()).unwrap();
+            path
+        };
+
+        // 1. Native recording has a broken market_definition -> external replay still loads.
+        let md_broken = md.join("broken");
+        write_test_avro_with_raw_def(
+            &md_broken.join("bybit/linear/events/BTCUSDT/1970/01/01/1_200.avro"),
+            b"not-valid-json",
+        );
+
+        let spec_default =
+            SimulationSpec::from_path(&write_external_spec("broken_default", &md_broken, None))
+                .unwrap();
+        assert!(
+            !spec_default
+                .tick_sizes
+                .contains_key(&InstrumentId::from("BYBIT.BTCUSDTP"))
+        );
+        assert_eq!(spec_default.default_tick_size, 0.25);
+
+        let spec_explicit = SimulationSpec::from_path(&write_external_spec(
+            "broken_explicit",
+            &md_broken,
+            Some(0.5),
+        ))
+        .unwrap();
+        assert_eq!(
+            spec_explicit.tick_sizes[&InstrumentId::from("BYBIT.BTCUSDTP")],
+            0.5
+        );
+
+        // 2. Native recordings change tick from 0.1 to 0.5 -> external replay still loads.
+        let md_changed = md.join("changed");
+        write_test_avro_with_def(
+            &md_changed.join("bybit/linear/events/BTCUSDT/1970/01/01/1_100.avro"),
+            &serde_json::json!({"instrument": "BYBIT.BTCUSDTP", "tick_size": "0.1", "qty_step": "0.001"}),
+        );
+        write_test_avro_with_def(
+            &md_changed.join("bybit/linear/events/BTCUSDT/1970/01/01/100_200.avro"),
+            &serde_json::json!({"instrument": "BYBIT.BTCUSDTP", "tick_size": "0.5", "qty_step": "0.001"}),
+        );
+        let spec_changed =
+            SimulationSpec::from_path(&write_external_spec("changed_default", &md_changed, None))
+                .unwrap();
+        assert!(
+            !spec_changed
+                .tick_sizes
+                .contains_key(&InstrumentId::from("BYBIT.BTCUSDTP"))
         );
 
         fs::remove_dir_all(dir).unwrap();
