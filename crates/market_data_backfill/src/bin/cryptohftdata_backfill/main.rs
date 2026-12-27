@@ -54,22 +54,20 @@ fn default_cache_dir(market_data_root: &std::path::Path) -> PathBuf {
         .join(".cryptohftdata-cache")
 }
 
-async fn fetch_aster_exchange_info() -> Result<Vec<u8>> {
-    if let Some(path) = env_var_any(&["CRYPTOHFTDATA_EXCHANGE_INFO_PATH"]) {
-        return fs::read(&path)
-            .with_context(|| format!("failed reading CRYPTOHFTDATA_EXCHANGE_INFO_PATH {path}"));
-    }
-    let rest =
-        env_var_any(&["ASTER_REST_URL"]).unwrap_or_else(|| aster::DEFAULT_REST_URL.to_owned());
-    let url = format!("{}/fapi/v3/exchangeInfo", rest.trim_end_matches('/'));
+/// Maximum size of the Aster `exchangeInfo` HTTP response (16 MiB).
+/// Real responses are ~100 KiB, so 16 MiB leaves >150x headroom while bounding
+/// memory use on runaway responses.
+pub(crate) const MAX_EXCHANGE_INFO_BYTES: u64 = 16 * 1024 * 1024;
+
+pub(crate) async fn fetch_exchange_info_from_url(url: &str, max_bytes: u64) -> Result<Vec<u8>> {
     let http = reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(30))
         .read_timeout(Duration::from_secs(60))
         .user_agent("monte-market-data")
         .build()
         .context("failed to build Aster exchangeInfo HTTP client")?;
-    let resp = http
-        .get(&url)
+    let mut resp = http
+        .get(url)
         .send()
         .await
         .with_context(|| format!("failed requesting Aster exchangeInfo from {url}"))?;
@@ -78,7 +76,37 @@ async fn fetch_aster_exchange_info() -> Result<Vec<u8>> {
         status.is_success(),
         "Aster exchangeInfo {url} returned HTTP {status}"
     );
-    Ok(resp.bytes().await?.to_vec())
+    if let Some(len) = resp.content_length() {
+        ensure!(
+            len <= max_bytes,
+            "Aster exchangeInfo {url} Content-Length {len} exceeds {max_bytes}-byte cap"
+        );
+    }
+    let mut body = Vec::new();
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .with_context(|| format!("failed reading Aster exchangeInfo body from {url}"))?
+    {
+        let next_len = (body.len() as u64).saturating_add(chunk.len() as u64);
+        ensure!(
+            next_len <= max_bytes,
+            "Aster exchangeInfo {url} body exceeds {max_bytes}-byte cap"
+        );
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body)
+}
+
+async fn fetch_aster_exchange_info() -> Result<Vec<u8>> {
+    if let Some(path) = env_var_any(&["CRYPTOHFTDATA_EXCHANGE_INFO_PATH"]) {
+        return fs::read(&path)
+            .with_context(|| format!("failed reading CRYPTOHFTDATA_EXCHANGE_INFO_PATH {path}"));
+    }
+    let rest =
+        env_var_any(&["ASTER_REST_URL"]).unwrap_or_else(|| aster::DEFAULT_REST_URL.to_owned());
+    let url = format!("{}/fapi/v3/exchangeInfo", rest.trim_end_matches('/'));
+    fetch_exchange_info_from_url(&url, MAX_EXCHANGE_INFO_BYTES).await
 }
 
 #[tokio::main]

@@ -1825,3 +1825,43 @@ async fn opening_late_snapshot_counts_outage_and_empty_import_writes_no_file() {
     assert_eq!(summary.total_outage_ns, 10 * NS_PER_SEC);
     assert_eq!(summary.snapshots_written, 2); // opening empty at h0 + real at h0+10s
 }
+
+#[tokio::test]
+async fn exchange_info_enforces_content_length_and_streamed_byte_cap() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    async fn serve_once(raw_response: &'static [u8]) -> (String, tokio::task::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            if let Ok((mut sock, _)) = listener.accept().await {
+                let mut req_buf = [0u8; 1024];
+                let _ = sock.read(&mut req_buf).await;
+                let _ = sock.write_all(raw_response).await;
+                let _ = sock.shutdown().await;
+            }
+        });
+        (format!("http://{addr}/fapi/v3/exchangeInfo"), handle)
+    }
+
+    // 1. Small response within cap succeeds.
+    let (url, h) = serve_once(b"HTTP/1.1 200 OK\r\nContent-Length: 14\r\nConnection: close\r\n\r\n{\"symbols\":[]}").await;
+    let body = crate::fetch_exchange_info_from_url(&url, 64).await.unwrap();
+    assert_eq!(body, br#"{"symbols":[]}"#);
+    h.await.unwrap();
+
+    // 2. Oversized Content-Length is rejected.
+    let (url, h) = serve_once(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\nConnection: close\r\n\r\n").await;
+    let err = crate::fetch_exchange_info_from_url(&url, 32).await.unwrap_err();
+    assert!(format!("{err:#}").contains("Content-Length"), "got: {err:#}");
+    h.await.unwrap();
+
+    // 3. Chunked response (no Content-Length) exceeding cap is rejected while streaming.
+    let (url, h) = serve_once(
+        b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n28\r\n0123456789012345678901234567890123456789\r\n0\r\n\r\n",
+    ).await;
+    let err = crate::fetch_exchange_info_from_url(&url, 32).await.unwrap_err();
+    assert!(format!("{err:#}").contains("exceeds 32-byte cap"), "got: {err:#}");
+    h.await.unwrap();
+}
