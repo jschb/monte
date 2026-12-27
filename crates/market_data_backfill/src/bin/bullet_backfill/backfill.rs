@@ -809,6 +809,9 @@ impl<'a> MarketStreamProcessor<'a> {
             self.hole_total_ns += clamped_end - clamped_start;
         }
         let inv_ts_ns = hole_start_ns.saturating_add(1);
+        // A quiet opening may not have emitted any book yet. Preserve its pre-hole state
+        // at write_start_ns before this invalidation clears it.
+        self.ensure_opening_handled(inv_ts_ns + self.delay_ns, inv_ts_ns)?;
         let min_recv = self
             .last_emitted_recv_ns
             .map_or(inv_ts_ns + self.delay_ns, |r| r.saturating_add(1));

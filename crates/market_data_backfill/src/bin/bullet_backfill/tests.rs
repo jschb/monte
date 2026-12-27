@@ -854,6 +854,81 @@ async fn recovery_inside_the_same_100ms_bucket_replays_after_the_old_book() {
 }
 
 #[tokio::test]
+async fn quiet_opening_emits_the_pre_hole_book_before_invalidation_and_recovery() {
+    let dir = temp_dir("quiet_opening_before_hole");
+    let archive = dir.join("archive");
+    write_markets_and_manifest(&archive, &["2026-12-20"], &["2026-12-20"]);
+    let start_us = DAY_BASE_US + 500_000;
+    let unchanged_us = DAY_BASE_US + 600_000;
+    let recovery_us = DAY_BASE_US + 1_200_000;
+    let end_us = DAY_BASE_US + 3 * US_PER_SEC;
+    write_l2_parquet(
+        &archive.join("v1/l2/symbol=BTC-USD/date=2026-12-20.parquet"),
+        &[
+            (DAY_BASE_US, "ep1", 1, "snapshot", "bid", 100.0, 2.0),
+            (DAY_BASE_US, "ep1", 1, "snapshot", "ask", 101.0, 2.0),
+            (unchanged_us, "ep1", 2, "delta", "bid", 100.0, 2.0),
+            (recovery_us, "ep1", 3, "snapshot", "bid", 102.0, 1.0),
+            (recovery_us, "ep1", 3, "snapshot", "ask", 103.0, 1.0),
+        ],
+    );
+    write_trades_parquet(
+        &archive.join("v1/trades/symbol=BTC-USD/date=2026-12-20.parquet"),
+        &[],
+    );
+
+    let out_root = dir.join("out");
+    let mut client = BulletArchiveClient::new(BulletArchiveOrigin::LocalDir(archive)).unwrap();
+    let summary = run_backfill(
+        &mut client,
+        &BackfillConfig {
+            market_data_root: out_root.clone(),
+            symbols: vec!["BTC-USD".to_owned()],
+            write_start_ns: start_us * 1_000,
+            write_end_ns: end_us * 1_000,
+            segment_duration: Duration::from_secs(900),
+            codec: Codec::Null,
+            synthetic_delay_ms: DEFAULT_SYNTHETIC_RECEIVE_DELAY_MS,
+            overwrite: false,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(summary.holes, 1);
+    assert_eq!(summary.snapshots_written, 3);
+
+    let packets = HistoricalMarketDataReader::new(Some(out_root))
+        .unwrap()
+        .load_packets(
+            &InstrumentId::from("BULLET.BTCUSDCP"),
+            (start_us * 1_000) as u64,
+            (end_us * 1_000) as u64,
+        )
+        .unwrap();
+    let books: Vec<(i64, Option<f64>, Option<f64>)> = packets
+        .iter()
+        .flat_map(|p| p.updates())
+        .filter_map(|u| {
+            let snapshot = u.as_book_snapshot()?;
+            Some((
+                u.timestamp() as i64,
+                snapshot.bids.first().map(|level| level.price),
+                snapshot.asks.first().map(|level| level.price),
+            ))
+        })
+        .collect();
+    assert_eq!(books.len(), 3, "{books:?}");
+    assert_eq!(books[0], (start_us * 1_000, Some(100.0), Some(101.0)));
+    assert_eq!(books[1].1, None);
+    assert_eq!(books[1].2, None);
+    assert_eq!(books[2].1, Some(102.0));
+    assert_eq!(books[2].2, Some(103.0));
+    assert!(books.windows(2).all(|pair| pair[0].0 < pair[1].0));
+
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
 async fn range_entirely_inside_hole_has_no_valid_book() {
     let dir = temp_dir("entirely_inside_hole");
     let archive = dir.join("archive");
