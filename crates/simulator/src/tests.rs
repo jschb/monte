@@ -8915,6 +8915,7 @@ fn shared_level_books_match_independent_replay() {
         "KUCOIN.BTCUSDT",
         "KRAKEN.BTCUSD",
         "OKX.BTCUSDT",
+        "BULLET.BTCUSDCP",
         BYBIT,
         "CDC.BTCUSDP",
         "BASED.BTCUSDTP",
@@ -9580,4 +9581,156 @@ fn pendle_annual_taker_fee_is_bounded_by_pendles_own_maximum() {
         let error = config.validate().unwrap_err();
         assert!(error.to_string().contains("from 0 to 500 bps"), "{error}");
     }
+}
+
+#[test]
+fn bullet_resting_order_fills_only_after_queue_ahead_trades() {
+    let mut sim = bid_behind_five("BULLET.BTCUSDCP");
+    level_trade(&mut sim, 3 * MS, Side::Sell, 100., 3.);
+    sim.advance_to(3 * MS);
+    assert!(filled_quantities(&sim.poll_events()).is_empty());
+    assert_eq!(ahead(&sim, "bid"), Some(2.));
+
+    level_trade(&mut sim, 4 * MS, Side::Sell, 100., 3.5);
+    sim.advance_to(4 * MS);
+    assert_eq!(
+        filled_quantities(&sim.poll_events()),
+        vec![("bid".into(), 1.5)]
+    );
+    assert_eq!(ahead(&sim, "bid"), Some(0.));
+}
+
+#[test]
+fn bullet_trade_followed_by_book_change_moves_queue_once() {
+    let mut sim = bid_behind_five("BULLET.BTCUSDCP");
+    // Trade arrives ~50 ms before Bullet's 100 ms conflated depthUpdate.
+    level_trade(&mut sim, 50 * MS, Side::Sell, 100., 3.);
+    sim.advance_to(50 * MS);
+    assert_eq!(ahead(&sim, "bid"), Some(2.));
+
+    // The subsequent depthUpdate confirms the level dropped from 5 to 2.
+    level_changes(&mut sim, 100 * MS, &[(Side::Buy, 100., 2.)]);
+    sim.advance_to(100 * MS);
+    assert_eq!(ahead(&sim, "bid"), Some(2.));
+    assert!(filled_quantities(&sim.poll_events()).is_empty());
+}
+
+#[test]
+fn bullet_cancel_ahead_moves_queue_by_model_share() {
+    // Power model (default exponent = 2): 5 ahead out of 10 total -> share = (5/10)^2 = 0.25.
+    // A 4-unit unexplained cancel removes 0.25 * 4 = 1.0 from ahead -> 4.0 ahead.
+    let mut power_sim = bid_behind_five("BULLET.BTCUSDCP");
+    level_changes(&mut power_sim, 3 * MS, &[(Side::Buy, 100., 10.)]);
+    level_changes(&mut power_sim, 4 * MS, &[(Side::Buy, 100., 6.)]);
+    power_sim.advance_to(4 * MS);
+    assert_eq!(ahead(&power_sim, "bid"), Some(4.));
+
+    // Risk-averse model: cancels come from behind first until remaining < ahead.
+    let mut cfg = explicit_latencies(0, 0, 0);
+    cfg.level_queue_model = LevelQueueModel::RiskAverse;
+    let mut risk_sim = OrderBookExchangeSimulator::new("BULLET.BTCUSDCP", cfg);
+    level_changes(
+        &mut risk_sim,
+        MS,
+        &[(Side::Buy, 100., 5.), (Side::Sell, 105., 5.)],
+    );
+    risk_sim
+        .submit_order(2 * MS, GenericOrder::new("bid", Side::Buy, 100., 2.))
+        .unwrap();
+    risk_sim.advance_to(2 * MS);
+    risk_sim.poll_events();
+    level_changes(&mut risk_sim, 3 * MS, &[(Side::Buy, 100., 10.)]);
+    level_changes(&mut risk_sim, 4 * MS, &[(Side::Buy, 100., 6.)]);
+    risk_sim.advance_to(4 * MS);
+    assert_eq!(ahead(&risk_sim, "bid"), Some(5.));
+}
+
+#[test]
+fn bullet_periodic_snapshot_keeps_queue_position() {
+    let mut sim = bid_behind_five("BULLET.BTCUSDCP");
+    // Advance queue to 3 ahead, then add 4 behind (total level = 7).
+    level_trade(&mut sim, 50 * MS, Side::Sell, 100., 2.);
+    level_changes(&mut sim, 100 * MS, &[(Side::Buy, 100., 7.)]);
+    sim.advance_to(100 * MS);
+    assert_eq!(ahead(&sim, "bid"), Some(3.));
+
+    // Bullet sends a full snapshot ~8 s later where 100.0 is unchanged at 7.
+    sim.on_market_data_update(&MarketDataUpdate::book_snapshot(BookSnapshot::new(
+        8_100 * MS,
+        "BULLET.BTCUSDCP",
+        vec![FeedBookLevel::aggregate(100., 7.)],
+        vec![FeedBookLevel::aggregate(105., 5.)],
+    )));
+    sim.advance_to(8_100 * MS);
+    assert_eq!(ahead(&sim, "bid"), Some(3.));
+    assert!(filled_quantities(&sim.poll_events()).is_empty());
+}
+
+#[test]
+fn bullet_refill_within_one_update_keeps_queue_ahead() {
+    let mut sim = level_simulator("BULLET.BTCUSDCP");
+    sim.on_market_data_update(&MarketDataUpdate::book_snapshot(BookSnapshot::new(
+        MS,
+        "BULLET.BTCUSDCP",
+        vec![FeedBookLevel::aggregate(100., 10.)],
+        vec![FeedBookLevel::aggregate(105., 5.)],
+    )));
+    sim.submit_order(2 * MS, GenericOrder::new("bid", Side::Buy, 100., 2.))
+        .unwrap();
+    sim.advance_to(2 * MS);
+    sim.poll_events();
+    assert_eq!(ahead(&sim, "bid"), Some(10.));
+
+    // Trade removes 4; another maker refills 4 within the 100 ms conflation
+    // window, so the 100 ms depthUpdate omits 100.0 (only touches ask 105.0).
+    level_trade(&mut sim, 50 * MS, Side::Sell, 100., 4.);
+    level_changes(&mut sim, 100 * MS, &[(Side::Sell, 105., 6.)]);
+    sim.advance_to(100 * MS);
+    assert_eq!(ahead(&sim, "bid"), Some(6.));
+
+    // Later periodic snapshot restates 100.0 at 10.0: the 4-unit refill joins
+    // behind our resting order, keeping our queue ahead at 6.
+    sim.on_market_data_update(&MarketDataUpdate::book_snapshot(BookSnapshot::new(
+        8_100 * MS,
+        "BULLET.BTCUSDCP",
+        vec![FeedBookLevel::aggregate(100., 10.)],
+        vec![FeedBookLevel::aggregate(105., 6.)],
+    )));
+    sim.advance_to(8_100 * MS);
+    assert_eq!(ahead(&sim, "bid"), Some(6.));
+
+    // A 7-unit sell trade takes the 6 ahead and fills 1 of our order.
+    level_trade(&mut sim, 8_150 * MS, Side::Sell, 100., 7.);
+    sim.advance_to(8_150 * MS);
+    assert_eq!(
+        filled_quantities(&sim.poll_events()),
+        vec![("bid".into(), 1.)]
+    );
+}
+
+#[test]
+fn bullet_feed_gap_does_not_create_fill() {
+    let mut sim = bid_behind_five("BULLET.BTCUSDCP");
+    // Empty snapshot invalidates the book on a pu mismatch or disconnect.
+    sim.on_market_data_update(&MarketDataUpdate::book_snapshot(BookSnapshot::new(
+        10 * MS,
+        "BULLET.BTCUSDCP",
+        Vec::<FeedBookLevel>::new(),
+        Vec::<FeedBookLevel>::new(),
+    )));
+    // Trade during the gap must not fill resting orders.
+    level_trade(&mut sim, 20 * MS, Side::Sell, 99., 10.);
+    sim.advance_to(20 * MS);
+    assert!(filled_quantities(&sim.poll_events()).is_empty());
+
+    // Next nonempty snapshot reseeds the book and our order rejoins behind it.
+    sim.on_market_data_update(&MarketDataUpdate::book_snapshot(BookSnapshot::new(
+        30 * MS,
+        "BULLET.BTCUSDCP",
+        vec![FeedBookLevel::aggregate(100., 4.)],
+        vec![FeedBookLevel::aggregate(105., 5.)],
+    )));
+    sim.advance_to(30 * MS);
+    assert_eq!(ahead(&sim, "bid"), Some(4.));
+    assert!(filled_quantities(&sim.poll_events()).is_empty());
 }

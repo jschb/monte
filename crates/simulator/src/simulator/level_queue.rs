@@ -174,8 +174,12 @@ impl QueueModel {
             .map(Self::PendleLob),
             // Aggregate trades may already be reflected in Aster depth.
             SourceExchange::Aster => None,
-            // Bullet simulation is not enabled in this integration.
-            SourceExchange::Bullet => None,
+            // Measured 2026-12-26 on live wss://tradingapi.bullet.xyz/ws:
+            // 98.4% (1,314/1,336, 5 markets) and 98.7% (863/874, 3 markets) of
+            // exact-drop matches arrived trade-first (median 49-54 ms before the
+            // 100 ms conflated @depth100 update), and 0 ms minimizes mismatches.
+            // See level-venue-measurements.md.
+            SourceExchange::Bullet => levels(false, 0),
             // Gum's image leads the print it shows by a few milliseconds. The
             // lead needs a longer recording before a queue model relies on it.
             SourceExchange::Gum => None,
