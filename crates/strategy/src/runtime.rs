@@ -946,9 +946,12 @@ impl StrategyRuntime {
                         .any(|event| event.event == ActorOrderEventKind::ModifyOvertaken)
                     || owned.iter().any(|event| {
                         // A retry is a standalone cancel. Its refusal can
-                        // still leave a risk-increasing quote on the book.
+                        // still leave a risk-increasing quote on the book,
+                        // or one whose edge is unknown.
                         matches!(event.event, ActorOrderEventKind::CancelRejected { .. })
                             && (allows_only_cancels
+                                || (ctx.edge_signal.is_some()
+                                    && ctx.edge_signal_number().is_none())
                                 || (ctx.mode == StrategyMode::ReducePosition
                                     && !side_reduces_position(event.side, ctx.instrument_position)))
                     });

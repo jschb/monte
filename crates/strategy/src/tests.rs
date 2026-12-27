@@ -2937,6 +2937,89 @@ fn edge_signal_alone_maintains_reprices_pulls_and_restores_quotes() {
 }
 
 #[test]
+fn a_refused_cancel_is_retried_while_the_edge_signal_is_invalid() {
+    for (mode, levels) in [
+        ("modify", 1),
+        ("cancel_and_submit", 1),
+        ("cancel_then_submit", 1),
+        ("submit_then_cancel", 1),
+        ("cancel_and_submit", 2),
+    ] {
+        let json = r#"{
+            "actors": [{"type":"Quoter","id":"Quoter:q","instrument":"KURU2.MONUSDC",
+                "valuation":"Midpoint:fair","quantity":10,"baseline_edge_bps":50,
+                "edge_signal":"Midpoint:edge","max_edge_bps":200,
+                "prop_skew_entry":0,"prop_skew_exit":0,"iterations_widen":1,
+                "iterations_max":4,"prop_maintain":0.5,"post_only":true,"price_change_mode":"MODE",
+                "num_levels":LEVELS,"level_spacing":0.1}],
+            "signals": [
+                {"type":"Midpoint","id":"Midpoint:fair","instrument":"COINBASE.MONUSD"},
+                {"type":"Midpoint","id":"Midpoint:edge","instrument":"OKX.MONUSDT"}
+            ],
+            "feeds":[{"instrument":"KURU2.MONUSDC"},{"instrument":"COINBASE.MONUSD"},
+                {"instrument":"OKX.MONUSDT"}],
+            "pnl_monitor_params":{"drawdown_reduce":500,"drawdown_shutdown":1500,
+                "pnl_mark_resume_delay_seconds":0}
+        }"#
+        .replace("MODE", mode)
+        .replace("LEVELS", &levels.to_string());
+        let mut engine = StrategyEngine::from_config(
+            &StrategyConfig::from_json(&json).unwrap(),
+            &RuntimeBuildOptions::new(0.01),
+            &SignalRegistry::with_builtins(),
+        )
+        .unwrap();
+        engine
+            .on_market_data_packet(MarketDataPacket::book_snapshot(BookSnapshot::new(
+                1,
+                "KURU2.MONUSDC",
+                [FeedBookLevel::aggregate(90., 10.)],
+                [FeedBookLevel::aggregate(110., 10.)],
+            )))
+            .unwrap();
+        move_reference_engine_fair(&mut engine, 2, 100.);
+        let quotes = engine
+            .on_market_data_packet(reference_packet(3, Some(102.)))
+            .unwrap()
+            .order_requests;
+        assert_eq!(quotes.len(), 2 * levels, "{mode}");
+        for (i, request) in quotes.iter().enumerate() {
+            engine
+                .on_order_event(OrderEvent::Accepted {
+                    timestamp: 4,
+                    internal_order_id: request.internal_order_id().clone(),
+                    venue_order_id: VenueOrderId::from(format!("v{i}")),
+                    transaction_hash: None,
+                })
+                .unwrap();
+        }
+
+        // The edge's book loses its ask, so every quote is canceled. The venue refuses
+        // one cancel, and nothing else happens.
+        let cancels = engine
+            .on_market_data_packet(reference_packet(5, None))
+            .unwrap()
+            .order_requests;
+        assert_eq!(cancels.len(), 2 * levels, "{mode}");
+        let refused = cancels[0].internal_order_id().clone();
+        let retry = engine
+            .on_order_event(OrderEvent::CancelRejected {
+                timestamp: 6,
+                internal_order_id: refused.clone(),
+                reason: RejectReason::VenueError("refused".into()),
+                transaction_hash: None,
+            })
+            .unwrap()
+            .order_requests;
+        assert!(
+            matches!(retry.as_slice(), [OrderRequest::Cancel(cancel)]
+                if cancel.internal_order_id == refused),
+            "{mode} with {levels} level(s): {retry:?}"
+        );
+    }
+}
+
+#[test]
 fn a_side_valuation_change_alone_wakes_the_quoter_and_prices_its_side() {
     let (runtime, fair_values) = side_valuation_runtime(101.0, true, vec![]);
     let notifications = [SignalNotification {

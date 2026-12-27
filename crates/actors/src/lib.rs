@@ -166,6 +166,16 @@ impl ActorContext<'_> {
         self.fair_value.value.as_f64()
     }
 
+    /// The `edge_signal`'s value. `None` while it is invalid or not finite, or if the
+    /// Actor has none.
+    pub fn edge_signal_number(&self) -> Option<f64> {
+        self.edge_signal
+            .as_ref()
+            .filter(|snapshot| snapshot.is_valid)
+            .and_then(|snapshot| snapshot.value.as_f64())
+            .filter(|value| value.is_finite())
+    }
+
     /// The value one side is priced against: its own valuation where the
     /// Actor has one, else `fair_value`. `None` while `fair_value` or that
     /// side's valuation is invalid.
@@ -421,12 +431,9 @@ impl ActorParams {
     fn unskewed_edge_bps(&self, ctx: &ActorContext) -> Option<f64> {
         match (&ctx.edge_signal, self.max_edge_bps) {
             (None, None) => Some(self.baseline_edge_bps),
-            (Some(snapshot), Some(max)) if snapshot.is_valid => {
-                let value = snapshot.value.as_f64()?;
-                value
-                    .is_finite()
-                    .then(|| value.clamp(self.baseline_edge_bps, max))
-            }
+            (Some(_), Some(max)) => ctx
+                .edge_signal_number()
+                .map(|value| value.clamp(self.baseline_edge_bps, max)),
             _ => None,
         }
     }
