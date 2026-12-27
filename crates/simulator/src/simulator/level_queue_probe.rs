@@ -8,12 +8,11 @@ use crate::{
 };
 
 /// Public wrapper around [`LevelQueuePosition`] for a single resting order
-/// evaluated under a configured [`LevelQueueModel`] and exponent.
+/// evaluated under a configured [`LevelQueueModel`].
 #[derive(Clone, Debug, PartialEq)]
 pub struct LevelQueueEstimate {
     position: LevelQueuePosition,
     model: LevelQueueModel,
-    exponent: f64,
 }
 
 impl LevelQueueEstimate {
@@ -21,16 +20,13 @@ impl LevelQueueEstimate {
     pub fn joining(
         quantity: f64,
         model: LevelQueueModel,
-        exponent: f64,
     ) -> Result<Self, OrderBookExchangeSimulatorConfigError> {
         OrderBookExchangeSimulatorConfig::new(0, 0)
             .with_level_queue_model(model)
-            .with_level_cancel_ahead_exponent(exponent)
             .validate()?;
         Ok(Self {
             position: LevelQueuePosition::joining(Some(quantity.max(0.0))),
             model,
-            exponent,
         })
     }
 
@@ -43,8 +39,7 @@ impl LevelQueueEstimate {
     /// Apply an aggregate L2 level update showing `quantity` at the order's
     /// price.
     pub fn on_level(&mut self, quantity: f64) {
-        self.position
-            .on_level(quantity, self.model, self.exponent, None);
+        self.position.on_level(quantity, self.model, None);
     }
 
     /// Clear the queue when a trade prints through this price level.
@@ -60,41 +55,30 @@ impl LevelQueueEstimate {
     pub fn model(&self) -> LevelQueueModel {
         self.model
     }
-
-    pub fn exponent(&self) -> f64 {
-        self.exponent
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::DEFAULT_LEVEL_CANCEL_AHEAD_EXPONENT;
+
+    fn power(cancel_ahead_exponent: f64) -> LevelQueueModel {
+        LevelQueueModel::Power {
+            cancel_ahead_exponent,
+        }
+    }
 
     #[test]
-    fn validates_model_and_exponent() {
-        assert!(LevelQueueEstimate::joining(10.0, LevelQueueModel::Power, 0.0).is_err());
-        assert!(LevelQueueEstimate::joining(10.0, LevelQueueModel::Power, f64::NAN).is_err());
-        assert!(LevelQueueEstimate::joining(10.0, LevelQueueModel::RiskAverse, 3.0).is_err());
-        assert!(
-            LevelQueueEstimate::joining(
-                10.0,
-                LevelQueueModel::RiskAverse,
-                DEFAULT_LEVEL_CANCEL_AHEAD_EXPONENT,
-            )
-            .is_ok()
-        );
+    fn validates_the_model() {
+        assert!(LevelQueueEstimate::joining(10.0, power(0.0)).is_err());
+        assert!(LevelQueueEstimate::joining(10.0, power(f64::NAN)).is_err());
+        assert!(LevelQueueEstimate::joining(10.0, power(3.0)).is_ok());
+        assert!(LevelQueueEstimate::joining(10.0, LevelQueueModel::RiskAverse).is_ok());
     }
 
     #[test]
     fn estimate_tracks_trades_joins_and_cancels() {
-        let mut power = LevelQueueEstimate::joining(50.0, LevelQueueModel::Power, 2.0).unwrap();
-        let mut averse = LevelQueueEstimate::joining(
-            50.0,
-            LevelQueueModel::RiskAverse,
-            DEFAULT_LEVEL_CANCEL_AHEAD_EXPONENT,
-        )
-        .unwrap();
+        let mut power = LevelQueueEstimate::joining(50.0, power(2.0)).unwrap();
+        let mut averse = LevelQueueEstimate::joining(50.0, LevelQueueModel::RiskAverse).unwrap();
 
         // 50 joins behind -> level 100.
         power.on_level(100.0);

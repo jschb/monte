@@ -26,7 +26,7 @@ use monte_engine::{
 };
 use monte_feed::{CrossingEvidence, OrderBookUpdate, TradeUpdate};
 use monte_market_data::replay::HistoricalMarketDataReader;
-use monte_simulator::{DEFAULT_LEVEL_CANCEL_AHEAD_EXPONENT, LevelQueueEstimate, LevelQueueModel};
+use monte_simulator::{DEFAULT_CANCEL_AHEAD_EXPONENT, LevelQueueEstimate, LevelQueueModel};
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
@@ -41,29 +41,30 @@ const MINUTE_NS: Timestamp = 60 * NS_PER_SEC;
 struct ModelSpec {
     name: &'static str,
     model: LevelQueueModel,
-    exponent: f64,
 }
 
 const MODELS: [ModelSpec; 4] = [
     ModelSpec {
         name: "power, exponent 1",
-        model: LevelQueueModel::Power,
-        exponent: 1.0,
+        model: LevelQueueModel::Power {
+            cancel_ahead_exponent: 1.0,
+        },
     },
     ModelSpec {
         name: "power, exponent 2 (default)",
-        model: LevelQueueModel::Power,
-        exponent: DEFAULT_LEVEL_CANCEL_AHEAD_EXPONENT,
+        model: LevelQueueModel::Power {
+            cancel_ahead_exponent: DEFAULT_CANCEL_AHEAD_EXPONENT,
+        },
     },
     ModelSpec {
         name: "power, exponent 3",
-        model: LevelQueueModel::Power,
-        exponent: 3.0,
+        model: LevelQueueModel::Power {
+            cancel_ahead_exponent: 3.0,
+        },
     },
     ModelSpec {
         name: "risk_averse",
         model: LevelQueueModel::RiskAverse,
-        exponent: DEFAULT_LEVEL_CANCEL_AHEAD_EXPONENT,
     },
 ];
 
@@ -107,7 +108,7 @@ struct Probe {
 impl Probe {
     fn new(born_ns: Timestamp, place: u64, quantity: f64, horizons_sec: &[u64]) -> Self {
         let estimates = MODELS.map(|spec| {
-            LevelQueueEstimate::joining(quantity, spec.model, spec.exponent)
+            LevelQueueEstimate::joining(quantity, spec.model)
                 .expect("built-in model specs are valid")
         });
         Self {
