@@ -239,6 +239,7 @@ fn tick_stream_and_reader(instrument: &str) -> Option<(&'static str, String, Rea
         "BINANCE" => ("binance/spot/events", tick_size_field),
         "BITGET" if monte_core::is_perp_symbol(symbol) => ("bitget/perp/events", tick_size_field),
         "BITGET" => ("bitget/spot/events", tick_size_field),
+        "BULLET" => ("bullet/perp/events", tick_size_field),
         "BYBIT" if monte_core::is_perp_symbol(symbol) => ("bybit/linear/events", tick_size_field),
         "BYBIT" => ("bybit/spot/events", tick_size_field),
         "EDGEX" => ("edgex/perp/events", tick_size_field),
@@ -1493,6 +1494,17 @@ mod tests {
             recorded_tick_sizes(&root, "KRAKEN.BTCUSD", 10, 90)
                 .unwrap()
                 .is_empty()
+        );
+
+        // Bullet perp (invented data).
+        let bullet_dir = root.join("bullet/perp/events/BTC-USD/1970/01/01");
+        write_segment(
+            &bullet_dir.join("1_100.avro"),
+            &json!({"instrument": "BULLET.BTCUSDCP", "tick_size": "0.5"}),
+        );
+        assert_eq!(
+            recorded_tick_sizes(&root, "BULLET.BTCUSDCP", 10, 90).unwrap(),
+            vec![0.5]
         );
 
         // Hyperliquid is excluded -> empty.

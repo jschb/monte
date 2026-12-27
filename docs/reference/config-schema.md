@@ -475,7 +475,7 @@ the replay window, `tick_sizes` must be set to a common multiple.
 
 Recorded ticks are read from:
 
-- `tick_size`: ATLAS, Aster (read from its definition, though unused for now because Aster cannot be simulated yet), Based, Binance, Bitget, Bybit, EdgeX, Kraken, OKX, Ondo
+- `tick_size`: ATLAS, Aster (read from its definition, though unused for now because Aster cannot be simulated yet), Based, Binance, Bitget, Bullet (read from its definition, though unused for now because Bullet cannot be simulated yet), Bybit, EdgeX, Kraken, OKX, Ondo
 - `price_tick`: Extended, Phoenix, QFEX, Travix
 - `quote_increment`: Coinbase
 - `10^-price_decimals`: Lighter
