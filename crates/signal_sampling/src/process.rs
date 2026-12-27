@@ -238,9 +238,8 @@ pub(crate) struct SignalSamplingProcess {
     end_ns: Timestamp,
     samplers: Vec<SamplerNode>,
     lookaheads: Vec<LookaheadNode>,
-    /// Pending time lookaheads, one queue per lookahead. A lookahead's delay
-    /// is fixed and rows are appended in time order, so each queue's targets
-    /// are already in order.
+    /// One queue per time lookahead, ordered by target even when replay
+    /// delivers packets with decreasing timestamps.
     time_lookahead_queues: Vec<VecDeque<PendingTimeLookahead>>,
     trade_count_lookaheads: EventClockLookaheadState,
     bbo_price_change_lookaheads: EventClockLookaheadState,
@@ -693,6 +692,14 @@ impl SignalSamplingProcess {
         self.profile.set_enabled(enabled);
     }
 
+    /// The signals whose notifications sampling reads. Every other signal's
+    /// value is read from its snapshot when a row is written.
+    pub(crate) fn notification_signals(&self) -> impl Iterator<Item = &SignalId> {
+        let clocks = self.lookaheads.iter().filter_map(LookaheadNode::clock_signal);
+        let impulses = self.samplers.iter().filter_map(SamplerNode::notification_signal);
+        clocks.chain(impulses)
+    }
+
     pub(crate) fn resolve_signal_indices(&mut self, engine: &MarketDataEngine) -> Result<()> {
         let signal_indices = self
             .signal_ids
@@ -894,7 +901,9 @@ impl SignalSamplingProcess {
         if tick.has_time_clock() {
             let notifications =
                 engine.on_time_clock(tick.timestamp_ns, &tick.time_clock_intervals_ns);
-            self.record_signal_notifications(&notifications);
+            if self.has_signal_lookaheads {
+                self.record_signal_notifications(&notifications);
+            }
             run_before_end_of_packet_sampling(engine, self);
             self.update_end_of_packet_samplers(&mut sampler_fired, engine);
         } else {
@@ -1333,11 +1342,18 @@ impl SignalSamplingProcess {
                         let queue = &mut self.time_lookahead_queues[lookahead_index];
                         let target_ns =
                             instance.time_target().expect("time lookahead has a target");
-                        debug_assert!(queue.back().is_none_or(|last| last.target_ns <= target_ns));
-                        queue.push_back(PendingTimeLookahead {
+                        let pending = PendingTimeLookahead {
                             target_ns,
                             row_index,
-                        });
+                        };
+                        // Fixed delays normally let us append. Replay preserves file
+                        // order, so a late packet can have an earlier target.
+                        if queue.back().is_some_and(|last| last.target_ns > target_ns) {
+                            let index = queue.partition_point(|item| item.target_ns <= target_ns);
+                            queue.insert(index, pending);
+                        } else {
+                            queue.push_back(pending);
+                        }
                     }
                     LookaheadKind::TradeCount => {
                         let instrument = instance

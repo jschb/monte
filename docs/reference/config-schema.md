@@ -437,7 +437,7 @@ mixed.
 | `tick_sizes` | no | Map of instrument to price step. Must be a positive whole multiple of every recorded tick in `[start_ns, end_ns]`; when omitted, uses the recorded tick if available, else `default_tick_size` with a warning. See [Tick sizes](#tick-sizes). |
 | `size_steps` | no | Map of instrument to quantity step. An Actor's orders that reduce a position are rounded to it. Default: [from the recording](#order-rules-from-the-recording). |
 | `min_order_notionals` | no | Map of instrument to the smallest order value allowed (`price × quantity`), in the quote currency. Default: [from the recording](#order-rules-from-the-recording). |
-| `fees_bps` | no | Map of instrument to fees in bps of the order's value, such as `{"KURU2.MONUSDC": {"maker": 0, "taker": 1}}`. `maker` applies when a resting order fills, `taker` when an order trades at once, and a negative fee is a rebate paid to you. Default: the venue's lowest-volume tier, in `crates/venues/src/fees.rs`. Leaving out one side keeps its default. An instrument with no default must give both. Each must be under 100 bps, and name a simulated instrument. |
+| `fees_bps` | no | Map of instrument to fees in bps of the order's value, such as `{"KURU2.MONUSDC": {"maker": 0, "taker": 1}}`. `maker` applies when a resting order fills, `taker` when an order trades at once, and a negative fee is a rebate paid to you. Default: the venue's lowest-volume tier, in `crates/venues/src/fees.rs`. Leaving out one side keeps its default. An instrument with no default must give both, except `PENDLELOB`, which can give only `taker_per_year`: the market's annual taker fee, from 0 to 500 bps, the most Pendle sets. The simulator scales it by the time left (see [Pendle LOB](../venues/market-data/pendle-lob.md#simulation)). Each other fee must be under 100 bps, and name a simulated instrument. |
 | `gas` | no | Map of KURU2 instrument to transaction costs. See [Gas](#gas). Default: none. |
 | `include_funding` | no | Apply [funding](../operations/data-backfill/README.md#perpetual-funding), the periodic payments between long and short holders of a perpetual, and add `funding_quote` to the summary. Fails for a perpetual without funding support. Default `false`. |
 | `funding_root` | no | Where the funding history is. Default: `MONTE_FUNDING_ROOT`, or else the `univ` directory beside `market_data_root`. |
@@ -483,7 +483,7 @@ in between.
 
 Recorded ticks are read from:
 
-- `tick_size`: ATLAS, Aster (read from its definition, though unused for now because Aster cannot be simulated yet), Based, Binance, Bitget, Bullet (read from its definition, though unused for now because Bullet cannot be simulated yet), Bybit, EdgeX, Kraken, OKX, Ondo
+- `tick_size`: ATLAS, Aster (read from its definition, though unused for now because Aster cannot be simulated yet), Based, Binance, Bitget, Bullet, Bybit, Crypto.com, EdgeX, Gate, Kraken, KuCoin, OKX, Ondo
 - `price_tick`: Extended, Phoenix, QFEX, Travix
 - `quote_increment`: Coinbase
 - `10^-price_decimals`: Lighter
@@ -492,11 +492,10 @@ Recorded ticks are read from:
 - `tick_size / 10^price_decimals`: Aftermath Perps
 
 Venues without a single fixed recorded tick here fall back to
-`default_tick_size` with a warning when `tick_sizes` is unset: Hyperliquid
-(price-level-dependent grid), Polymarket (tick can change mid-recording),
-Kalshi (multiple price-range steps), Uniswap and other AMMs, Crystal, Kuru v1
-(no fixed tick in recorded definitions), and Gate, Crypto.com, KuCoin, Upbit
-(not in the recorded-rules table).
+`default_tick_size` with a warning when `tick_sizes` is unset: Hyperliquid and
+Upbit (price-level-dependent grid), Polymarket (tick can change mid-recording),
+Kalshi (multiple price-range steps), and Uniswap and other AMMs, Crystal, Kuru
+v1 (no fixed tick in recorded definitions).
 
 ### Gas
 
@@ -526,7 +525,7 @@ Each simulator stands in for the venue of one instrument:
 | --- | --- | --- |
 | `instrument` | required | The instrument whose orders it fills. |
 | `latency_model` | required | How long requests and responses take. See [Simulator Timing](#simulator-timing). |
-| `level_queue_model` | `{"type": "power"}` | Level venues only. Which orders are assumed to cancel when a price level shrinks without a trade: see below. |
+| `level_queue_model` | `{"type": "power"}` | Level venues only. How much of a price level is assumed to be ahead of your order: see below. |
 | `account_type` | `"premium"` | Lighter only: `"premium"`, `"standard"` or `"plus"`. Sets the default fees, not the latency. |
 | `order_entry_mode` | `"single_key"` | `"split_maker_taker"` simulates separate maker and taker keys, on Lighter Premium only. |
 
@@ -547,8 +546,13 @@ parameters:
   must be positive.
 - `"risk_averse"` assumes cancels come from behind you first, so you fill later.
   It has no parameters.
+- `"pendle_front"` is for `PENDLELOB` only. Your order joins ahead of the
+  quantity its level shows, so no cancel is ahead of it. The other two join
+  behind. Pendle publishes no rule for makers at one rate, so compare it with
+  `"power"` to see how much the result depends on that place. The two runs are
+  not strict bounds. It has no parameters.
 
-[Level Venues](../concepts/simulator-fill-model/level-venues.md) explains both.
+[Level Venues](../concepts/simulator-fill-model/level-venues.md) explains all three.
 
 **Not every venue can be simulated.** An instrument without a fill model is
 rejected. [Simulator Fill Model](../concepts/simulator-fill-model/README.md#scope)

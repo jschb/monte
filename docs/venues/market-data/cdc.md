@@ -6,7 +6,7 @@ Live-only incremental level-book and trade feed for Crypto.com Exchange spot pai
 | --- | --- |
 | **Products & IDs** | Spot pairs (`CDC.BTCUSD`, `CDC.BTCUSDT`) and linear perpetual swaps (`CDC.BTCUSDP`, `CDC.MONUSDP`) |
 | **Book** | Incremental deltas (`book.<instrument_name>.50`, `SNAPSHOT_AND_UPDATE`, 50 levels/side at 10 ms cadence, `pu`/`u`-sequenced) plus 1-minute full book images; capped at `max_book_depth_bps` (200 bps default) |
-| **Trades vs. book** | **Trades lead** — the Engine applies each trade to the book on arrival |
+| **Trades vs. book** | **Trades lead** — the Engine applies each trade to the book on arrival. [RPI trades](../../checklists/new-market-data-source.md#rpi-trades): none in the venue's API docs on 2026-12-27 |
 | **Per-event updates** | **No** for book (`book.<instrument>.50` conflates deltas every 10 ms); **Yes** for trades (`trade` emits per-fill entries, batched in WebSocket frames). |
 | **Same-event correlation** | **No** — book rows archive `u` in `sourceSequence` while trades set `sourceSequence = null` and carry `tradeId` (`d`); no order or match ID links trades to each other or to a book diff. |
 | **Venue time ⇒ distinct event** | **No** — 10 ms book diffs carry a single `tt` (falling back to publish `t`; synthetic minute images use `receivedTimestampNs`), so a trade's `t` routinely differs from the book diff reflecting it. |
@@ -18,7 +18,7 @@ Live-only incremental level-book and trade feed for Crypto.com Exchange spot pai
 | **Tardis support** | [Yes](tardis.md) |
 
 ::: warning Watch out
-- **Subscribe-reply historical trades & newest-first batches:** `trade.<instrument_name>` returns the last 50 historical trades on subscribe (`id > 0`) and sends multi-trade batches newest-first. The recorder drops `id > 0` replies, guards with `INITIAL_LOOKBACK_SECONDS` (5 s default), and reverses descending batches.
+- **Subscribe-reply historical trades & newest-first batches:** `trade.<instrument_name>` returns the last 50 historical trades on subscribe (`id > 0`) and sends multi-trade batches newest-first. The recorder drops `id > 0` replies, guards with `INITIAL_LOOKBACK_SECONDS` (5 s default), and preserves the order of the remaining trades in Avro and NATS.
 - **Live-only:** a stopped recorder leaves a permanent gap that only an independent recording can fill.
 :::
 
@@ -42,7 +42,7 @@ Live-only incremental level-book and trade feed for Crypto.com Exchange spot pai
 ### Trades and book alignment
 
 - **Public trades (`trade.<instrument_name>`):** returns the last 50 historical trades in the initial subscribe reply (carrying the subscribe request's positive `id`) and then pushes live trades with `id: -1`. The recorder drops the initial historical reply (`id > 0`) and guards against stale prints with `INITIAL_LOOKBACK_SECONDS` (default 5 s).
-- **Side & batch ordering:** Crypto.com reports `s` as the taker (aggressor) side (`"BUY"` / `"SELL"`). Multi-trade `data` arrays arrive newest-first; the recorder reverses descending batches so trades are archived and published oldest-first.
+- **Side & batch ordering:** Crypto.com reports `s` as the taker (aggressor) side (`"BUY"` / `"SELL"`). Live and replay parsers reverse a marked batch if the first trade is newer than the last. They compare execution times, then trade IDs numerically when both are numbers and lexically otherwise. Older unmarked recordings already have the intended order.
 - **Trades lead the book:** public trades push immediately while book updates batch on a 10 ms cadence, so live trades arrive ahead of the book update that reflects them (the latest prior book update's `tt` trails `trade.t` by a median of 9 to 10 ms). On fixture recordings of `BTC_USD` (683 trades) and `BTCUSD-PERP` (398 trades) from 2026-12-07, no trade arrived after a book update stamped later than the trade, and the next change at the traded level cut it in 82% of spot trades and 88% of perpetual trades; see [Handling Leading Trades](../../analysis/leading-trades.md#cdc).
 - **Local trade book-cleaning:** `SourceExchange::trades_lead_the_book` is `true` for CDC.
 

@@ -1,6 +1,7 @@
 mod level_queue;
 mod level_venue;
 mod pendle_amm;
+mod pendle_fee;
 mod pendle_lob;
 pub(crate) use pendle_lob::PendleRest;
 mod traits;
@@ -190,6 +191,7 @@ pub struct OrderBookExchangeSimulator {
     queue_model: QueueModel,
     /// The venue's levels, on a level venue. Empty otherwise.
     level_book: LevelBook,
+    clmm_curves: BTreeMap<LevelKey, monte_feed::CurveRange>,
     /// Per-bucket exact-price depth and cached pricing clock for `PENDLELOB`,
     /// kept empty on all price-keyed venues.
     pendle_lob: pendle_lob::PendleLobState,
@@ -235,10 +237,19 @@ impl OrderBookExchangeSimulator {
         config.assert_valid();
         let instrument = instrument.into();
         let exchange = SourceExchange::from_instrument(&instrument);
+        assert!(
+            exchange == SourceExchange::PendleLob || config.taker_fee_per_year_bps.is_none(),
+            "taker_fee_per_year_bps is only supported on PENDLELOB instruments; got {instrument}"
+        );
         let is_lighter = exchange == SourceExchange::Lighter;
         assert!(
             is_lighter || (config.lighter_account_type.is_none() && !config.split_maker_taker),
             "lighter_account_type is only supported on Lighter instruments; got {instrument}"
+        );
+        assert!(
+            config.level_queue_model.supports(&instrument),
+            "level_queue_model pendle_front is only supported on PENDLELOB instruments; got \
+             {instrument}"
         );
         let queue_model =
             QueueModel::for_instrument(&instrument).unwrap_or(QueueModel::OrderByOrder);
@@ -251,6 +262,7 @@ impl OrderBookExchangeSimulator {
             is_lighter,
             last_fifo_visible_timestamp: [0; 2],
             queue_model,
+            clmm_curves: BTreeMap::new(),
             level_book: LevelBook::new(match queue_model {
                 QueueModel::Levels(feed) => feed,
                 QueueModel::PendleLob(model) => model.feed,
@@ -1032,11 +1044,7 @@ impl OrderBookExchangeSimulator {
             return;
         }
         if matches!(self.queue_model, QueueModel::Levels(_) | QueueModel::Clmm) {
-            let price = if matches!(self.queue_model, QueueModel::Clmm) {
-                level_venue::clmm_degross_price(resting_side, update.price, self.clmm_fee_rate())
-            } else {
-                self.level_book.feed().matching_price(update.price)
-            };
+            let price = self.level_book.feed().matching_price(update.price);
             self.fill_level_trade(
                 update.timestamp,
                 resting_side,
@@ -1601,7 +1609,8 @@ impl OrderBookExchangeSimulator {
             return 0.0;
         };
         let fill_id = self.next_fill_id();
-        let fee_quote = self.config.fees.fee_quote(liquidity, price * fill_quantity);
+        let price = self.settled_price(liquidity, side, price, fill_quantity);
+        let fee_quote = self.fill_fee_quote(liquidity, side, price, fill_quantity, timestamp);
         self.fill_count += 1;
         if self.retain_logs {
             self.order_log.push(SimulatedOrderLogRecord::filled(
@@ -1863,7 +1872,8 @@ impl OrderBookExchangeSimulator {
             },
             None,
         );
-        if pending.immediate_or_cancel || !self.crossing_orders_rest() {
+        let crossing_rests = !pending.immediate_or_cancel && self.crossing_orders_rest();
+        if !crossing_rests && (!pending.post_only || !matches!(self.queue_model, QueueModel::Clmm)) {
             self.match_crossing_order(pending.visible_timestamp, &local_order_id, pending.held);
         }
         if pending.immediate_or_cancel {
@@ -2043,6 +2053,12 @@ impl OrderBookExchangeSimulator {
         Option<pendle_lob::PendleRest>,
         f64,
     ) {
+        if matches!(self.queue_model, QueueModel::Clmm) {
+            let edge = self
+                .clmm_maker_edge(side, price)
+                .map_or(price, |(edge, _)| edge);
+            return (None, None, edge);
+        }
         match self.queue_model {
             QueueModel::PendleLob(model) => {
                 let rate = self.pendle_lob.join(model, side, price, timestamp);
@@ -2103,7 +2119,16 @@ impl OrderBookExchangeSimulator {
     ) -> Option<CrossedRealLiquidity> {
         match self.queue_model {
             QueueModel::OrderByOrder => self.crossed_real_liquidity(taker_side, limit_price),
-            QueueModel::Levels(_) | QueueModel::Clmm | QueueModel::PendleAmm(_) => {
+            QueueModel::Clmm => {
+                if let Some((_, crosses)) = self.clmm_maker_edge(taker_side, limit_price) {
+                    return crosses.then_some(CrossedRealLiquidity::MarketData);
+                }
+                // Legacy or synthetic snapshots without a tick grid.
+                self.clmm_quote(taker_side, limit_price, f64::MAX)
+                    .map(|_| CrossedRealLiquidity::MarketData)
+                    .or_else(|| self.level_book.crossed_liquidity(taker_side, limit_price))
+            }
+            QueueModel::Levels(_) | QueueModel::PendleAmm(_) => {
                 self.level_book.crossed_liquidity(taker_side, limit_price)
             }
             // Posting takes nothing there, whatever the price.
@@ -2112,7 +2137,8 @@ impl OrderBookExchangeSimulator {
     }
 
     /// Where a new order at `key` joins: behind the last real order there on
-    /// an order-by-order venue, behind the level's quantity on a level venue,
+    /// an order-by-order venue, behind the level's quantity on a level venue
+    /// (or ahead of it under `LevelQueueModel::PendleFront`),
     /// or with no FIFO queue ahead on a CLMM (liquidity fills pro-rata / on
     /// crossing rather than waiting behind earlier orders).
     fn queue_back(
@@ -2129,10 +2155,13 @@ impl OrderBookExchangeSimulator {
             ),
             QueueModel::PendleLob(model) => (
                 None,
-                Some(LevelQueuePosition::joining(pendle_rest.and_then(|rest| {
-                    self.pendle_lob
-                        .queue_depth(&self.level_book, model, key.side(), rest)
-                }))),
+                Some(LevelQueuePosition::joining_pendle(
+                    pendle_rest.and_then(|rest| {
+                        self.pendle_lob
+                            .queue_depth(&self.level_book, model, key.side(), rest)
+                    }),
+                    self.config.level_queue_model,
+                )),
             ),
             QueueModel::Levels(_) => (
                 None,
@@ -2429,7 +2458,9 @@ impl OrderBookExchangeSimulator {
             return;
         }
         self.live_orders.insert(replacement.child.clone(), order);
-        if !self.crossing_orders_rest() {
+        if !self.crossing_orders_rest()
+            && (!pending.post_only || !matches!(self.queue_model, QueueModel::Clmm))
+        {
             self.match_crossing_order(timestamp, &replacement.child, false);
         }
     }

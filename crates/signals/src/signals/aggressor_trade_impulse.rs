@@ -409,6 +409,7 @@ fn extract_aggressor_trade(event: &MarketDataUpdate) -> Option<(u64, TradeUpdate
                 | PublicTradeUpdate::Bybit(_)
                 | PublicTradeUpdate::Okx(_)
                 | PublicTradeUpdate::KalshiBlock(_)
+                | PublicTradeUpdate::Rpi(_)
                 | PublicTradeUpdate::TradeUpdate(_) => {
                     fnv1a_key(0, trade.side, &fallback_ts.to_le_bytes(), &[])
                 }
@@ -691,6 +692,26 @@ mod tests {
         assert_eq!(graph.signal_value(&SignalId::from("qty")), Some(SignalValue::Number(5.0)));
         assert_eq!(graph.signal_value(&SignalId::from("buy_not")), Some(SignalValue::Number(0.0)));
         assert_eq!(graph.signal_value(&SignalId::from("sell_not")), Some(SignalValue::Number(10.0)));
+    }
+
+    /// A KuCoin taker order can fill ordinary orders, then RPI ones.
+    #[test]
+    fn combines_ordinary_and_rpi_fills_of_one_kucoin_order() {
+        let inst = "KUCOIN.XRPUSDTP";
+        let configs = vec![cfg("qty", inst, "quantity"), cfg("cnt", inst, "count")];
+        let mut graph = SignalGraph::from_configs(&configs, &SignalRegistry::with_builtins())
+            .expect("graph");
+        let trade = |quantity| TradeUpdate::new(10_000, Side::Sell, 0.80147, quantity);
+        for fill in [
+            PublicTradeUpdate::TradeUpdate(trade(7.0)),
+            PublicTradeUpdate::Rpi(trade(6.0)),
+        ] {
+            let mut update = MarketDataUpdate::public_trade_update(inst, fill);
+            update.header.venue_timestamp_ns = Some(9_000);
+            graph.on_market_data_update(&update);
+        }
+        assert_eq!(graph.signal_value(&SignalId::from("qty")), Some(SignalValue::Number(13.0)));
+        assert_eq!(graph.signal_value(&SignalId::from("cnt")), Some(SignalValue::Number(2.0)));
     }
 
     #[test]

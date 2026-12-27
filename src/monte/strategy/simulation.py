@@ -29,8 +29,9 @@ class SimulatorConfig:
     # matches on.
     latency_model: LatencyModel
     _: KW_ONLY
-    # Level venues only: whether canceled quantity was ahead of a simulated
-    # order. None keeps the simulator default, PowerQueue().
+    # Level venues only: how much of a level is ahead of a simulated order.
+    # None keeps the simulator default, PowerQueue(). PendleFrontQueue() is for
+    # PENDLELOB only.
     level_queue_model: LevelQueueModel | None = None
     # Lighter only: "premium" (default), "standard", or "plus". Sets the fee tier.
     account_type: Literal["premium", "standard", "plus"] | None = None
@@ -47,8 +48,8 @@ class SimulatorConfig:
             self.level_queue_model, LevelQueueModel
         ):
             raise TypeError(
-                f"{self.instrument}: level_queue_model must be a PowerQueue or "
-                f"RiskAverseQueue, not {self.level_queue_model!r}"
+                f"{self.instrument}: level_queue_model must be a PowerQueue, "
+                f"RiskAverseQueue or PendleFrontQueue, not {self.level_queue_model!r}"
             )
 
     def to_dict(self) -> JsonObject:
@@ -283,7 +284,8 @@ class StrategySimulationBatch:
     #: Fees to simulate in place of an instrument's default (its venue's
     #: lowest-volume tier), in bps of notional: ``{"KURU2.MONUSDC": {"maker":
     #: 0, "taker": 1}}``. A side left out keeps the default; an instrument with
-    #: no default must give both.
+    #: no default must give both. ``PENDLELOB`` markets take their annual taker
+    #: fee instead: ``{"taker_per_year": 20.16}``.
     fees_bps: Mapping[str, Mapping[str, int | float]] = field(default_factory=dict)
     #: Gas to charge each listed KURU2 instrument's calls, as with ``direct``
     #: order entry: ``{"KURU2.MONUSDC": {"priority_fee_gwei": 2}}``. Unlisted
@@ -438,7 +440,8 @@ class StrategySimulation:
     #: Fees to simulate in place of an instrument's default (its venue's
     #: lowest-volume tier), in bps of notional: ``{"KURU2.MONUSDC": {"maker":
     #: 0, "taker": 1}}``. A side left out keeps the default; an instrument with
-    #: no default must give both.
+    #: no default must give both. ``PENDLELOB`` markets take their annual taker
+    #: fee instead: ``{"taker_per_year": 20.16}``.
     fees_bps: Mapping[str, Mapping[str, int | float]] = field(default_factory=dict)
     #: Gas to charge each listed KURU2 instrument's calls, as with ``direct``
     #: order entry: ``{"KURU2.MONUSDC": {"priority_fee_gwei": 2}}``. Unlisted

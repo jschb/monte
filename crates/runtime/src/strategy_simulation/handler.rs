@@ -207,7 +207,7 @@ impl SimulationReplayHandler {
             && let Some(OrderEvent::Filled { timestamp, .. }) = &cycle.applied_order_event
         {
             markouts.mark_before(*timestamp, &self.runner.engine.market_data);
-            markouts.record_cycle_with_market_data(
+            markouts.record_cycle_with_marks(
                 cycle,
                 &self.runner.engine,
                 &self.runner.engine.market_data,
@@ -551,6 +551,17 @@ impl SimulationStrategyCase {
         }
     }
 
+    /// The signals this case would read alone: `current`, unless a peer's
+    /// deadline has moved the shared clock since the case last ran.
+    pub(super) fn seen<'a>(
+        &self,
+        deferred: &'a BTreeMap<Timestamp, DeferredNotifications>,
+        current: &'a BTreeMap<SignalId, SignalSnapshot>,
+    ) -> &'a BTreeMap<SignalId, SignalSnapshot> {
+        self.pending_since
+            .map_or(current, |start| &deferred[&start].fair_values)
+    }
+
     pub(crate) fn reads_feed(&self, instrument: &InstrumentId) -> bool {
         self.runner
             .engine
@@ -612,17 +623,10 @@ impl SimulationStrategyCase {
         fallback_timestamp: Timestamp,
         fair_values: &BTreeMap<SignalId, SignalSnapshot>,
         books: &BTreeMap<InstrumentId, BookEvent>,
-        market_data: &MarketDataEngine,
     ) -> Result<()> {
         let cycles = self.poll_venue_with_context(context, fair_values, books)?;
         for cycle in cycles {
-            self.record_order_event_cycle(
-                &cycle,
-                fallback_timestamp,
-                fair_values,
-                books,
-                market_data,
-            )?;
+            self.record_order_event_cycle(&cycle, fallback_timestamp, fair_values, books)?;
         }
         Ok(())
     }
@@ -666,7 +670,6 @@ impl SimulationStrategyCase {
         fallback_timestamp: Timestamp,
         fair_values: &BTreeMap<SignalId, SignalSnapshot>,
         books: &BTreeMap<InstrumentId, BookEvent>,
-        market_data: &MarketDataEngine,
     ) -> Result<()> {
         count_order_requests(
             &cycle.order_requests,
@@ -693,13 +696,8 @@ impl SimulationStrategyCase {
         if let Some(markouts) = &mut self.markouts
             && let Some(OrderEvent::Filled { timestamp, .. }) = &cycle.applied_order_event
         {
-            markouts.mark_before(*timestamp, market_data);
-            markouts.record_cycle_with_market_data(
-                cycle,
-                &self.runner.engine,
-                market_data,
-                *timestamp,
-            );
+            markouts.mark_before(*timestamp, fair_values);
+            markouts.record_cycle_with_marks(cycle, &self.runner.engine, fair_values, *timestamp);
         }
         record_latest_metrics_and_state(
             event_timestamp,
@@ -771,8 +769,11 @@ impl BatchHold {
 
 /// Cases that first deferred the same deadline share the starting values
 /// and all intervening notifications until their next evaluation.
-struct DeferredNotifications {
+pub(super) struct DeferredNotifications {
     before: ValuationBatch,
+    /// The signals before that deadline, which these cases still read: alone,
+    /// their clock would not have moved.
+    fair_values: BTreeMap<SignalId, SignalSnapshot>,
     notifications: Vec<SignalNotification>,
     waiting: usize,
 }
@@ -801,10 +802,9 @@ pub(crate) struct MultiSimulationReplayHandler {
     share_pnl_marks: bool,
     share_actor_notifications: bool,
     valuation_batch: ValuationBatch,
-    deferred: BTreeMap<Timestamp, DeferredNotifications>,
+    pub(super) deferred: BTreeMap<Timestamp, DeferredNotifications>,
     traded_prices: TradedBookPrices,
     packet_notifications: Vec<SignalNotification>,
-    packet_filter: Option<monte_signals::NotificationFilter>,
     warmup_started: bool,
     pending_warmup_marks: Option<BTreeMap<InstrumentId, f64>>,
     // Only replays with one common cutoff can cache this. None disables skipping,
@@ -829,7 +829,7 @@ pub(crate) struct MultiSimulationReplayHandler {
 
 impl MultiSimulationReplayHandler {
     pub(crate) fn new(
-        market_data: MarketDataEngine,
+        mut market_data: MarketDataEngine,
         cases: Vec<SimulationStrategyCase>,
         start_ns: Timestamp,
         profile_enabled: bool,
@@ -841,7 +841,7 @@ impl MultiSimulationReplayHandler {
         let mut profile = SimulationHandlerProfile::default();
         #[cfg(feature = "profiling")]
         profile.set_enabled(profile_enabled);
-        let fair_value_signal_ids = cases
+        let fair_value_signal_ids: Vec<SignalId> = cases
             .iter()
             .flat_map(|case| case.runner.engine.fair_value_signal_ids())
             .cloned()
@@ -859,7 +859,7 @@ impl MultiSimulationReplayHandler {
             && cases.iter().skip(1).all(|case| {
                 case.runner.engine.pnl_mark_signals == cases[0].runner.engine.pnl_mark_signals
             });
-        // Compare exactly the IDs used by the notification filter. A shared
+        // Compare exactly the IDs Actors check notifications for. A shared
         // PnL mark alone does not imply identical Actor valuations.
         fn valuations(case: &SimulationStrategyCase) -> impl Iterator<Item = &SignalId> {
             case.runner
@@ -890,9 +890,16 @@ impl MultiSimulationReplayHandler {
             &market_data,
             cases.iter().flat_map(|case| case.runner.engine.strategy.actors()),
         );
-        let packet_filter = market_data
-            .signal_graph
-            .notification_filter(cases.iter().flat_map(valuations));
+        // Cases read notifications only for Actor valuations and PnL marks.
+        // Without this, a change to any other signal at the packet's end
+        // would run every case and end the quiet state that lets later
+        // packets skip them.
+        let mut filter = Some(
+            market_data
+                .signal_graph
+                .notification_filter(fair_value_signal_ids.iter()),
+        );
+        market_data.signal_graph.swap_notification_filter(&mut filter);
         let has_markouts = cases.iter().any(|case| case.markouts.is_some());
         Self {
             market_data,
@@ -909,7 +916,6 @@ impl MultiSimulationReplayHandler {
             deferred: BTreeMap::new(),
             traded_prices,
             packet_notifications: Vec::new(),
-            packet_filter: Some(packet_filter),
             warmup_started: false,
             pending_warmup_marks: None,
             next_venue_work: shares_cutoff.then_some(0),
@@ -932,7 +938,12 @@ impl MultiSimulationReplayHandler {
         }
         for case in &mut self.cases {
             if let Some(markouts) = &mut case.markouts {
-                markouts.mark_before(timestamp, &self.market_data);
+                match case.pending_since {
+                    Some(start) => {
+                        markouts.mark_before(timestamp, &self.deferred[&start].fair_values);
+                    }
+                    None => markouts.mark_before(timestamp, &self.market_data),
+                }
             }
         }
     }
@@ -942,7 +953,10 @@ impl MultiSimulationReplayHandler {
             return;
         }
         for case in &mut self.cases {
-            if let Some(markouts) = &mut case.markouts {
+            // Alone, a waiting case would not have run at this time.
+            if case.pending_since.is_none()
+                && let Some(markouts) = &mut case.markouts
+            {
                 markouts.mark_overdue_after_update(timestamp, &self.market_data);
             }
         }
@@ -952,9 +966,11 @@ impl MultiSimulationReplayHandler {
         if !self.has_markouts {
             return;
         }
+        let current = self.fair_value_snapshots();
         for case in &mut self.cases {
+            let fair_values = case.seen(&self.deferred, &current);
             if let Some(markouts) = &mut case.markouts {
-                markouts.finish_at(end_ns, &self.market_data);
+                markouts.finish_at(end_ns, fair_values);
             }
         }
     }
@@ -1031,8 +1047,9 @@ impl MultiSimulationReplayHandler {
         let books = self.books();
         for (index, events) in events_by_case {
             let case = &mut self.cases[index];
+            let fair_values = case.seen(&self.deferred, &fair_values);
             let cycles =
-                case.process_order_events_with_context(context, events, &fair_values, &books)?;
+                case.process_order_events_with_context(context, events, fair_values, &books)?;
             for cycle in &cycles {
                 #[cfg(feature = "profiling")]
                 let record_start = profile_start(self.profile.enabled());
@@ -1040,13 +1057,7 @@ impl MultiSimulationReplayHandler {
                 {
                     self.profile.order_event_cycles += 1;
                 }
-                case.record_order_event_cycle(
-                    cycle,
-                    fallback_timestamp,
-                    &fair_values,
-                    &books,
-                    &self.market_data,
-                )?;
+                case.record_order_event_cycle(cycle, fallback_timestamp, fair_values, &books)?;
                 #[cfg(feature = "profiling")]
                 record_profile_counter(&mut self.profile.record_order_event_cycle, record_start);
             }
@@ -1143,12 +1154,13 @@ impl MultiSimulationReplayHandler {
             if !held.iter().any(|instrument| case.reads_feed(instrument)) {
                 continue;
             }
+            let fair_values = case.seen(&self.deferred, &fair_values);
             let mut cycle = case
                 .runner
                 .cancel_all_for_invalid_feed_with_context(
                     timestamp,
                     ActionTriggerType::StaleFeed,
-                    &fair_values,
+                    fair_values,
                     &books,
                 )
                 .map_err(|error| {
@@ -1157,7 +1169,7 @@ impl MultiSimulationReplayHandler {
                         case.name
                     )
                 })?;
-            case.record_strategy_cycle(timestamp, &mut cycle, &fair_values, None);
+            case.record_strategy_cycle(timestamp, &mut cycle, fair_values, None);
         }
         self.next_case_deadline = Self::earliest_deadline(&self.cases);
         Ok(())
@@ -1207,10 +1219,12 @@ impl MultiSimulationReplayHandler {
         if let Some(rows) = &settled {
             let marks = self.fair_value_snapshots();
             for case in &mut self.cases {
-                settle(&mut case.runner.engine, &case.runner.venue, rows, &marks)?;
+                let marks = case.seen(&self.deferred, &marks);
+                settle(&mut case.runner.engine, &case.runner.venue, rows, marks)?;
             }
         }
         self.valuation_batch.capture(&self.market_data);
+        let before = due.contains(&false).then(|| self.fair_value_snapshots());
         let signal_notifications = self.market_data.set_now_ns(timestamp);
         let fair_values = self.snapshots();
         let books = self.books();
@@ -1231,6 +1245,7 @@ impl MultiSimulationReplayHandler {
                             .entry(timestamp)
                             .or_insert_with(|| DeferredNotifications {
                                 before: self.valuation_batch.clone(),
+                                fair_values: before.clone().unwrap_or_default(),
                                 notifications: signal_notifications.clone(),
                                 waiting: 0,
                             });
@@ -1357,7 +1372,7 @@ impl MultiSimulationReplayHandler {
         let tail_notifications = self
             .valuation_batch
             .actor_notifications(&self.market_data, tail_notifications);
-        if tail_notifications.is_empty() {
+        if !tail_notifications.iter().any(|n| n.update.has_changes()) {
             #[cfg(feature = "profiling")]
             {
                 self.profile.empty_signal_tails += 1;
@@ -1665,13 +1680,7 @@ impl MultiSimulationReplayHandler {
         self.valuation_batch.capture(&self.market_data);
         self.packet_notifications.clear();
         self.market_data
-            .signal_graph
-            .swap_notification_filter(&mut self.packet_filter);
-        self.market_data
             .on_packet_signal_notifications_into(packet, &mut self.packet_notifications);
-        self.market_data
-            .signal_graph
-            .swap_notification_filter(&mut self.packet_filter);
         // An active clock can establish a quiet mark before the next
         // packet. Compare that packet with the last book seen in warmup.
         let mut prices_changed = false;

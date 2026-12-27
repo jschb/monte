@@ -82,7 +82,8 @@ timestamps of historical market-data packets and scheduled `TimeClock` ticks.
   time this is the venue timestamp. With negative `fill_delta_vs_md_ms` it
   is the receive timestamp minus the lookahead. A fill can then trigger a
   requote before the next trade, even when both public packets arrive later.
-  A deadline belonging to another batch case alone does not run this case.
+  A deadline belonging to another batch case alone does not run this case,
+  and its order events keep reading the Signals as they were before it.
 - The simulator sees each market-data packet before the Strategy does, so a
   fill caused by the packet, if visible at or before the packet timestamp, is
   polled before the Strategy processes that packet's Signal updates.
@@ -182,7 +183,7 @@ The other simulator settings are:
 
 | Field | Default | Meaning |
 | --- | --- | --- |
-| `level_queue_model` | `PowerQueue()` | On a level venue, how unexplained cancellations are split between ahead and behind a simulated order: `PowerQueue` or `RiskAverseQueue`. See [Cancels](simulator-fill-model/level-venues.md#cancels). |
+| `level_queue_model` | `PowerQueue()` | On a level venue, how much of a level is ahead of a simulated order. `PowerQueue` and `RiskAverseQueue` join behind the quantity shown and split unexplained cancellations; see [Cancels](simulator-fill-model/level-venues.md#cancels). `PendleFrontQueue`, on PENDLELOB only, joins in front of it; see [Pendle LOB](simulator-fill-model/level-venues.md#pendle-lob-apy-keyed-levels). |
 | `account_type` | `"premium"` (Lighter only) | Sets the default fee tier. It does not change latency. |
 | `order_entry_mode` | `"single_key"` | Use `"split_maker_taker"` on Lighter Premium to simulate separate API keys. |
 

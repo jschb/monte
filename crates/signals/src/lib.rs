@@ -699,8 +699,10 @@ impl SignalGraph {
         }
     }
 
-    /// Swap a precomputed selection in for a packet, then restore it before
-    /// processing the packet tail. None emits every notification.
+    /// Swap in the signals to emit notifications for, leaving the previous
+    /// selection in `filter`. None emits every notification. Install one for a
+    /// whole replay when the caller reads only some signals' notifications, or
+    /// swap it back to restore full output.
     pub fn swap_notification_filter(&mut self, filter: &mut Option<NotificationFilter>) {
         assert!(filter.as_ref().is_none_or(|f| f.graph_id == self.id));
         std::mem::swap(&mut self.notification_filter, filter);
@@ -2357,6 +2359,21 @@ pub fn required_signal_id_param(config: &SignalConfig, field: &str) -> Result<Si
         None => Err(BuildError::MissingField {
             signal: config.id.clone(),
             field: field.to_owned(),
+        }),
+    }
+}
+
+pub fn optional_signal_id_param(
+    config: &SignalConfig,
+    field: &str,
+) -> Result<Option<SignalId>, BuildError> {
+    match config.params.get(field) {
+        Some(Value::String(value)) => Ok(Some(SignalId::from(value.as_str()))),
+        Some(Value::Null) | None => Ok(None),
+        Some(_) => Err(BuildError::InvalidField {
+            signal: config.id.clone(),
+            field: field.to_owned(),
+            message: "must be a signal id string or null".to_owned(),
         }),
     }
 }

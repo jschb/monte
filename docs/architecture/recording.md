@@ -233,6 +233,15 @@ consumers are in [Live Deployment Design](live-deployment-design.md).
   the envelope is published, so waking the writer thread never delays it.
   In the recorder latency benchmarks this added about 3 us to receive to
   publish at the median and lowered the p99.
+- Bitget, Crypto.com and Extended keep trades in exchange order. Avro marks
+  the first retained trade of each message with `batchStart`. NATS puts a
+  `RowBoundary` before each batch, including the first, and carries the
+  execution time in `trade_ts_ns`. For example, two Bitget messages with
+  trade IDs `12, 11` and `15, 14` reach the Engine as `11, 12, 14, 15` in
+  one packet when they share a socket read. Both parsers leave unmarked
+  trades in their existing order because older recorders ordered them.
+  Upgrade live and replay consumers before deploying these recorders.
+  Older consumers would apply the raw trades in exchange order.
 - To identify the exchange message behind a book change, inspect the
   optional `source.book_rows` list in a NATS envelope. Each entry gives a
   zero-based `update_index` and an `update_count` in the wire `updates`
@@ -241,9 +250,11 @@ consumers are in [Live Deployment Design](live-deployment-design.md).
   OKX and Bitget also report `source_channel` and, when supplied,
   `previous_final_update_id`. Gate and KuCoin provide `first_update_id` when
   supplied. The corresponding Avro fields are `sourceChannel`,
-  `previousFinalUpdateId` and `firstUpdateId`. A channel identifies the
-  message that triggered a merged book change. It cannot recover messages
-  the merger suppressed. Older recordings can lack these fields.
+  `previousFinalUpdateId` and `firstUpdateId`. [Bitget](../venues/market-data/bitget.md)
+  keeps each depth message, including repeats. Its `book_mode` (Avro
+  `bookMode`) distinguishes these rows from older merged changes. A channel
+  name alone on an older recording only identifies the message that
+  triggered the merged change. Older recordings can lack these fields.
 - Each archive row records the `publisher_sequence` of the envelope that
   carried it, so the rows of one envelope share it.
 - Each envelope carries a `publisher_sequence` per instrument. A consumer

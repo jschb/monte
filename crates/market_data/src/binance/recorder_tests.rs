@@ -840,6 +840,66 @@ fn usdm_book_ticker_and_fast_depth_arbitrate_and_survive_fast_gap() {
     );
 }
 
+/// The fast and canonical streams split updates at different ids, so a fast
+/// frame often starts before the canonical diff it follows. Only a frame that
+/// starts after the last update held is a gap.
+#[test]
+fn a_fast_depth_frame_overlapping_the_canonical_diff_is_applied() {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    with_binance_vars(
+        &runtime,
+        "binance_fast_depth_overlap",
+        &[("perp", "BTCUSDT")],
+        ("ws://unused", "ws://unused"),
+        Some("perp"),
+        None,
+        &[("BINANCE_BOOK_STREAM", Some("diff"))],
+        |root| {
+            let config = runtime.block_on(Config::from_env()).unwrap();
+            let schema = Box::leak(Box::new(
+                Schema::parse_str(include_str!("../../schemas/binance_market_event.avsc")).unwrap(),
+            ));
+            let mut app = CategoryApp::from_config(config, schema)
+                .unwrap()
+                .pop()
+                .unwrap();
+            // The first diff asks for a REST snapshot on this runtime.
+            let _runtime = runtime.enter();
+            let send = |app: &mut CategoryApp, stream: &str, ids: [i64; 3], size: &str| {
+                let received = now_timestamp_ns().unwrap();
+                let ms = received / 1_000_000;
+                let [first, last, previous] = ids;
+                let message = json!({"stream": format!("btcusdt@{stream}"), "data": {
+                    "e": "depthUpdate", "E": ms, "T": ms, "s": "BTCUSDT",
+                    "U": first, "u": last, "pu": previous, "b": [["100.5", size]], "a": []
+                }});
+                app.handle_text(&message.to_string(), received).unwrap();
+            };
+            send(&mut app, "depth@100ms", [100, 105, 99], "1");
+            app.handle_depth_snapshot(SnapshotResult {
+                symbol: "BTCUSDT".to_string(),
+                snapshot: Ok(depth_snapshot::DepthSnapshot {
+                    last_update_id: 100,
+                    event_time_ms: None,
+                    transaction_time_ms: None,
+                    bids: vec![Level { price: 100.0, size: 5.0 }],
+                    asks: vec![Level { price: 101.0, size: 6.0 }],
+                }),
+            })
+            .unwrap();
+            // Overlaps 103 to 105, then one that continues it.
+            send(&mut app, "depth@0ms", [103, 108, 102], "2");
+            send(&mut app, "depth@0ms", [109, 110, 108], "3");
+            // 111 is missing, so this and the frame after it are dropped.
+            send(&mut app, "depth@0ms", [112, 113, 111], "9");
+            send(&mut app, "depth@0ms", [114, 115, 113], "9");
+            app.close_writers().unwrap();
+            let best_bid = replayed_best_bid(&root.join("market_data"), "BINANCE.BTCUSDTP");
+            assert_eq!(best_bid, (100.5, 3.0));
+        },
+    );
+}
+
 /// `@bookTicker` often shows a fill before its trade arrives, so the trade must
 /// not come off the book again.
 #[test]
@@ -1091,8 +1151,15 @@ fn live_and_replay_match_for_usdm_depth_and_trade_in_one_packet() {
                 "data": {"e":"trade","E":ms+1,"T":ms+1,"s":"BTCUSDT",
                          "t":42,"p":"101","q":"2","m":false,"X":"MARKET"}
             });
+            // The same buy order also filled an RPI order.
+            let rpi = json!({
+                "stream": "btcusdt@trade",
+                "data": {"e":"trade","E":ms+1,"T":ms+1,"s":"BTCUSDT",
+                         "t":43,"p":"100.5","q":"3","m":false,"X":"RPI"}
+            });
             app.handle_text(&depth.to_string(), received).unwrap();
             app.handle_text(&trade.to_string(), received).unwrap();
+            app.handle_text(&rpi.to_string(), received).unwrap();
             app.flush_live().unwrap();
             app.close_writers().unwrap();
 
@@ -1106,8 +1173,14 @@ fn live_and_replay_match_for_usdm_depth_and_trade_in_one_packet() {
                 .unwrap();
             assert_eq!(packets.len(), 1);
             let updates = packets[0].updates();
-            assert_eq!(updates.len(), 2);
+            assert_eq!(updates.len(), 3);
             assert!(updates[0].as_book_snapshot().is_some());
+            let monte_engine::MarketDataUpdatePayload::PublicTrade(rpi) = &updates[2].payload
+            else {
+                panic!("expected the RPI trade last");
+            };
+            assert!(rpi.is_rpi_trade() && !rpi.is_book_trade(), "{rpi:?}");
+            assert_eq!(rpi.trade_update().side, Side::Buy);
             let monte_engine::MarketDataUpdatePayload::PublicTrade(
                 monte_feed::PublicTradeUpdate::Binance(trade),
             ) = &updates[1].payload
@@ -1120,6 +1193,8 @@ fn live_and_replay_match_for_usdm_depth_and_trade_in_one_packet() {
                 updates[1].header.venue_timestamp_ns,
                 Some((ms + 1) as u64 * 1_000_000)
             );
+            // The equivalence check below holds live to the same updates.
+            crate::test_env::assert_one_aggressor_order(&instrument, &packets, 2);
             let signals = crate::test_env::parity_signals(instrument.as_str());
             crate::test_env::assert_live_replay_equivalence(instrument, live, packets, &signals);
         },
