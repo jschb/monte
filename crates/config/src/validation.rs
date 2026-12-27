@@ -453,6 +453,21 @@ pub(crate) fn validate_actors(
             }
         }
 
+        if let Some(signal) = fields.edge_signal
+            && !signal_ids.contains(signal)
+        {
+            errors.push(ValidationError::new(
+                format!("{path}.edge_signal"),
+                format!("unknown signal {signal}"),
+            ));
+        }
+        if let Err(message) = fields.validate_edge_limit() {
+            errors.push(ValidationError::new(
+                format!("{path}.max_edge_bps"),
+                message,
+            ));
+        }
+
         // Iterations divide by the quantity, so it must be positive.
         validate_positive_option(Some(fields.quantity), &format!("{owner}.quantity"), errors);
         for (field, value) in [

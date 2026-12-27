@@ -85,6 +85,10 @@ pub struct ActorFields<'a> {
     pub bid_valuation: Option<&'a SignalId>,
     /// Quoter only: prices the ask instead of `valuation`.
     pub ask_valuation: Option<&'a SignalId>,
+    /// Sets the edge, between `baseline_edge_bps` and `max_edge_bps`.
+    pub edge_signal: Option<&'a SignalId>,
+    /// Given exactly when `edge_signal` is.
+    pub max_edge_bps: Option<f64>,
     pub instrument: &'a InstrumentId,
     pub quantity: f64,
     pub baseline_edge_bps: f64,
@@ -99,6 +103,21 @@ pub struct ActorFields<'a> {
 }
 
 impl ActorFields<'_> {
+    /// Checked both at config load and when building from a typed config.
+    pub fn validate_edge_limit(&self) -> Result<(), &'static str> {
+        match (self.edge_signal, self.max_edge_bps) {
+            (None, Some(_)) => Err("requires edge_signal"),
+            (Some(_), None) => Err("required when edge_signal is set"),
+            (_, Some(max)) if !max.is_finite() || max < 0.0 => {
+                Err("must be finite and non-negative")
+            }
+            (_, Some(max)) if max < self.baseline_edge_bps => {
+                Err("must be at least baseline_edge_bps")
+            }
+            _ => Ok(()),
+        }
+    }
+
     /// Whether any global position setting is given; they all need
     /// `global_position_projector`.
     pub fn any_global_field(&self) -> bool {
@@ -129,6 +148,10 @@ macro_rules! actor_config {
             pub bid_valuation: Option<SignalId>,
             #[serde(default)]
             pub ask_valuation: Option<SignalId>,
+            #[serde(default)]
+            pub edge_signal: Option<SignalId>,
+            #[serde(default)]
+            pub max_edge_bps: Option<f64>,
             pub instrument: InstrumentId,
             pub quantity: f64,
             pub baseline_edge_bps: f64,
@@ -169,6 +192,8 @@ macro_rules! actor_config {
                     valuation: &self.valuation,
                     bid_valuation: self.bid_valuation.as_ref(),
                     ask_valuation: self.ask_valuation.as_ref(),
+                    edge_signal: self.edge_signal.as_ref(),
+                    max_edge_bps: self.max_edge_bps,
                     instrument: &self.instrument,
                     quantity: self.quantity,
                     baseline_edge_bps: self.baseline_edge_bps,

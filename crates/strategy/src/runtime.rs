@@ -33,6 +33,8 @@ pub struct ActorSlot {
     /// A Quoter's per-side valuations; see `ActorContext::bid_fair_value`.
     pub bid_valuation: Option<SignalId>,
     pub ask_valuation: Option<SignalId>,
+    /// Sets the edge; see `ActorContext::edge_signal`.
+    pub edge_signal: Option<SignalId>,
     pub order_reference_price: Option<SignalId>,
     pub instrument: InstrumentId,
     pub tick_size: f64,
@@ -73,6 +75,7 @@ impl ActorSlot {
             valuation: valuation.into(),
             bid_valuation: None,
             ask_valuation: None,
+            edge_signal: None,
             order_reference_price: None,
             instrument: instrument.into(),
             tick_size,
@@ -117,6 +120,7 @@ impl ActorSlot {
         self.bid_valuation
             .iter()
             .chain(self.ask_valuation.iter())
+            .chain(self.edge_signal.iter())
             .chain(self.order_reference_price.iter())
     }
 
@@ -656,6 +660,7 @@ impl StrategyRuntime {
         if self.effective_mode() != StrategyMode::Normal
             || slot.bid_valuation.is_some()
             || slot.ask_valuation.is_some()
+            || slot.edge_signal.is_some()
             || slot.order_reference_price.is_some()
             || slot.global_position_projector.is_some()
         {
@@ -767,6 +772,7 @@ impl StrategyRuntime {
         };
         if slot.bid_valuation.is_some()
             || slot.ask_valuation.is_some()
+            || slot.edge_signal.is_some()
             || slot.order_reference_price.is_some()
         {
             return None;
@@ -793,7 +799,7 @@ impl StrategyRuntime {
             |slot, ctx, _| {
                 let update = single_update
                     .unwrap_or_else(|| valuation_update(signal_notifications, &slot.valuation));
-                let value_or_side_changed = force_all
+                let actor_input_changed = force_all
                     || instrument_wakeups.contains(&slot.instrument)
                     || update.value_dirty
                     || slot
@@ -804,7 +810,7 @@ impl StrategyRuntime {
                 // handled there too. When the main valuation transitions
                 // `invalid -> valid` without changing value, wake the Actor
                 // via `on_signal_update` so it resumes quoting or trading.
-                if value_or_side_changed || (update.validity_changed && ctx.fair_value.is_valid) {
+                if actor_input_changed || (update.validity_changed && ctx.fair_value.is_valid) {
                     let mut intents = slot.actor.on_signal_update(ctx);
                     if update.validity_changed {
                         intents.extend(slot.actor.on_signal_valid_update(ctx));
@@ -1038,9 +1044,8 @@ impl StrategyRuntime {
                 },
                 None => continue,
             };
-            // A configured side valuation with no snapshot is invalid, so
-            // that side cancels rather than falling back to `valuation`.
-            let side_fair_value = |signal_id: &Option<SignalId>| {
+            // A missing configured input is invalid, never a request for the default.
+            let optional_snapshot = |signal_id: &Option<SignalId>| {
                 signal_id.as_ref().map(|signal_id| {
                     snapshot_for(signal_id).unwrap_or(SignalSnapshot {
                         value: monte_signals::SignalValue::Number(f64::NAN),
@@ -1053,8 +1058,9 @@ impl StrategyRuntime {
                 global_position: self.global_position_for_slot(slot),
                 mode: self.effective_mode(),
                 fair_value,
-                bid_fair_value: side_fair_value(&slot.bid_valuation),
-                ask_fair_value: side_fair_value(&slot.ask_valuation),
+                bid_fair_value: optional_snapshot(&slot.bid_valuation),
+                ask_fair_value: optional_snapshot(&slot.ask_valuation),
+                edge_signal: optional_snapshot(&slot.edge_signal),
                 book,
                 tick_size: slot.tick_size,
                 order_rules: slot.actor_order_rules(),
@@ -1456,6 +1462,22 @@ fn build_actor_slot(
     if !signal_ids.contains(&valuation) {
         return Err(StrategyBuildError::UnknownValuationSignal { owner, valuation });
     }
+    if let Some(signal) = fields.edge_signal
+        && !signal_ids.contains(signal)
+    {
+        return Err(StrategyBuildError::InvalidField {
+            owner,
+            field: "edge_signal",
+            message: format!("unknown signal {signal}"),
+        });
+    }
+    fields
+        .validate_edge_limit()
+        .map_err(|message| StrategyBuildError::InvalidField {
+            owner: owner.clone(),
+            field: "max_edge_bps",
+            message: message.to_owned(),
+        })?;
     let (bid_valuation, ask_valuation) = side_valuations(config, signal_ids)?;
     let instrument = fields.instrument.clone();
     let global_projector_ref = optional_actor_global_projector_ref(&fields, global_projectors)?;
@@ -1516,6 +1538,7 @@ fn build_actor_slot(
         .with_actor_type(config.type_name())
         .with_order_rules(order_rules)
         .with_order_quantity(order_quantity);
+    slot.edge_signal = fields.edge_signal.cloned();
     slot.can_cancel_pending_submit = options
         .cancel_identifier_for(&slot.instrument)
         .can_cancel_pending_submit();
@@ -1558,6 +1581,7 @@ fn actor_params(
         finite(fields.prop_skew_entry, &owner, "prop_skew_entry")?,
         finite(fields.prop_skew_exit, &owner, "prop_skew_exit")?,
     );
+    params.max_edge_bps = fields.max_edge_bps;
     if fields.global_position_projector.is_some() {
         params = params.with_global_skew(
             iteration_limits(

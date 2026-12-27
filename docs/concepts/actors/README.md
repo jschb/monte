@@ -14,8 +14,8 @@ Key rules:
   (IOC) orders when the book crosses far enough through fair value. Several
   Actors can share an instrument and its position.
 - **Edge is how far from fair value an Actor must trade** (below it to buy,
-  above it to sell), set by `baseline_edge_bps` and rounded outward to the
-  price grid.
+  above it to sell), set by `baseline_edge_bps` or an `edge_signal` and rounded
+  outward to the price grid.
 - **Position skews edge back toward flat:** the side that would grow the
   position widens, the side that would shrink it tightens.
 - **`iterations_max` is a hard side limit.** At that position the growing
@@ -43,6 +43,7 @@ A Strategy holds one or more Actors. Each Actor trades one instrument and
 decides what orders it wants from:
 
 - Fair value and its validity (its `valuation` Signal).
+- The optional `edge_signal` and its validity.
 - Instrument position (`instrument_position`): the Strategy's position in the
   Actor's instrument, shared by every Actor on that instrument.
 - Global position (`global_position`), only with a
@@ -97,7 +98,9 @@ Both Actor types take these:
 | `valuation` | The fair-value Signal. |
 | `instrument` | The instrument traded. |
 | `quantity` | Order size in base units: a Quoter's resting size, an Aggressor's maximum IOC size. Must be positive, since limits count in multiples of it. |
-| `baseline_edge_bps` | Edge required when the instrument position is flat. |
+| `baseline_edge_bps` | Fixed edge per side, or the minimum when using `edge_signal`. |
+| `edge_signal` | Optional Signal giving the desired edge per side in basis points. |
+| `max_edge_bps` | Required only with `edge_signal`. Must be finite, non-negative and at least `baseline_edge_bps`. |
 | `iterations_max` | Position, in iterations, at which the side that would grow it stops. |
 | `prop_skew_entry` | How much to widen the side that would increase the position (both sides when flat). |
 | `prop_skew_exit` | How much to tighten the side that would reduce the position. |
@@ -119,6 +122,12 @@ is `5` (`$0.0005`):
   so skew widens your bid (e.g. `$0.9992`, less eager to buy) and tightens your
   ask (e.g. `$1.0004`, more eager to sell back to flat).
 
+Both Actors start with `edge_bps = baseline_edge_bps`. With an `edge_signal`,
+they use `edge_bps = clamp(edge_signal, baseline_edge_bps, max_edge_bps)`.
+The bounds apply **before skew**, so a skewed side can exceed the maximum
+or fall below the minimum. While the Signal is invalid or non-finite, the
+Quoter pulls both sides and the Aggressor sends no orders.
+
 Both Actor types compute required edge per side using **iterations** (how many
 orders' worth of inventory you hold):
 
@@ -137,8 +146,8 @@ exit  = -(prop_skew_exit * p)             # the side that shrinks it
 skew_bid        entry        exit          entry
 skew_ask        exit         entry         entry
 
-bid_edge_bps = baseline_edge_bps * (1 + skew_bid + skew_global_bid)
-ask_edge_bps = baseline_edge_bps * (1 + skew_ask + skew_global_ask)
+bid_edge_bps = edge_bps * (1 + skew_bid + skew_global_bid)
+ask_edge_bps = edge_bps * (1 + skew_ask + skew_global_ask)
 ```
 
 - **The effect is a bias back toward flat.** The Strategy's
@@ -152,7 +161,7 @@ ask_edge_bps = baseline_edge_bps * (1 + skew_ask + skew_global_ask)
   [global position projector](global-position.md#global-skew); otherwise they
   are zero.
 - **Example:** with entry `0.2`, exit `0.1`, and widen `0.5`, a Quoter at
-  `iterations_widen` long asks for 1.7x baseline edge to buy more and 0.9x to
+  `iterations_widen` long asks for 1.7x the current edge to buy more and 0.9x to
   sell.
 - **Rounding:** iterations within 1e-9 of a threshold count as reaching it, so
   a position of exactly `n × quantity` is `n` iterations.
@@ -230,28 +239,28 @@ not hold):
 
 ## When Actors Reevaluate
 
-- When their fair value or its validity changes.
+- When their fair value or `edge_signal` changes in value or validity.
 - When the best bid or ask price on the instrument they trade changes,
   including when a side appears or disappears. A change in quantity alone
-  does not trigger reevaluation unless it changes the valuation.
+  does not trigger reevaluation unless it changes a valuation or `edge_signal`.
 - On any fill in the Strategy. The Strategy updates instrument positions and
   global position projectors, then wakes every Actor as for a fair-value
   update. The Actor that owns the order also gets its order-event callback.
 - On events applied to their own orders; see
   [Order Management](../order-management.md#what-actors-see).
 
-The Strategy compares best prices and valuations before and after the
-packet’s main updates. It then compares valuations again around the
+The Strategy compares best prices, valuations and edge Signals before and after the
+packet’s main updates. It then compares those Signals again around the
 end-of-packet Signal updates. A move that reverses within either phase
 does not by itself wake the Actor. A move in the main updates that reverses
 during the end-of-packet updates can trigger both callbacks.
 
-If a valuation is invalid at both ends of a phase, the Actor ignores
+If a valuation or edge Signal is invalid at both ends of a phase, the Actor ignores
 changes to its stored number. A change from valid to invalid or back
 still wakes the Actor, even when the number stays the same.
 
 Downstream Signals still receive every impulse. An impulse that leaves the
-valuation's value and validity unchanged does not wake the Actor on its own.
+values and validity of these Signals unchanged does not wake the Actor on its own.
 Packet cleanup resets impulses without waking Actors, so the same nonzero
 impulse in two consecutive packets can wake an Actor twice.
 

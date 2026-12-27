@@ -1,4 +1,4 @@
-//! Names the valuations that would move with the strategy's own quotes.
+//! Names valuation and spread inputs that would move with the strategy's own quotes.
 //!
 //! A live venue's book shows our resting orders. An Actor valued with a Signal
 //! that reads a book the strategy quotes sees our quote there, so a quote at
@@ -30,9 +30,14 @@ pub fn warnings(strategy: &StrategyConfig) -> Vec<String> {
                 .filter_map(|signal| signal.id.as_ref().map(ToString::to_string))
                 .collect();
             (!signals.is_empty()).then(|| {
+                let (usage, target) = if actor.fields().edge_signal.is_some() {
+                    ("uses", "valuation or spread")
+                } else {
+                    ("is valued with", "valuation")
+                };
                 format!(
-                    "{} is valued with {}, which counts this strategy's own orders on a book it \
-                     quotes: live, its quotes can move their own valuation. Set \
+                    "{} {usage} {}, which counts this strategy's own orders on a book it \
+                     quotes: live, its quotes can move their own {target}. Set \
                      exclude_own_orders to leave them out",
                     actor.id(),
                     signals.join(", ")
@@ -42,7 +47,7 @@ pub fn warnings(strategy: &StrategyConfig) -> Vec<String> {
         .collect()
 }
 
-/// Every Signal behind the Actor's valuations.
+/// Every Signal behind the Actor's valuations and spread.
 fn valuation_signals<'a>(
     strategy: &'a StrategyConfig,
     actor: &ActorConfig,
@@ -52,6 +57,7 @@ fn valuation_signals<'a>(
         Some(fields.valuation),
         fields.bid_valuation,
         fields.ask_valuation,
+        fields.edge_signal,
     ]
     .into_iter()
     .flatten()
@@ -114,6 +120,20 @@ mod tests {
         r#"{"id": "Midpoint:own", "type": "Midpoint", "instrument": "KURU2.MONUSDC"}"#;
     const OTHER: &str =
         r#"{"id": "Midpoint:other", "type": "Midpoint", "instrument": "OKX.MONUSDT"}"#;
+
+    #[test]
+    fn warns_when_only_the_edge_signal_reads_our_orders() {
+        let mut config = strategy("Midpoint:other", &[OTHER, OWN].join(","));
+        let ActorConfig::Quoter(actor) = &mut config.actors[0] else {
+            unreachable!()
+        };
+        actor.edge_signal = Some("Midpoint:own".into());
+        actor.max_edge_bps = Some(10.0);
+        let messages = warnings(&config);
+        assert_eq!(messages.len(), 1);
+        assert!(messages[0].contains("Midpoint:own"));
+        assert!(messages[0].contains("valuation or spread"));
+    }
 
     #[test]
     fn names_a_book_signal_that_counts_our_quotes() {

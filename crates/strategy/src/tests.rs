@@ -2857,6 +2857,86 @@ fn quoter_submit(side: Side, price: f64) -> OrderIntent {
 }
 
 #[test]
+fn edge_signal_alone_maintains_reprices_pulls_and_restores_quotes() {
+    let mut config = starting_position_config(&[quoter_config_json("Quoter:q1", "KURU1.MONUSDC")]);
+    let edge = SignalId::from("Midpoint:edge");
+    let mut signal = config.signals[0].clone();
+    signal.id = Some(edge.clone());
+    config.signals.push(signal);
+    let monte_config::ActorConfig::Quoter(actor) = &mut config.actors[0] else {
+        unreachable!()
+    };
+    actor.edge_signal = Some(edge.clone());
+    actor.max_edge_bps = Some(10.0);
+    actor.post_only = false;
+    let mut runtime =
+        StrategyRuntime::from_config(&config, &RuntimeBuildOptions::new(0.01)).unwrap();
+    runtime.state = flat_state(DrawdownParams::new(500.0, 1500.0));
+    runtime.actors_mut()[0].resting_orders = [(Side::Buy, 99.98), (Side::Sell, 100.02)]
+        .map(|(side, price)| RestingOrder {
+            internal_order_id: InternalOrderId::from(format!("resting-{price}")),
+            side,
+            price,
+            remaining_quantity: 1000.0,
+            filled_quantity: 0.0,
+            status: ActorOrderStatus::Resting,
+            parent_internal_order_id: None,
+            modify_group: None,
+        })
+        .to_vec();
+
+    let mut values = BTreeMap::from([
+        (SignalId::from("Midpoint:fair"), fair_value(100.0, true)),
+        (edge.clone(), fair_value(2.5, true)),
+    ]);
+    let update = |runtime: &StrategyRuntime,
+                  values: &BTreeMap<SignalId, SignalSnapshot>,
+                  validity_changed: bool| {
+        let notifications = [SignalNotification {
+            id: edge.clone(),
+            update: SignalUpdate {
+                value_dirty: !validity_changed,
+                validity_changed,
+            },
+        }];
+        assert_eq!(runtime.single_valuation_update(&notifications), None);
+        assert!(runtime.actor_valuation_notifications_changed(&notifications));
+        runtime.collect_actor_intents_from_updates(values, &books(), &notifications, false)
+    };
+    assert!(!runtime.holds_quotes(&values));
+    assert!(update(&runtime, &values, false).is_empty());
+    values.insert(edge.clone(), fair_value(6.0, true));
+    let repriced = update(&runtime, &values, false);
+    assert!(repriced.contains(&quoter_submit(Side::Buy, 99.94)));
+    assert!(repriced.contains(&quoter_submit(Side::Sell, 100.06)));
+
+    for snapshot in [
+        None,
+        Some(fair_value(f64::NAN, true)),
+        Some(fair_value(f64::INFINITY, true)),
+        Some(fair_value(6.0, false)),
+    ] {
+        values.remove(&edge);
+        if let Some(snapshot) = snapshot {
+            values.insert(edge.clone(), snapshot);
+        }
+        assert!(matches!(
+            update(&runtime, &values, true).as_slice(),
+            [OrderIntent::CancelAllForActor { .. }]
+        ));
+    }
+    runtime.actors_mut()[0].resting_orders.clear();
+    values.insert(edge.clone(), fair_value(6.0, true));
+    assert_eq!(
+        update(&runtime, &values, true),
+        vec![
+            quoter_submit(Side::Buy, 99.94),
+            quoter_submit(Side::Sell, 100.06)
+        ]
+    );
+}
+
+#[test]
 fn a_side_valuation_change_alone_wakes_the_quoter_and_prices_its_side() {
     let (runtime, fair_values) = side_valuation_runtime(101.0, true, vec![]);
     let notifications = [SignalNotification {

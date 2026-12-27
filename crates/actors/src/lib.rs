@@ -127,6 +127,9 @@ pub struct ActorContext<'a> {
     pub bid_fair_value: Option<SignalSnapshot>,
     /// The Quoter's `ask_valuation`, if it has one; see `bid_fair_value`.
     pub ask_fair_value: Option<SignalSnapshot>,
+    /// The edge per side in basis points, before position skew, if the Actor
+    /// has an `edge_signal`. While it is invalid, the Actor does not trade.
+    pub edge_signal: Option<SignalSnapshot>,
     pub book: Cow<'a, BookEvent>,
     pub tick_size: f64,
     /// The venue's size rules, which a reducing order is sized by.
@@ -329,6 +332,9 @@ pub struct ActorParams {
     /// quantity`), stops the entry side and, for a Quoter, widens it.
     pub limits: IterationLimits,
     pub baseline_edge_bps: f64,
+    /// Set only with an edge signal, which it caps; `baseline_edge_bps` is then
+    /// the minimum.
+    pub max_edge_bps: Option<f64>,
     pub prop_skew_entry: f64,
     pub prop_skew_exit: f64,
     pub global_skew: Option<GlobalSkewParams>,
@@ -410,6 +416,21 @@ pub struct GlobalSkewParams {
 }
 
 impl ActorParams {
+    /// Clamp before applying either position skew. A missing or invalid
+    /// configured spread stops trading just like an invalid valuation.
+    fn unskewed_edge_bps(&self, ctx: &ActorContext) -> Option<f64> {
+        match (&ctx.edge_signal, self.max_edge_bps) {
+            (None, None) => Some(self.baseline_edge_bps),
+            (Some(snapshot), Some(max)) if snapshot.is_valid => {
+                let value = snapshot.value.as_f64()?;
+                value
+                    .is_finite()
+                    .then(|| value.clamp(self.baseline_edge_bps, max))
+            }
+            _ => None,
+        }
+    }
+
     pub fn new(
         id: impl Into<ActorId>,
         instrument: impl Into<InstrumentId>,
@@ -425,6 +446,7 @@ impl ActorParams {
             quantity,
             limits,
             baseline_edge_bps,
+            max_edge_bps: None,
             prop_skew_entry,
             prop_skew_exit,
             global_skew: None,
@@ -455,7 +477,7 @@ mod tests {
 
     /// (buy edge, sell edge) in bps, rounded to stay clear of float noise.
     fn edges(params: &ActorParams, position: f64, global_position: Option<f64>) -> (f64, f64) {
-        let edges = skewed_edges(params, position, global_position);
+        let edges = skewed_edges(params, params.baseline_edge_bps, position, global_position);
         let round = |edge: f64| (edge * 1e9).round() / 1e9;
         (round(edges.buy_edge_bps), round(edges.sell_edge_bps))
     }
@@ -636,6 +658,87 @@ mod tests {
         orders.pop();
         orders[1].status = ActorOrderStatus::PendingCancel;
         assert!(hold(rules, &orders).is_none());
+    }
+
+    #[test]
+    fn edge_signal_is_clamped_before_skew_and_sets_the_zero_edge_band() {
+        let mut params = sample_actor_params("Quoter:q1");
+        params.max_edge_bps = Some(8.0);
+        let quoter = Quoter::new(params.clone(), 0.5);
+        let mut context = ctx(50_000.0, StrategyMode::Normal, true, vec![]);
+        for (value, bid, ask) in [
+            (-1.0, 99.97, 100.02),
+            (4.0, 99.94, 100.03),
+            (12.0, 99.88, 100.06),
+        ] {
+            context.edge_signal = Some(SignalSnapshot {
+                value: SignalValue::Number(value),
+                is_valid: true,
+            });
+            assert_eq!(
+                quoter.on_signal_update(&context),
+                vec![submit_limit(Side::Buy, bid), submit_limit(Side::Sell, ask)]
+            );
+        }
+
+        // With zero exit edge, both boundaries use the clamped 8 bps.
+        // Orders 3 bps either side of fair would move with a 2 bps scale.
+        params.prop_skew_exit = 1.0;
+        context.instrument_position = 100_000.0;
+        let quoter = Quoter::with_price_change_mode_prop_improve_and_post_only(
+            params,
+            0.5,
+            0.5,
+            QuoterPriceChangeMode::CancelAndSubmit,
+            false,
+        );
+        for price in [99.97, 100.03] {
+            context.resting_orders = Cow::Owned(vec![resting_order(Side::Sell, price, 1000.0)]);
+            assert!(quoter.on_signal_update(&context).is_empty());
+        }
+        context.resting_orders = Cow::Owned(vec![
+            resting_order(Side::Sell, 100.03, 1000.0),
+            resting_order(Side::Sell, 100.04, 1000.0),
+        ]);
+        assert!(
+            quoter
+                .with_levels(2, Some(0.01))
+                .on_signal_update(&context)
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn aggressor_requires_a_valid_finite_edge_even_when_the_book_crosses() {
+        let mut params = sample_actor_params("Aggressor:a1");
+        params.limits = IterationLimits::aggressor(100.0);
+        params.max_edge_bps = Some(8.0);
+        let actor = Aggressor::new(params);
+        let mut context = ctx(0.0, StrategyMode::Normal, true, vec![]);
+        context.fair_value.value = SignalValue::Number(102.0);
+        for (value, is_valid) in [
+            (3.0, false),
+            (f64::NAN, true),
+            (f64::INFINITY, true),
+            (f64::NEG_INFINITY, true),
+        ] {
+            context.edge_signal = Some(SignalSnapshot {
+                value: SignalValue::Number(value),
+                is_valid,
+            });
+            assert!(actor.on_signal_update(&context).is_empty());
+        }
+        context.edge_signal = Some(SignalSnapshot {
+            value: SignalValue::Number(4.0),
+            is_valid: true,
+        });
+        assert!(matches!(
+            actor.on_signal_update(&context).as_slice(),
+            [OrderIntent::SubmitIoc {
+                limit_price: 101.95,
+                ..
+            }]
+        ));
     }
 
     #[test]
@@ -2612,7 +2715,7 @@ mod tests {
 
         // Near-zero positive float residue (e.g. +1e-15) must also use the
         // baseline_edge_bps band width rather than collapsing to ~1e-15 bps.
-        let (outward, inward) = zero_quoter.maintain_band_bps(1e-15);
+        let (outward, inward) = zero_quoter.maintain_band_bps(1e-15, 2.0);
         assert!(
             outward < -0.99 && inward > 0.99,
             "expected non-collapsed band around 1e-15, got ({outward}, {inward})"
@@ -3269,6 +3372,7 @@ mod tests {
             },
             bid_fair_value: None,
             ask_fair_value: None,
+            edge_signal: None,
             book: Cow::Owned(BookEvent::new(
                 "KURU1.MONUSDC",
                 vec![BookLevel::new(99.0, 1000.0)],

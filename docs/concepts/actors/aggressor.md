@@ -37,6 +37,11 @@ enough to pay taker fees and still clear your required edge. For example, if
 `fair_value` jumps to `$1.0020` and `bid_edge_bps` is `5` (`aggressor_buy_price
 = $1.0015`), a stale ask resting at `$1.0010` triggers an immediate IOC buy.
 
+With an [`edge_signal`](README.md#edge-and-position-skew), a rise in the
+required edge lowers the maximum buy price and raises the minimum sell
+price, even if fair value stays put. An invalid or non-finite Signal stops
+new IOCs until it recovers.
+
 Using the skewed edges from
 [Edge And Position Skew](README.md#edge-and-position-skew):
 
