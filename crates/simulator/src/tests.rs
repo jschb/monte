@@ -9849,6 +9849,85 @@ fn bullet_delta_from_before_a_trade_keeps_the_trade_deducted() {
     }
 }
 
+/// A Bullet snapshot received at `at` with 10 at every level of
+/// [`bullet_book`], from chain time `venue`, or from the recorder if `None`.
+fn bullet_snapshot(sim: &mut OrderBookExchangeSimulator, at: Timestamp, venue: Option<Timestamp>) {
+    let levels = |prices: [f64; 2]| prices.map(|p| FeedBookLevel::aggregate(p, 10.)).to_vec();
+    let mut update = MarketDataUpdate::book_snapshot(BookSnapshot::new(
+        at,
+        "BULLET.BTCUSDCP",
+        levels([100., 99.]),
+        levels([105., 106.]),
+    ));
+    update.header.venue_timestamp_ns = venue;
+    sim.on_market_data_update(&update);
+}
+
+#[test]
+fn bullet_snapshot_restores_only_the_trades_it_includes() {
+    // A snapshot from before the trade, two that include it, and a recorder
+    // image, which repeats the book from before the trade.
+    for (venue, left) in [
+        (Some(39 * MS), 8.),
+        (Some(40 * MS), 10.),
+        (Some(45 * MS), 10.),
+        (None, 8.),
+    ] {
+        let mut sim = bullet_book();
+        assert_eq!(
+            bullet_joins_behind(&mut sim, 10 * MS, "resting", 100.),
+            Some(10.)
+        );
+        bullet_trade(&mut sim, 50 * MS, 40 * MS, Side::Sell, 100., 2.);
+        bullet_snapshot(&mut sim, 55 * MS, venue);
+        assert_eq!(ahead(&sim, "resting"), Some(8.), "{venue:?}");
+        assert_eq!(
+            bullet_joins_behind(&mut sim, 60 * MS, "new", 100.),
+            Some(left),
+            "{venue:?}"
+        );
+    }
+}
+
+#[test]
+fn bullet_snapshot_from_before_a_trade_leaves_a_traded_ask_hidden() {
+    for venue in [Some(39 * MS), None] {
+        let mut sim = bullet_book();
+        bullet_trade(&mut sim, 50 * MS, 40 * MS, Side::Buy, 105., 10.);
+        bullet_snapshot(&mut sim, 55 * MS, venue);
+        sim.submit(SubmitOrderRequest {
+            timestamp: 60 * MS,
+            post_only: true,
+            price: 105.,
+            ..submit_request("bid", "BULLET.BTCUSDCP", Side::Buy)
+        })
+        .unwrap();
+        // The update that includes the trade shows the ask gone.
+        bullet_delta(&mut sim, 100 * MS, 90 * MS, &[(Side::Sell, 105., 0.)]);
+        assert!(sim.live_order(&InternalOrderId::from("bid")).is_some());
+        assert!(sim.fill_log().is_empty());
+    }
+}
+
+#[test]
+fn bullet_snapshot_after_a_gap_starts_without_earlier_trades() {
+    for venue in [Some(39 * MS), None] {
+        let mut sim = bullet_book();
+        bullet_trade(&mut sim, 50 * MS, 40 * MS, Side::Sell, 100., 2.);
+        sim.on_market_data_update(&MarketDataUpdate::book_snapshot(BookSnapshot::new(
+            52 * MS,
+            "BULLET.BTCUSDCP",
+            Vec::<FeedBookLevel>::new(),
+            Vec::<FeedBookLevel>::new(),
+        )));
+        bullet_snapshot(&mut sim, 55 * MS, venue);
+        assert_eq!(
+            bullet_joins_behind(&mut sim, 60 * MS, "bid", 100.),
+            Some(10.)
+        );
+    }
+}
+
 #[test]
 fn bullet_delta_between_two_trades_restores_only_the_first() {
     let mut sim = bullet_book();

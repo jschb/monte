@@ -239,7 +239,9 @@ a venue that sends changes, the next change to that level.
   out. The simulator therefore compares Bullet's chain times: an update at or
   after the trade's time ends the deduction at every level, named or not, and a
   new order of ours joins behind the 10. An update from before the trade can
-  arrive after it, and leaves the deduction in place. The recorder writes no
+  arrive after it, and leaves the deduction in place. Full snapshots follow the
+  same rule. The recorder's own one-minute images only repeat the book it
+  holds, so they leave every deduction in place. The recorder writes no
   row for an update with no changes at all, so the level then waits for the
   next update that has some, or for the 1 s limit.
 

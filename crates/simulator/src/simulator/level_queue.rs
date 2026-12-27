@@ -227,10 +227,12 @@ pub(super) enum Matching {
     Exact,
     Sequence,
     SnapshotInterval,
-    /// Each book message nets every change up to its venue time and leaves out
-    /// a level that ended where it began. One at or after a trade's venue time
-    /// includes the trade, whether or not it names the level. An earlier one
-    /// does not, even if it arrives later.
+    /// Each book message, a snapshot or a delta, holds every change up to its
+    /// venue time. One at or after a trade's venue time includes the trade,
+    /// even if it is a delta that leaves out the level for ending where it
+    /// began. An earlier one does not, even if it arrives later. A snapshot
+    /// without a venue time is the recorder repeating the book it holds, and
+    /// so includes no more trades than the last message did.
     NetChanges,
 }
 
@@ -238,7 +240,7 @@ impl Matching {
     pub(super) fn batch(self, update: &monte_engine::MarketDataUpdate) -> Option<u64> {
         match self {
             Self::ReceiveTime => None,
-            Self::Exact | Self::NetChanges if update.as_book_snapshot().is_some() => None,
+            Self::Exact if update.as_book_snapshot().is_some() => None,
             Self::Exact | Self::SnapshotInterval | Self::NetChanges => {
                 update.header.venue_timestamp_ns
             }
@@ -681,13 +683,18 @@ impl LevelBook {
     ) {
         // A recorder image repeats the latest book, which can still lag
         // prints. An invalidation already resets the book before reseeding.
-        if recorder && self.feed.is_kalshi {
+        let nets_changes = self.feed.matching == Matching::NetChanges;
+        if nets_changes || (recorder && self.feed.is_kalshi) {
             self.expire(snapshot.timestamp);
+        }
+        if nets_changes && let Some(at) = batch {
+            self.traded.retain(|_, traded| traded.retain_after(at));
         }
         self.shown_drops
             .expire(snapshot.timestamp, self.feed.book_lead_ns);
-        let preserve_prints = (self.feed.is_kraken_futures || (self.feed.is_kalshi && recorder))
-            && !self.recovering();
+        let preserve_prints =
+            (self.feed.is_kraken_futures || nets_changes || (self.feed.is_kalshi && recorder))
+                && !self.recovering();
         self.awaiting_seed = [false; 2];
         let mut shown = BTreeMap::new();
         let deepest_bid = insert_side(self.feed, &mut shown, Side::Buy, &snapshot.bids);
