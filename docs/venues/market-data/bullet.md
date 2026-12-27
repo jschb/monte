@@ -15,7 +15,7 @@ Use these recordings for replay, signal sampling, and live Signals. Monte does n
 | **Same-event correlation** | **None across streams.** Depth uses per-market `u`/`pu`; trades use a global trade ID `a` and transaction hash `th`. Nothing links a trade ID to a depth `u` |
 | **Venue time ⇒ distinct event** | **No.** Chain time `T` is in microseconds, and multiple transactions can share one `T` |
 | **Clock** | Replay on `receivedTimestampNs`. Venue chain time (`T`, μs → ns) and publish time (`E`, μs → ns) are preserved. `supports_venue_time`: **no** |
-| **Seeding & backfill** | Live seeds from the initial `mt: "s"` snapshot; replay seeds from venue `mt: "s"` snapshots or 1-minute recorder images. Live-only (Bullet's public Parquet archive at `https://data.bullet.xyz` has no receive timestamps and is not imported by this recorder) |
+| **Seeding & backfill** | Live seeds from the initial `mt: "s"` snapshot; replay seeds from venue `mt: "s"` snapshots or 1-minute recorder images. Historical backfill from `https://data.bullet.xyz` (`v1/l2` + `v1/trades`, from 2026-12-14) via `bullet_backfill`, conflated onto the 100 ms `@depth100` schedule (at most 100 levels/side) with a documented fixed synthetic receive delay |
 | **Simulation & trading** | Signals only. No simulator queue model and no order entry |
 | **Units** | Base units (`0.5` means 0.5 BTC, 1 share, 1 troy ounce, or 1 barrel) across crypto and RWA markets. No `instrument-metadata.json` entry needed (`BASE_UNIT_VENUES`) |
 | **Config hot-reload** | Yes for additions, polled every 60 s by default. Restart to remove markets |
@@ -141,6 +141,21 @@ RUN_SECONDS=60 \
 cargo run -p monte-market-data-recorder --bin bullet_recorder
 ```
 :::
+
+### Backfill (`bullet_backfill`)
+
+`cargo run -p monte-market-data-backfill --bin bullet_backfill` imports Bullet's free public Parquet archive (`https://data.bullet.xyz`, `v1/l2` and `v1/trades`, closed UTC days from `2026-12-14`) into the same `MARKET_DATA_ROOT/bullet/perp/events/<symbol>/YYYY/MM/DD/<start_ns>_<end_ns>.avro` layout used by `bullet_recorder`:
+
+- **100 ms conflation & depth cap:** Full-depth `v1/l2` updates are conflated onto the 100 ms UTC schedule of the public `@depth100` feed and capped at **100 levels per side** (evicting rank 101+ with `size == 0.0`), with periodic ≥ 8 s full snapshots and 1-minute quiet-period images.
+- **Synthetic receive timestamps (not measured):** The public archive contains only exchange chain timestamps (`ts_event`) and no WebSocket receive timestamps. `bullet_backfill` assigns a fixed synthetic receive delay (`BULLET_BACKFILL_DELAY_MS`, default `106` ms, matching the median `recv - T` of our 2026-12-26 live recordings) and records it in the Avro header (`synthetic_receive_delay_ms`). Do not treat archived `receivedTimestampNs` as a measured network receive time; prefer `ConstantVenue` when simulating on backfilled data.
+- **Missing hours are gaps:** Any UTC hour in `[WRITE_START_NS, WRITE_END_NS)` with no `v1/l2` rows is recorded as an explicit gap (an empty `Snapshot` invalidation marker) rather than a quiet market. A range with no data writes no files.
+
+| Variable | Default | Purpose |
+| --- | --- | --- |
+| `BULLET_ARCHIVE_URL` | `https://data.bullet.xyz` | Public archive base URL (or `file:///path` for local testing) |
+| `BULLET_ARCHIVE_CACHE_DIR` | `$MARKET_DATA_ROOT/.backfill_cache/bullet_archive` | Local cache for downloaded daily Parquet files |
+| `BULLET_BACKFILL_DELAY_MS` | `106` | Fixed synthetic receive delay (ms) added to exchange time `T` |
+| `BULLET_BACKFILL_OVERWRITE` | `false` | Set `true` to replace existing Avro segments |
 
 ### Output
 
