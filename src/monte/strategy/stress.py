@@ -304,6 +304,21 @@ class StressReport:
         return "\n".join(lines)
 
 
+def _is_same_or_within(path: Path, other: Path) -> bool:
+    p = Path(os.path.normcase(str(path.resolve())))
+    o = Path(os.path.normcase(str(other.resolve())))
+    return p == o or o in p.parents
+
+
+def _paths_overlap(a: Path, b: Path) -> bool:
+    return _is_same_or_within(a, b) or _is_same_or_within(b, a)
+
+
+def _is_disk_root(path: Path) -> bool:
+    resolved = path.resolve()
+    return resolved == resolved.parent
+
+
 @dataclass(frozen=True)
 class StressTest:
     """Run every strategy in a batch under each named simulator scenario in one batch."""
@@ -312,6 +327,7 @@ class StressTest:
     scenarios: Mapping[str, SimulatorConfigInput]
     base: str | None = None
     config_json: Path | None = None
+    output_dir: Path | str | None = None
 
     def __post_init__(self) -> None:
         if not self.batch.cases:
@@ -347,21 +363,51 @@ class StressTest:
                     raise ValueError(f"ambiguous expanded case name {expanded!r}")
                 expanded_names.add(expanded)
         object.__setattr__(self, "base", resolved_base)
+        self._stress_root()
 
     def _stress_root(self) -> Path:
         dirs = [case.output.directory.resolve() for case in self.batch.cases]
+        if self.output_dir is not None:
+            chosen = Path(self.output_dir).resolve()
+            if _is_disk_root(chosen):
+                raise ValueError(
+                    f"stress test output_dir cannot be a filesystem root ({chosen}); "
+                    "choose a dedicated subdirectory"
+                )
+            for orig in dirs:
+                if _paths_overlap(chosen, orig):
+                    raise ValueError(
+                        f"stress test output_dir {chosen} overlaps original run output "
+                        f"directory {orig}; choose a separate output_dir"
+                    )
+            return chosen
+
         try:
-            common_parent = Path(os.path.commonpath([str(d) for d in dirs]))
+            common_parent = Path(os.path.commonpath([str(d) for d in dirs])).resolve()
         except ValueError as exc:
             raise ValueError(
-                "stress test strategy output directories must share a common parent directory"
+                "stress test strategy output directories have no common parent directory; "
+                "set output_dir on StressTest"
             ) from exc
-        existing_lower = {str(d).lower() for d in dirs}
+
+        if len(dirs) > 1:
+            while not _is_disk_root(common_parent) and any(
+                _is_same_or_within(common_parent, orig) for orig in dirs
+            ):
+                common_parent = common_parent.parent
+
+        if _is_disk_root(common_parent):
+            raise ValueError(
+                f"stress test strategy output directories only share the filesystem root "
+                f"({common_parent}); set output_dir on StressTest"
+            )
+
         candidate = common_parent / "stress"
         suffix = 2
-        while str(candidate.resolve()).lower() in existing_lower:
-            candidate = common_parent / f"stress_{suffix}"
-            suffix += 1
+        if len(dirs) > 1:
+            while any(_paths_overlap(candidate, orig) for orig in dirs):
+                candidate = common_parent / f"stress_{suffix}"
+                suffix += 1
         return candidate
 
     def _stress_config_path(self, stress_root: Path) -> Path:

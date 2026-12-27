@@ -10,6 +10,7 @@ import warnings
 
 from monte.signals import Microprice, Midpoint
 from monte.strategy import (
+    ConstantReceive,
     Quoter,
     SimulationBatchResult,
     SimulationCase,
@@ -173,19 +174,19 @@ class SimulationStressTests(unittest.TestCase):
                 market_data_root=REPO_ROOT / "tests/fixtures/market_data",
                 start_ns=1,
                 end_ns=2,
-                simulator=SimulatorConfig(inst, submit_latency_ms=50, cancel_latency_ms=50),
+                simulator=SimulatorConfig(inst, ConstantReceive(alo_submit_ms=50, non_alo_submit_ms=50, cancel_ms=50)),
             )
             with self.assertRaisesRegex(ValueError, "duplicate strategy case name 'a'"):
                 StressTest(
                     batch,
-                    scenarios={"base": SimulatorConfig(inst, submit_latency_ms=50, cancel_latency_ms=50)},
+                    scenarios={"base": SimulatorConfig(inst, ConstantReceive(alo_submit_ms=50, non_alo_submit_ms=50, cancel_ms=50))},
                 )
 
     def test_stress_test_refuses_case_with_existing_simulator(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             inst = "BYBIT.BTCUSDTP"
-            sim = SimulatorConfig(inst, submit_latency_ms=50, cancel_latency_ms=50)
+            sim = SimulatorConfig(inst, ConstantReceive(alo_submit_ms=50, non_alo_submit_ms=50, cancel_ms=50))
             batch = StrategySimulationBatch(
                 cases=[
                     SimulationCase("custom_case", _quoter_strategy(inst, 2.0), SimulationOutput(root / "c1"), simulator=sim),
@@ -202,7 +203,7 @@ class SimulationStressTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             inst = "BYBIT.BTCUSDTP"
-            sim = SimulatorConfig(inst, submit_latency_ms=50, cancel_latency_ms=50)
+            sim = SimulatorConfig(inst, ConstantReceive(alo_submit_ms=50, non_alo_submit_ms=50, cancel_ms=50))
             # Default config_json_path (cases[0]/simulation.json)
             batch_default = StrategySimulationBatch(
                 cases=[
@@ -251,16 +252,16 @@ class SimulationStressTests(unittest.TestCase):
                 market_data_root=REPO_ROOT / "tests/fixtures/market_data",
                 start_ns=1,
                 end_ns=2,
-                simulator=SimulatorConfig(inst, submit_latency_ms=50, cancel_latency_ms=50),
+                simulator=SimulatorConfig(inst, ConstantReceive(alo_submit_ms=50, non_alo_submit_ms=50, cancel_ms=50)),
             )
             stress = StressTest(
                 batch,
                 scenarios={
-                    "fast/50ms": SimulatorConfig(inst, submit_latency_ms=50, cancel_latency_ms=50),
-                    "fast 50ms": SimulatorConfig(inst, submit_latency_ms=60, cancel_latency_ms=60),
-                    "fast_50ms": SimulatorConfig(inst, submit_latency_ms=70, cancel_latency_ms=70),
-                    "Slow": SimulatorConfig(inst, submit_latency_ms=100, cancel_latency_ms=100),
-                    "slow": SimulatorConfig(inst, submit_latency_ms=200, cancel_latency_ms=200),
+                    "fast/50ms": SimulatorConfig(inst, ConstantReceive(alo_submit_ms=50, non_alo_submit_ms=50, cancel_ms=50)),
+                    "fast 50ms": SimulatorConfig(inst, ConstantReceive(alo_submit_ms=60, non_alo_submit_ms=60, cancel_ms=60)),
+                    "fast_50ms": SimulatorConfig(inst, ConstantReceive(alo_submit_ms=70, non_alo_submit_ms=70, cancel_ms=70)),
+                    "Slow": SimulatorConfig(inst, ConstantReceive(alo_submit_ms=100, non_alo_submit_ms=100, cancel_ms=100)),
+                    "slow": SimulatorConfig(inst, ConstantReceive(alo_submit_ms=200, non_alo_submit_ms=200, cancel_ms=200)),
                 },
                 base="fast/50ms",
             )
@@ -280,8 +281,8 @@ class SimulationStressTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             inst = "BYBIT.BTCUSDTP"
-            sim_base = SimulatorConfig(inst, submit_latency_ms=50, cancel_latency_ms=50)
-            sim_slow = SimulatorConfig(inst, submit_latency_ms=200, cancel_latency_ms=200)
+            sim_base = SimulatorConfig(inst, ConstantReceive(alo_submit_ms=50, non_alo_submit_ms=50, cancel_ms=50))
+            sim_slow = SimulatorConfig(inst, ConstantReceive(alo_submit_ms=200, non_alo_submit_ms=200, cancel_ms=200))
             batch = StrategySimulationBatch(
                 cases=[
                     SimulationCase("s1", _quoter_strategy(inst, 2.0), SimulationOutput(root / "s1")),
@@ -326,12 +327,11 @@ class SimulationStressTests(unittest.TestCase):
         strat_2 = _quoter_strategy(inst, 2.0)
         strat_4 = _quoter_strategy(inst, 4.0)
         scenarios = {
-            "base": SimulatorConfig(inst, submit_latency_ms=50, cancel_latency_ms=50),
-            "slow": SimulatorConfig(inst, submit_latency_ms=200, cancel_latency_ms=200),
+            "base": SimulatorConfig(inst, ConstantReceive(alo_submit_ms=50, non_alo_submit_ms=50, cancel_ms=50)),
+            "slow": SimulatorConfig(inst, ConstantReceive(alo_submit_ms=200, non_alo_submit_ms=200, cancel_ms=200)),
             "cautious queue": SimulatorConfig(
                 inst,
-                submit_latency_ms=50,
-                cancel_latency_ms=50,
+                ConstantReceive(alo_submit_ms=50, non_alo_submit_ms=50, cancel_ms=50),
                 level_queue_model="risk_averse",
             ),
         }
@@ -375,7 +375,7 @@ class SimulationStressTests(unittest.TestCase):
         fixture_dir = SIM_FIXTURES / "bybit_btcusdtp_2026-10-26_023020_023120"
         fixture_spec = json.loads((fixture_dir / "simulation.json").read_text(encoding="utf-8"))
         inst = "BYBIT.BTCUSDTP"
-        sim = SimulatorConfig(inst, submit_latency_ms=50, cancel_latency_ms=50)
+        sim = SimulatorConfig(inst, ConstantReceive(alo_submit_ms=50, non_alo_submit_ms=50, cancel_ms=50))
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             batch = StrategySimulationBatch(
@@ -402,7 +402,7 @@ class SimulationStressTests(unittest.TestCase):
         # Batch with no per-case overrides keeps the shared simulator's lookahead.
         plain_batch = {
             "end_ns": end_ns,
-            "simulators": [{"instrument": "BYBIT.BTCUSDTP", "fill_delta_vs_md_ms": -10}],
+            "simulators": [{"instrument": "BYBIT.BTCUSDTP", "latency_model": {"type": "constant_receive", "alo_submit_ms": 50, "non_alo_submit_ms": 50, "cancel_ms": 50, "fill_delta_vs_md_ms": -10}}],
             "strategy_cases": [{"name": "a"}, {"name": "b"}],
         }
         self.assertEqual(_simulation_prefetch_end(plain_batch), end_ns + 10_000_000)
@@ -410,12 +410,12 @@ class SimulationStressTests(unittest.TestCase):
         # Case override with larger lookahead extends prefetch past end_ns.
         override_batch = {
             "end_ns": end_ns,
-            "simulators": [{"instrument": "BYBIT.BTCUSDTP", "fill_delta_vs_md_ms": 0}],
+            "simulators": [{"instrument": "BYBIT.BTCUSDTP", "latency_model": {"type": "constant_receive", "alo_submit_ms": 50, "non_alo_submit_ms": 50, "cancel_ms": 50, "fill_delta_vs_md_ms": 0}}],
             "strategy_cases": [
                 {"name": "a"},
                 {
                     "name": "b",
-                    "simulators": [{"instrument": "BYBIT.BTCUSDTP", "fill_delta_vs_md_ms": -20}],
+                    "simulators": [{"instrument": "BYBIT.BTCUSDTP", "latency_model": {"type": "constant_receive", "alo_submit_ms": 50, "non_alo_submit_ms": 50, "cancel_ms": 50, "fill_delta_vs_md_ms": -20}}],
                 },
             ],
         }
@@ -425,8 +425,8 @@ class SimulationStressTests(unittest.TestCase):
         fixture_dir = SIM_FIXTURES / "bybit_btcusdtp_2026-10-26_023020_023120"
         fixture_spec = json.loads((fixture_dir / "simulation.json").read_text(encoding="utf-8"))
         inst = "BYBIT.BTCUSDTP"
-        sim_base = SimulatorConfig(inst, submit_latency_ms=50, cancel_latency_ms=50)
-        sim_slow = SimulatorConfig(inst, submit_latency_ms=200, cancel_latency_ms=200)
+        sim_base = SimulatorConfig(inst, ConstantReceive(alo_submit_ms=50, non_alo_submit_ms=50, cancel_ms=50))
+        sim_slow = SimulatorConfig(inst, ConstantReceive(alo_submit_ms=200, non_alo_submit_ms=200, cancel_ms=200))
 
         with tempfile.TemporaryDirectory() as tmp:
             runs = Path(tmp) / "runs"
@@ -590,6 +590,168 @@ class SimulationStressTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "common parent"):
                     stress.to_batch()
 
+
+    def test_output_dir_chosen_folder_and_remote_summary(self) -> None:
+        import io
+        import tarfile
+        from monte.signal_sampling.historical_research import (
+            _extract_remote_simulation_batch_results,
+            _local_simulation_batch_summary_path,
+        )
+
+        inst = "BYBIT.BTCUSDTP"
+        sim_base = SimulatorConfig(inst, ConstantReceive(alo_submit_ms=5, non_alo_submit_ms=5, cancel_ms=5))
+        sim_slow = SimulatorConfig(inst, ConstantReceive(alo_submit_ms=20, non_alo_submit_ms=20, cancel_ms=20))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            runs = root / "runs"
+            a_dir = runs / "a"
+            b_dir = runs / "b"
+            chosen = root / "custom_stress"
+
+            originals: dict[Path, bytes] = {}
+            for target_dir in (runs, a_dir, b_dir):
+                target_dir.mkdir(parents=True, exist_ok=True)
+                for fname in ("summary.json", "source_manifest.json"):
+                    fpath = target_dir / fname
+                    content = f'{{"original": "{target_dir.name}/{fname}"}}\n'.encode()
+                    fpath.write_bytes(content)
+                    originals[fpath] = content
+
+            batch = StrategySimulationBatch(
+                cases=[
+                    SimulationCase("a", _quoter_strategy(inst, 2.0), SimulationOutput(a_dir)),
+                    SimulationCase("b", _quoter_strategy(inst, 4.0), SimulationOutput(b_dir)),
+                ],
+                market_data_root=root / "md",
+                start_ns=1,
+                end_ns=2,
+                simulator=sim_base,
+                instruments=[inst],
+                config_json=runs / "batch.json",
+            )
+            stress = StressTest(
+                batch,
+                scenarios={"base": sim_base, "slow": sim_slow},
+                base="base",
+                output_dir=chosen,
+            )
+            expanded = stress.to_batch()
+            self.assertEqual(expanded.config_json, chosen.resolve() / "batch_stress.json")
+            for case in expanded.cases:
+                self.assertIn(chosen.resolve(), case.output.directory.resolve().parents)
+
+            local_outputs = {case.name: case.output for case in expanded.cases}
+            summary_path = _local_simulation_batch_summary_path(local_outputs)
+            self.assertEqual(summary_path.resolve(), chosen.resolve() / "summary.json")
+
+            archive_path = root / "remote_results.tar.gz"
+            combined_summary = {
+                "strategies": {
+                    case.name: {"pnl": 1.25, "instr_stats": {}}
+                    for case in expanded.cases
+                }
+            }
+            with tarfile.open(archive_path, "w:gz") as tar:
+                for arcname, payload in (
+                    ("summary.json", json.dumps(combined_summary).encode()),
+                    ("source_manifest.json", b'{"remote": true}\n'),
+                ):
+                    info = tarfile.TarInfo(arcname)
+                    info.size = len(payload)
+                    tar.addfile(info, io.BytesIO(payload))
+
+            _extract_remote_simulation_batch_results(
+                archive_path,
+                outputs=local_outputs,
+                case_dirs={case.name: f"case_{i}" for i, case in enumerate(expanded.cases)},
+                summary_path=summary_path,
+            )
+            self.assertTrue(summary_path.exists())
+            self.assertTrue((chosen / "source_manifest.json").exists())
+            for fpath, expected in originals.items():
+                self.assertEqual(fpath.read_bytes(), expected, f"overwrote {fpath}")
+
+    def test_output_dir_rejects_overlap_and_disk_root(self) -> None:
+        inst = "BYBIT.BTCUSDTP"
+        sim_base = SimulatorConfig(inst, ConstantReceive(alo_submit_ms=5, non_alo_submit_ms=5, cancel_ms=5))
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            a_dir = root / "runs" / "a"
+            batch = StrategySimulationBatch(
+                cases=[SimulationCase("a", _quoter_strategy(inst, 2.0), SimulationOutput(a_dir))],
+                market_data_root=root / "md",
+                start_ns=1,
+                end_ns=2,
+                simulator=sim_base,
+                instruments=[inst],
+            )
+            for bad in (a_dir, root / "runs", a_dir / "stress", a_dir / "sub", Path("/")):
+                with self.assertRaises(ValueError):
+                    StressTest(batch, scenarios={"base": sim_base}, output_dir=bad)
+            self.assertFalse((a_dir / "stress").exists())
+            self.assertFalse((a_dir / "sub").exists())
+
+    def test_unrelated_folders_and_disk_root_common_parent_create_nothing(self) -> None:
+        from unittest.mock import patch
+
+        inst = "BYBIT.BTCUSDTP"
+        sim_base = SimulatorConfig(inst, ConstantReceive(alo_submit_ms=5, non_alo_submit_ms=5, cancel_ms=5))
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            batch = StrategySimulationBatch(
+                cases=[
+                    SimulationCase("a", _quoter_strategy(inst, 2.0), SimulationOutput(root / "a")),
+                    SimulationCase("b", _quoter_strategy(inst, 4.0), SimulationOutput(root / "b")),
+                ],
+                market_data_root=root / "md",
+                start_ns=1,
+                end_ns=2,
+                simulator=sim_base,
+                instruments=[inst],
+            )
+            with patch("os.path.commonpath", side_effect=ValueError("different drives")):
+                with self.assertRaisesRegex(ValueError, "output_dir"):
+                    StressTest(batch, scenarios={"base": sim_base})
+            self.assertFalse((root / "stress").exists())
+
+            with patch("os.path.commonpath", return_value="/"):
+                with self.assertRaisesRegex(ValueError, "output_dir"):
+                    StressTest(batch, scenarios={"base": sim_base})
+            self.assertFalse((root / "stress").exists())
+
+    def test_original_run_inside_default_stress_moves_to_stress_2(self) -> None:
+        inst = "BYBIT.BTCUSDTP"
+        sim_base = SimulatorConfig(inst, ConstantReceive(alo_submit_ms=5, non_alo_submit_ms=5, cancel_ms=5))
+        sim_slow = SimulatorConfig(inst, ConstantReceive(alo_submit_ms=20, non_alo_submit_ms=20, cancel_ms=20))
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            runs = root / "runs"
+            a_dir = runs / "stress" / "a" / "base"
+            b_dir = runs / "b"
+            a_dir.mkdir(parents=True, exist_ok=True)
+            b_dir.mkdir(parents=True, exist_ok=True)
+            (a_dir / "summary.json").write_text('{"orig": "a"}\n', encoding="utf-8")
+
+            batch = StrategySimulationBatch(
+                cases=[
+                    SimulationCase("a", _quoter_strategy(inst, 2.0), SimulationOutput(a_dir)),
+                    SimulationCase("b", _quoter_strategy(inst, 4.0), SimulationOutput(b_dir)),
+                ],
+                market_data_root=root / "md",
+                start_ns=1,
+                end_ns=2,
+                simulator=sim_base,
+                instruments=[inst],
+            )
+            stress = StressTest(batch, scenarios={"base": sim_base, "slow": sim_slow}, base="base")
+            expanded = stress.to_batch()
+            expected_root = (runs / "stress_2").resolve()
+            self.assertEqual(expanded.config_json, expected_root / "stress_simulation.json")
+            for case in expanded.cases:
+                self.assertIn(expected_root, case.output.directory.resolve().parents)
+            self.assertEqual((a_dir / "summary.json").read_text(encoding="utf-8"), '{"orig": "a"}\n')
 
 if __name__ == "__main__":
     unittest.main()
