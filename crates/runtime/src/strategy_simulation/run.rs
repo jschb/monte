@@ -1573,6 +1573,15 @@ mod tests {
         let scratch = std::env::temp_dir().join(format!("monte-per-case-batch-{id}"));
         std::fs::create_dir_all(&scratch).unwrap();
 
+        let recorded_venue = |latency_ms: u64| {
+            json!({"instrument": "BYBIT.BTCUSDTP", "latency_model": {
+                "type": "recorded_venue",
+                "alo_submit": [[1_792_981_830_000_000_000_u64, latency_ms * 1_000_000]],
+                "fallback_non_alo_submit_ms": latency_ms,
+                "fallback_cancel_ms": latency_ms,
+                "fallback_response_ms": 5,
+            }})
+        };
         let cases_to_verify: Vec<(&str, &str, Vec<(&str, serde_json::Value)>)> = vec![
             // Level venue + mixed receive time and venue time in one batch.
             (
@@ -1605,6 +1614,39 @@ mod tests {
                     (
                         "slow",
                         json!({"instrument": "KURU2.MONUSDC", "latency_model": {"type": "constant_receive", "alo_submit_ms": 400, "non_alo_submit_ms": 400, "cancel_ms": 400}}),
+                    ),
+                ],
+            ),
+            // A peer's private packets must not wake a zero-latency case, nor
+            // one with another lookahead.
+            (
+                "kuru2_zero_latency_and_lookaheads",
+                "kuru2_monusdc_20261204",
+                vec![
+                    (
+                        "instant",
+                        json!({"instrument": "KURU2.MONUSDC", "latency_model": {"type": "constant_receive", "alo_submit_ms": 0, "non_alo_submit_ms": 0, "cancel_ms": 0, "fill_delta_vs_md_ms": 0}}),
+                    ),
+                    (
+                        "ahead_50",
+                        json!({"instrument": "KURU2.MONUSDC", "latency_model": {"type": "constant_receive", "alo_submit_ms": 50, "non_alo_submit_ms": 50, "cancel_ms": 50, "fill_delta_vs_md_ms": -50}}),
+                    ),
+                    (
+                        "ahead_200",
+                        json!({"instrument": "KURU2.MONUSDC", "latency_model": {"type": "constant_receive", "alo_submit_ms": 200, "non_alo_submit_ms": 200, "cancel_ms": 200, "fill_delta_vs_md_ms": -200}}),
+                    ),
+                ],
+            ),
+            // Each case replays its own recorded latency, not the batch's.
+            (
+                "bybit_recorded_latency",
+                "bybit_btcusdtp_2026-10-26_023020_023120",
+                vec![
+                    ("recorded_fast", recorded_venue(5)),
+                    ("recorded_slow", recorded_venue(400)),
+                    (
+                        "instant",
+                        json!({"instrument": "BYBIT.BTCUSDTP", "latency_model": {"type": "constant_receive", "alo_submit_ms": 0, "non_alo_submit_ms": 0, "cancel_ms": 0}}),
                     ),
                 ],
             ),

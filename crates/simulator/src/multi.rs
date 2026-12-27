@@ -178,6 +178,20 @@ impl MultiInstrumentOrderBookExchangeSimulator {
         }
     }
 
+    /// Whether a run with only these simulators would replay `packet` on
+    /// `timeline`. Venue time replays only the instruments simulated on it;
+    /// receive time replays every feed.
+    pub fn follows_packet(&self, timeline: SimulatorTimeline, packet: &MarketDataPacket) -> bool {
+        self.simulators.iter().any(|(instrument, simulator)| {
+            simulator.config().timeline() == timeline
+                && (timeline != SimulatorTimeline::Venue
+                    || packet
+                        .updates()
+                        .iter()
+                        .any(|update| update.instrument() == instrument))
+        })
+    }
+
     pub fn advance_timeline_to(&mut self, timeline: SimulatorTimeline, timestamp: Timestamp) {
         for simulator in self.simulators.values_mut() {
             if simulator.config().timeline() == timeline {
