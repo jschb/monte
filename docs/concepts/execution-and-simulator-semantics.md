@@ -288,7 +288,8 @@ response,1792981820045000000,5000000
   sample therefore replays as a gradual slowdown that may not have happened.
 - **A message never overtakes an earlier one of its leg.** If latency falls
   from 100 ms to 5 ms within 10 ms, the later message arrives with the earlier
-  one. Different legs can pass each other, as with fixed latencies.
+  one. Messages that would arrive after that keep their own latency. Different
+  legs can pass each other, as with fixed latencies.
 - **Include speed bumps** in samples and fallbacks, as in every latency model.
 - **Each sampled leg needs a sample between `start_ns` and `end_ns`,** so
   samples of another session are refused.

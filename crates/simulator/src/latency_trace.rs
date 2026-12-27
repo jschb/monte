@@ -125,8 +125,9 @@ impl LatencyTrace {
     }
 
     /// When a message of `leg` departing at `departed` arrives, or `None`
-    /// without samples. Between samples the arrival is interpolated. Outside
-    /// them the nearest sample's latency holds.
+    /// without samples. Between samples the recorded latency is interpolated.
+    /// Outside them the nearest sample's latency holds. Either way the message
+    /// waits for any earlier one of its leg.
     pub(crate) fn arrival(&self, leg: LatencyLeg, departed: Timestamp) -> Option<Timestamp> {
         let curve = &self.curves[leg as usize];
         let next = curve.partition_point(|knot| knot.departed <= departed);
@@ -143,8 +144,10 @@ impl LatencyTrace {
         // the next one is never zero. The product can exceed 64 bits.
         let elapsed = u128::from(departed - before.departed);
         let gap = u128::from(after.departed - before.departed);
-        let rise = u128::from(after.arrived - before.arrived);
-        Some(before.arrived + (rise * elapsed / gap) as Timestamp)
+        let from = u128::from(before.departed.saturating_add(before.latency_ns));
+        let to = u128::from(after.departed.saturating_add(after.latency_ns));
+        let raw = (from * (gap - elapsed) + to * elapsed) / gap;
+        Some((raw as Timestamp).max(before.arrived))
     }
 }
 
@@ -180,6 +183,15 @@ mod tests {
         assert_eq!((arrival(50), arrival(60)), (150, 150));
         assert!((0..400).all(|at| arrival(at) <= arrival(at + 1) && arrival(at) >= at));
         assert_eq!(arrival(300), 305);
+    }
+
+    #[test]
+    fn a_gap_after_a_spike_recovers_once_the_spike_arrives() {
+        let trace = trace(LatencyLeg::Cancel, &[(0, 5), (50, 100), (60, 5), (300, 5)]);
+        let latency = |at| trace.arrival(LatencyLeg::Cancel, at).unwrap() - at;
+        // The spike's message arrives at 150, and later ones wait for it.
+        assert_eq!([60, 100, 145].map(latency), [90, 50, 5]);
+        assert_eq!([146, 160, 200, 250, 300].map(latency), [5; 5]);
     }
 
     #[test]
