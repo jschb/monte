@@ -763,8 +763,8 @@ impl Calibrator {
         {
             // Crystal can emit a partial fill before a maker's buffered placement,
             // carrying the positive remainder here and suppressing the later placement.
-            let place = self.next_place;
-            self.next_place += 1;
+            // It joins behind existing probes.
+            let place = self.alloc_place();
             self.side_mut(resting_side).insert(
                 order_update.order_id.clone(),
                 order_update.book_update.price,
@@ -1655,5 +1655,13 @@ mod tests {
         cal.on_packet(&MarketDataPacket::new(vec![trade_order]));
         // The 6.0 remainder of unseen maker "m2" must now be in the book (10 + 6 = 16).
         assert!((cal.bids.total_at(PriceKey::new(100.0)) - 16.0).abs() < 1e-9);
+
+        // The remainder is behind the existing probe, so canceling it must not
+        // move the probe forward.
+        let key = PriceKey::new(100.0);
+        let ahead = cal.bids.probes[&key][0].true_ahead;
+        cal.on_packet(&order_packet(2 * NS_PER_SEC, "m2", 100.0, 0.0));
+        assert!((cal.bids.total_at(key) - 10.0).abs() < 1e-9);
+        assert_eq!(cal.bids.probes[&key][0].true_ahead, ahead);
     }
 }
