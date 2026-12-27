@@ -1,5 +1,5 @@
 use crate::{FillLiquidity, LiveOrder, OrderManagerError, OrderStatus, RejectReason};
-use monte_core::{Side, Timestamp, VenueOrderId};
+use monte_core::{Side, TimeInForce, Timestamp, VenueOrderId};
 
 /// The submit reached the book. A cancel sent before the ack is still in
 /// flight; a late ack after a fill only records the venue order ID.
@@ -127,7 +127,7 @@ pub(crate) fn apply_cancel_rejected(
 /// 1182.8 leaves 2.3e-13. An absolute `f64::EPSILON` only covers either for
 /// quantities below about 1, so the slack scales with the order. A fill within
 /// it fills what is left, and a remainder within it is no remainder.
-fn fill_slack(order_quantity: f64) -> f64 {
+pub fn fill_slack(order_quantity: f64) -> f64 {
     f64::EPSILON.max(order_quantity.abs() * 1e-12)
 }
 
@@ -145,6 +145,25 @@ fn aggressive_price_slack(order_price: f64) -> f64 {
     f64::EPSILON.max(order_price.abs() * 2e-3)
 }
 
+/// Whether time alone can carry this order's fills past its submitted price.
+///
+/// A resting `PENDLELOB` order is an implied rate, not a price. As maturity
+/// nears, the price of a rate rises for `PT` and falls for `YT`, so a `PT` bid
+/// and a `YT` ask fill at a worse price than the one submitted, at the same rate.
+fn price_drifts_past_limit(order: &LiveOrder) -> bool {
+    let token = order
+        .instrument
+        .as_str()
+        .strip_prefix("PENDLELOB.")
+        .and_then(|rest| rest.split_once('.'))
+        .map(|(_chain, token)| token);
+    let drifting = match order.side {
+        Side::Buy => "PT_",
+        Side::Sell => "YT_",
+    };
+    token.is_some_and(|token| token.starts_with(drifting))
+}
+
 fn validate_fill_price(
     order: &LiveOrder,
     liquidity: FillLiquidity,
@@ -154,6 +173,10 @@ fn validate_fill_price(
     // than order.price) and aggressive fills must not execute worse than the
     // order's limit price. Untrusted KURU2 market-data passive fills enforce
     // an additional two-sided match against order.price at the runtime boundary.
+    // The price of a Pendle rate never leaves `(0, 1)`, however long it drifts.
+    if liquidity == FillLiquidity::Passive && price < 1.0 && price_drifts_past_limit(order) {
+        return Ok(());
+    }
     let slack = match liquidity {
         FillLiquidity::Passive => passive_price_slack(order.price),
         FillLiquidity::Aggressive | FillLiquidity::Unknown => aggressive_price_slack(order.price),
@@ -173,6 +196,23 @@ fn validate_fill_price(
         });
     }
     Ok(())
+}
+
+/// Polymarket spends the USDC of an IOC buy's quantity at its limit price, so
+/// a better price brings more shares. The simulator fills only the quantity.
+pub(crate) fn add_better_price_shares(order: &mut LiveOrder, price: f64, quantity: f64) {
+    if order.instrument.as_str().starts_with("POLYMARKET.")
+        && order.side == Side::Buy
+        && order.time_in_force == TimeInForce::Ioc
+        && price < order.price
+    {
+        // The last 0.0001 USDC covers how the venue rounds each match.
+        let extra = (quantity * (order.price - price) + 1e-4) / order.price;
+        order.quantity += extra;
+        if order.is_open() {
+            order.remaining_quantity += extra;
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]

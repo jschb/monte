@@ -78,9 +78,10 @@ flowchart LR
 - **Never build as `root`:** the `monte` user owns `/srv/monte` and builds all
   binaries; `root` only installs systemd units and OS-level config.
 - **Rebuilds never auto-restart services:** pull and build safely while
-  recorders and strategies run, then restart units explicitly. Live strategies
-  and recorders are also excluded from `needrestart` so unattended OS upgrades
-  do not kill them.
+  recorders and strategies run, then restart units explicitly. Live
+  strategies, recorders, and NATS are also excluded from `needrestart` so
+  unattended OS upgrades do not kill them
+  ([one exception](#automatic-restarts)).
 
 ## Set Up a Host
 
@@ -397,9 +398,14 @@ titles merged to `main`.
 - Version: a breaking change (`!` or `BREAKING CHANGE`) or a `feat` bumps the
   minor version; any other type bumps the patch. The major version changes only
   by hand: put `Release-As: X.0.0` in a squash commit's body.
-- Release notes list `feat`, `fix`, `perf`, and `revert` changes. They are on
-  the GitHub Release only; [the changelog](../changelog.md) stays curated by
-  hand.
+- Release notes list `feat`, `fix`, `perf`, and `revert` changes, plus breaking
+  changes of any type, such as `refactor(simulator)!: …`. Each commit on `main`
+  gets one entry, worded as the PR title. They are on the GitHub Release only;
+  [the changelog](../changelog.md) stays curated by hand.
+- Release notes are grouped by topic, then by type of change. The first scope in
+  the PR title picks the topic: `fix(binance): …` goes under Venues.
+  `scripts/release/topics.cjs` lists the scopes and their topics, and the PR
+  Title check rejects a scope it doesn't list.
 - The release commit is built without caches for `x86_64-unknown-linux-gnu`
   (on Ubuntu 24.04, so glibc 2.39 or newer) and `aarch64-apple-darwin`, with
   `build-release.sh --stage`.
@@ -413,7 +419,19 @@ titles merged to `main`.
 - Only `publish-release` can create `v*` tags: the Release PR job's GitHub App
   cannot.
 - A failed or rejected release does not restart on a later push: re-run the
-  Release PR merge's run. No new Release PR opens until it is published.
+  Release PR merge's run. A re-run keeps that run's workflow file, so if the
+  release needs a workflow fix merged since, start it by hand instead:
+  `gh workflow run release-please.yml --ref main`. This uses `main`'s current
+  workflows and `scripts/release/`, and still needs approval. The source and
+  `build-release.sh` still come from the release commit, so later fixes to them
+  do not apply. Only the person who merged the Release PR can start or re-run
+  it, so that they cannot approve their own merge. Its attestations name the
+  `main` commit the run started from; the archive's `COMMIT` file names the
+  release commit.
+- No new Release PR opens while a merged one is unpublished; runs on later
+  pushes show a warning naming the release they wait for. Once it is published,
+  the `refresh-release-pr` job opens the next Release PR if anything releasable
+  merged in the meantime.
 - A published release is immutable. Its assets are
   `monte-<tag>-<target>.tar.gz`, each with a `.sha256`, a combined
   `SHA256SUMS`, and build provenance attestations. Verify an archive with:
@@ -424,9 +442,9 @@ titles merged to `main`.
     --source-ref refs/heads/main \
     --deny-self-hosted-runners
   ```
-- The same build runs on PRs that change the release workflows, the release
-  config, `build-release.sh`, or `rust-toolchain.toml`; weekly on `main`; and
-  by hand from the Release Build workflow.
+- The same build runs on PRs that change the release workflows,
+  `build-release.sh`, or `rust-toolchain.toml`; weekly on `main`; and by hand
+  from the Release Build workflow.
 
 ## Reference
 
@@ -521,12 +539,14 @@ vs. perpetual-futures categories:
 | Based (Atlas) | `based_recorder` | `{"category": "spot" \| "perp", "symbol": "BTCUSDT"}` | Must match unit's `BASED_CATEGORY`; hot-reloads |
 | Binance | `binance_recorder` | `{"category": "spot" \| "perp", "symbol": "BTCUSDT"}` | Must match unit's `BINANCE_CATEGORY`; hot-reloads |
 | Bitget | `bitget_recorder` | `{"category": "spot" \| "perp", "symbol": "BTCUSDT"}` | Must match unit's `BITGET_CATEGORY`; hot-reloads |
+| Bullet | `bullet_recorder` | `{"symbol": "BTC-USD"}` | One unit per host, up to 500 markets; hot-reloads |
 | Bybit | `bybit_recorder` | `{"category": "spot" \| "linear", "symbol": "BTCUSDT"}` | Must match unit's `BYBIT_CATEGORY`; hot-reloads |
 | Coinbase | `coinbase_recorder` | `{"product_id": "MON-USD"}` | Hot-reloads |
 | Crypto.com (CDC) | `cdc_recorder` | `{"instrument_name": "BTC_USD"}` or `{"instrument_name": "BTCUSD-PERP"}` | Hot-reloads |
 | Extended | `extended_recorder` | `{"market": "BTC-USD"}` or `{"market": "BTCSPOT-USD"}` | Read at startup; restart to add/remove markets |
 | EdgeX | `edgex_recorder` | `{"contract_id": "30000001"}` | USDC perpetuals, hot-reloads |
 | Gate | `gate_recorder` | `{"category": "spot" \| "perp", "symbol": "BTC_USDT"}` | Must match unit's `GATE_CATEGORY`; hot-reloads |
+| Gum Perps | `gum_recorder` | `{"symbol": "BTC"}` | One unit per host, up to 100 markets; hot-reloads |
 | Hyperliquid | `hyperliquid_recorder` | `{"coin": "MON"}` or `{"coin": "xyz:ANT"}` | Hot-reloads |
 | Kraken | `kraken_recorder` | `{"pair": "BTC/USD"}` | Hot-reloads |
 | KuCoin | `kucoin_recorder` | `{"category": "spot" \| "perp", "symbol": "BTC-USDT" \| "XBTUSDTM"}` | Must match unit's `KUCOIN_CATEGORY`; hot-reloads |
@@ -570,7 +590,7 @@ vs. perpetual-futures categories:
 | `monte-catalog-upload.timer`, `monte-manifest-export.timer` | Object-storage backup and historical fetch | Always enabled; disable if not using `rclone_remote` |
 | `monte-hourly-market-stats.timer` | Hourly stats on Data Dashboard | When `market_stats_job.enabled` and host `market_stats_job` is unset/true |
 | `monte-live-viewer.service` | LiveViewer | When `viewer_service.enabled` |
-| `/etc/needrestart/conf.d/monte.conf` | Prevent OS upgrades from restarting `monte-*` | Yes, where `needrestart` is installed |
+| `/etc/needrestart/conf.d/monte.conf` | Keep `needrestart` from restarting `monte-*` and `nats-server` | Yes, where `needrestart` is installed |
 | `/etc/tmpfiles.d/monte-wallets.conf` | Provision `/run/monte-wallets` (`0700 monte:monte`) at boot | Yes, and applied immediately via `systemd-tmpfiles --create` |
 
 - The minimum needed to record is the env file, recorders, and spool ingestion.
@@ -650,15 +670,21 @@ Ubuntu unattended upgrades run `needrestart`, which restarts services whose
 binary or libraries changed. Because rebuilding replaces binaries in place,
 without an exclusion the 06:00–07:00 UTC upgrade window would restart every
 `monte-*` service still running an older binary (returning strategies to
-`Stopped` and splitting recorder segments mid-window).
+`Stopped` and splitting recorder segments mid-window). A `libc6` upgrade would
+also restart `nats-server`, which shuts down every live strategy.
 
-`hosts.py` writes `/etc/needrestart/conf.d/monte.conf`:
+`hosts.py` writes `/etc/needrestart/conf.d/monte.conf` (only the first line on a
+research host, which runs no NATS):
 
 ```perl
 $nrconf{override_rc}->{qr(^monte-)} = 0;
+$nrconf{override_rc}->{qr(^nats-server)} = 0;
 ```
 
-- `needrestart` then reports `monte-*` units under "Service restarts being
+- `needrestart` then reports these units under "Service restarts being
   deferred" (inspect with `sudo needrestart -r l`).
 - Restart services yourself when convenient: recorders at a 15-minute window
-  boundary, strategies when an operator can re-enable their mode.
+  boundary, strategies when an operator can re-enable their mode, and NATS in
+  the order given in [Restarting](nats-server.md#restarting).
+- An unattended upgrade of the `nats-server` package itself still restarts
+  NATS, because the package's own install script does it.

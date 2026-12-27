@@ -48,6 +48,7 @@ fn btc_spot_units() -> OrderUnits {
     let inst: Instrument = serde_json::from_value(json!({
         "instType": "SPOT",
         "instId": "BTC-USDT",
+        "instIdCode": 3,
         "baseCcy": "BTC",
         "quoteCcy": "USDT",
         "tickSz": "0.1",
@@ -72,6 +73,7 @@ fn btc_perp_units() -> OrderUnits {
     let inst: Instrument = serde_json::from_value(json!({
         "instType": "SWAP",
         "instId": "BTC-USDT-SWAP",
+        "instIdCode": 10459,
         "ctType": "linear",
         "ctVal": "0.01",
         "ctMult": "1",
@@ -663,7 +665,7 @@ fn handle_fake_http(method: &str, path: &str, body: &str, state: &Arc<Mutex<Fake
             return json!({
                 "code": "0", "msg": "",
                 "data": [{
-                    "instType": "SWAP", "instId": "BTC-USDT-SWAP", "ctType": "linear",
+                    "instType": "SWAP", "instId": "BTC-USDT-SWAP", "instIdCode": 10459, "ctType": "linear",
                     "ctVal": "0.01", "ctMult": "1", "ctValCcy": "BTC", "settleCcy": "USDT",
                     "tickSz": "0.1", "lotSz": "0.01", "minSz": "0.01", "lever": "50"
                 }]
@@ -672,7 +674,7 @@ fn handle_fake_http(method: &str, path: &str, body: &str, state: &Arc<Mutex<Fake
         return json!({
             "code": "0", "msg": "",
             "data": [{
-                "instType": "SPOT", "instId": "BTC-USDT",
+                "instType": "SPOT", "instId": "BTC-USDT", "instIdCode": 3,
                 "baseCcy": "BTC", "quoteCcy": "USDT",
                 "tickSz": "0.1", "lotSz": "0.0001", "minSz": "0.0001"
             }]
@@ -799,9 +801,29 @@ async fn handle_fake_ws(stream: tokio::net::TcpStream, state: Arc<Mutex<FakeOkxS
             let _ = ws.send(Message::Text("pong".into())).await;
             continue;
         }
-        let Ok(v) = serde_json::from_str::<Value>(&text) else {
+        let Ok(mut v) = serde_json::from_str::<Value>(&text) else {
             continue;
         };
+        if v["op"].as_str().is_some_and(|op| op.starts_with("batch-")) {
+            let mut refused = Vec::new();
+            for arg in v["args"].as_array_mut().unwrap() {
+                match arg["instIdCode"].as_u64() {
+                    Some(3) => arg["instId"] = json!("BTC-USDT"),
+                    Some(10459) => arg["instId"] = json!("BTC-USDT-SWAP"),
+                    _ => refused.push(json!({
+                        "clOrdId": arg["clOrdId"],
+                        "ordId": "",
+                        "sCode": "50014",
+                        "sMsg": "Parameter instIdCode can not be empty."
+                    })),
+                }
+            }
+            if !refused.is_empty() {
+                let reply = json!({"id": v["id"], "op": v["op"], "code": "1", "data": refused});
+                let _ = ws.send(Message::Text(reply.to_string().into())).await;
+                continue;
+            }
+        }
         match v["op"].as_str() {
             Some("login") => {
                 let _ = ws
@@ -1974,11 +1996,18 @@ fn a_terminal_total_bounds_the_fill_on_the_same_push() {
 #[test]
 fn filling_the_old_size_cannot_resolve_a_sent_amendment() {
     for accepted in [true, false] {
-        check_amend_race(accepted);
+        check_amend_race(accepted, false);
     }
 }
 
-fn check_amend_race(accepted: bool) {
+#[test]
+fn recovery_resolves_price_only_amends_from_the_terminal_limit() {
+    for accepted in [true, false] {
+        check_amend_race(accepted, true);
+    }
+}
+
+fn check_amend_race(accepted: bool, price_only: bool) {
     let (mut orders, client) = sent_spot();
     let mut events = vec![];
     orders
@@ -1998,8 +2027,8 @@ fn check_amend_race(accepted: bool) {
                     "OKX.BTCUSDT",
                     "child",
                     Side::Buy,
-                    94000.,
-                    0.004,
+                    if price_only { 96000. } else { 94000. },
+                    if price_only { 0.003 } else { 0.004 },
                     true,
                     TimeInForce::Gtc,
                 ),
@@ -2026,11 +2055,20 @@ fn check_amend_race(accepted: bool) {
         .unwrap();
     assert!(events.is_empty());
     assert!(!orders.ledger.settled());
-    status["sz"] = if accepted {
+    status["sz"] = if accepted && !price_only {
         json!("0.004")
     } else {
         json!("0.003")
     };
+    if price_only {
+        for price in ["", "94500"] {
+            status["px"] = json!(price);
+            orders.apply_status(&client, &status, Source::Snapshot, 4, &mut events).unwrap();
+            assert!(orders.awaiting_amend(&client));
+            assert!(events.is_empty());
+        }
+        status["px"] = if accepted { json!("96000.00") } else { json!("95000.0") };
+    }
     orders
         .apply_status(&client, &status, Source::Snapshot, 5, &mut events)
         .unwrap();
@@ -2039,9 +2077,11 @@ fn check_amend_race(accepted: bool) {
         .unwrap();
     if accepted {
         assert!(
-            matches!(&events[2].event, OrderEvent::Filled { internal_order_id, left_book: false, .. } if internal_order_id.as_str() == "child")
+            matches!(&events[2].event, OrderEvent::Filled { internal_order_id, left_book, .. } if internal_order_id.as_str() == "child" && *left_book == price_only)
         );
-        assert!(matches!(&events[3].event, OrderEvent::Expired { .. }));
+        if !price_only {
+            assert!(matches!(&events[3].event, OrderEvent::Expired { .. }));
+        }
     } else {
         assert!(
             matches!(&events[0].event, OrderEvent::Rejected { internal_order_id, .. } if internal_order_id.as_str() == "child")
@@ -2053,6 +2093,116 @@ fn check_amend_race(accepted: bool) {
     }
     assert!(orders.ledger.settled());
     assert_eq!(orders.base_balance(), 0.003);
+}
+
+/// `sent_spot`'s bid at 95,000 with a reprice to 94,000 in flight, and the
+/// reprice's `reqId`.
+fn spot_reprice_in_flight() -> (OkxOrders, String, String) {
+    let (mut orders, client) = sent_spot();
+    let live = json!({"state":"live","ordId":"oid","accFillSz":"0"});
+    orders
+        .apply_status(&client, &live, Source::Push, 1, &mut vec![])
+        .unwrap();
+    orders
+        .queue_replace(
+            ReplaceOrderRequest {
+                cancel: cancel_req("OKX.BTCUSDT", "test", Side::Buy),
+                submit: submit_req(
+                    "OKX.BTCUSDT",
+                    "child",
+                    Side::Buy,
+                    94000.,
+                    0.003,
+                    true,
+                    TimeInForce::Gtc,
+                ),
+            },
+            2,
+        )
+        .unwrap();
+    let wire: Value = serde_json::from_str(&orders.next_post().unwrap().text).unwrap();
+    let request = wire["args"][0]["reqId"].as_str().unwrap().to_owned();
+    (orders, client, request)
+}
+
+fn amend_outcome(events: &[crate::worker::VenueEvent]) -> Vec<String> {
+    events
+        .iter()
+        .map(|event| match &event.event {
+            OrderEvent::Accepted { internal_order_id, .. } => format!("Accepted {internal_order_id}"),
+            OrderEvent::CancelAccepted { internal_order_id, .. } => {
+                format!("CancelAccepted {internal_order_id}")
+            }
+            OrderEvent::Rejected {
+                internal_order_id,
+                reason: RejectReason::ReplacedOrderGone,
+                ..
+            } => format!("ReplacedOrderGone {internal_order_id}"),
+            OrderEvent::Filled {
+                internal_order_id,
+                left_book,
+                ..
+            } => format!("Filled {internal_order_id} left_book={left_book}"),
+            OrderEvent::Expired { internal_order_id, .. } => format!("Expired {internal_order_id}"),
+            other => format!("{other:?}"),
+        })
+        .collect()
+}
+
+/// A reprice keeps the size, so only the price shows which order was filled.
+#[test]
+fn a_fill_at_the_old_price_belongs_to_the_order_being_repriced() {
+    let push = |orders: &mut OkxOrders, row: Value| {
+        let events = orders
+            .on_message(&json!({"arg":{"channel":"orders"},"data":[row]}), 3)
+            .unwrap();
+        assert_eq!(orders.take_needs_recovery(), None);
+        amend_outcome(&events)
+    };
+    let fill = |client: &str, state: &str, size: &str| {
+        json!({"instId":"BTC-USDT","clOrdId":client,"ordId":"oid","state":state,"side":"buy",
+            "px":"95000","sz":"0.003","reqId":"","tradeId":"1","fillSz":size,"fillPx":"95000",
+            "accFillSz":size})
+    };
+    let (mut orders, client, _) = spot_reprice_in_flight();
+    assert_eq!(
+        push(&mut orders, fill(&client, "filled", "0.003")),
+        ["ReplacedOrderGone child", "Filled test left_book=true"]
+    );
+    assert!(orders.ledger.settled());
+
+    // After a partial fill the reprice can still go through.
+    let (mut orders, client, request) = spot_reprice_in_flight();
+    assert_eq!(
+        push(&mut orders, fill(&client, "partially_filled", "0.001")),
+        ["Filled test left_book=false"]
+    );
+    let amended = json!({"instId":"BTC-USDT","clOrdId":client,"ordId":"oid",
+        "state":"partially_filled","side":"buy","px":"94000","sz":"0.003","reqId":request,
+        "amendResult":"0","accFillSz":"0.001"});
+    assert_eq!(
+        push(&mut orders, amended),
+        ["CancelAccepted test", "Accepted child"]
+    );
+    assert_eq!(orders.base_balance(), 0.001);
+}
+
+#[test]
+fn a_fill_left_out_of_a_push_during_a_reprice_is_recovered() {
+    for (state, size, total) in [
+        ("partially_filled", "", "0.001"),
+        ("partially_filled", "0.001", "0.002"),
+        ("filled", "", "0.003"),
+    ] {
+        let (mut orders, client, _) = spot_reprice_in_flight();
+        let row = json!({"instId":"BTC-USDT","clOrdId":client,"ordId":"oid","state":state,
+            "side":"buy","px":"95000","sz":"0.003","reqId":"","tradeId":"1","fillSz":size,
+            "fillPx":"95000","accFillSz":total});
+        orders
+            .on_message(&json!({"arg":{"channel":"orders"},"data":[row]}), 3)
+            .unwrap();
+        assert!(orders.take_needs_recovery().is_some(), "{state} {size:?}");
+    }
 }
 
 #[test]
@@ -2084,4 +2234,118 @@ fn late_order_reports_check_the_closed_total_and_exchange_time() {
             .is_err()
     );
     assert!(orders.on_message(&update("live", "0", "31"), 5).is_err());
+}
+
+/// An amend tightened the limit during a disconnect, after fills at the old
+/// limit. The order manager refuses a fill worse than its order's limit.
+#[test]
+fn recovery_splits_fills_around_an_amend_that_tightened_the_limit() {
+    use monte_actors::OrderIntent;
+    use monte_execution::{OrderManager, OrderRequest};
+
+    let old = "95000";
+    for (side, new) in [(Side::Buy, "94000"), (Side::Sell, "96000")] {
+        // (missed fills as (price, size), final state, new total, lots booked
+        // on the parent and the child)
+        for (missed, state, total, on_parent, on_child) in [
+            (vec![(old, "0.001")], "canceled", "0.003", 10, 0),
+            (vec![(old, "0.001"), (new, "0.002")], "filled", "0.003", 10, 20),
+            (vec![(new, "0.001")], "canceled", "0.003", 0, 10),
+            // A price improvement before a fill at the old limit is also old.
+            (vec![(new, "0.001"), (old, "0.001")], "canceled", "0.003", 20, 0),
+            // The fills used up the smaller total, so no child ever rested.
+            (vec![(old, "0.001")], "filled", "0.001", 10, 0),
+        ] {
+            let case = format!("{side:?} {missed:?} {total}");
+            let instrument = InstrumentId::from("OKX.BTCUSDT");
+            let mut manager = OrderManager::new("s");
+            let mut orders = OkxOrders::new(instrument.clone(), btc_spot_units(), 42);
+            let OrderRequest::Submit(place) = manager
+                .apply_intents(
+                    [OrderIntent::SubmitLimit {
+                        actor_id: "quoter".into(),
+                        instrument: instrument.clone(),
+                        side,
+                        price: 95_000.0,
+                        quantity: 0.003,
+                        post_only: true,
+                    }],
+                    1,
+                )
+                .unwrap()
+                .remove(0)
+            else {
+                panic!("expected a submit")
+            };
+            let parent = place.internal_order_id.clone();
+            orders.queue_submit(place).unwrap();
+            orders.next_post().unwrap();
+            let client = orders.open_cl_ord_ids().pop().unwrap();
+            let live = json!({"state":"live","ordId":"oid","accFillSz":"0"});
+            let mut events = vec![];
+            orders
+                .apply_status(&client, &live, Source::Push, 2, &mut events)
+                .unwrap();
+            for event in events {
+                manager.apply_order_event(event.event).unwrap();
+            }
+            let OrderRequest::Replace(amend) = manager
+                .apply_intents(
+                    [OrderIntent::ModifyLimit {
+                        actor_id: "quoter".into(),
+                        instrument,
+                        side,
+                        price: new.parse().unwrap(),
+                        quantity: total.parse().unwrap(),
+                    }],
+                    3,
+                )
+                .unwrap()
+                .remove(0)
+            else {
+                panic!("expected a replace")
+            };
+            let child = amend.submit.internal_order_id.clone();
+            orders.queue_replace(amend, 3).unwrap();
+            orders.next_post().unwrap();
+            orders.clear_queues_on_disconnect(4);
+
+            // OKX returns fills newest-first.
+            let fills: Vec<_> = missed
+                .iter()
+                .enumerate()
+                .rev()
+                .map(|(id, (price, size))| {
+                    json!({"tradeId":id.to_string(),"side":side.as_str(),"fillPx":price,
+                        "fillSz":size,"fee":"0","execType":"M"})
+                })
+                .collect();
+            let filled = btc_spot_units().format_lots(on_parent + on_child);
+            let status = json!({"ordId":"oid","state":state,"px":new,"sz":total,"accFillSz":filled});
+
+            // The first read lacks the oldest fill, so it settles nothing.
+            let mut events = vec![];
+            for page in [None, Some(&fills[..fills.len() - 1])] {
+                orders
+                    .settle_order(&client, &status, page, 5, &mut events)
+                    .unwrap();
+                assert!(events.is_empty(), "{case}: {events:?}");
+            }
+            orders
+                .settle_order(&client, &status, Some(&fills), 6, &mut events)
+                .unwrap();
+            for event in events {
+                manager
+                    .apply_order_event(event.event)
+                    .unwrap_or_else(|error| panic!("{case}: {error}"));
+            }
+            for (id, lots) in [(&parent, on_parent), (&child, on_child)] {
+                let order = manager.live_order(id).unwrap();
+                let booked = (order.filled_quantity * 10_000.0).round() as u64;
+                assert_eq!(booked, lots, "{case} {id}");
+                assert!(!order.is_open(), "{case} {id} {:?}", order.status);
+            }
+            assert!(orders.ledger.settled(), "{case}");
+        }
+    }
 }

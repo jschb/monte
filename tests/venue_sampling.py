@@ -49,6 +49,7 @@ def replay_book(
     extra_signals: tuple[Signal, ...] = (),
     init_ns: int | None = None,
     market_data_root: Path = MARKET_DATA_ROOT,
+    feed_settings: dict | None = None,
 ) -> tuple[str, list[dict[str, str]]]:
     """Replay twice and validate the top of the book before checking the fixture."""
     signals = [*book_level_fields(instrument), *extra_signals]
@@ -63,6 +64,7 @@ def replay_book(
             end_ts=end_ns,
             output_path=str(path),
             output_format="csv",
+            feed_settings=feed_settings,
         )
         SignalSampling.run(spec, env={"MARKET_DATA_ROOT": str(market_data_root)})
         return path.read_text(encoding="utf-8")
@@ -92,6 +94,7 @@ def assert_trade_sampling(
     *,
     intra_packet: bool = False,
     init_ns: int | None = None,
+    feed_settings: dict | None = None,
 ) -> None:
     produced, rows = replay_book(
         test,
@@ -102,6 +105,7 @@ def assert_trade_sampling(
         extra_signals=trade_fields(instrument),
         min_rows=200,
         init_ns=init_ns,
+        feed_settings=feed_settings,
     )
     has_buy = has_sell = False
     for row in rows:

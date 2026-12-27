@@ -347,10 +347,17 @@ pub(super) fn assert_legacy_market_dir(
 }
 
 /// Write a one-row segment at `path` whose header carries `definition`, as a
-/// recorder writes one.
+/// recorder writes one. The archive lock refuses a group-writable directory,
+/// so the mode is set here rather than left to the caller's umask.
 #[cfg(test)]
 pub(crate) fn write_segment(path: &Path, definition: &serde_json::Value) {
-    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    use std::os::unix::fs::DirBuilderExt;
+
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o755)
+        .create(path.parent().unwrap())
+        .unwrap();
     let schema = apache_avro::Schema::parse_str(
         r#"{"type":"record","name":"Row","fields":[{"name":"x","type":"long"}]}"#,
     )

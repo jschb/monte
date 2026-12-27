@@ -1,14 +1,15 @@
-use monte_core::Timestamp;
+use monte_core::{InstrumentId, SignalId, Timestamp};
 pub(crate) use monte_core::strategy_telemetry::{
-    StrategyFeedSnapshot, StrategyOrderSnapshot, StrategyPositionSnapshot,
+    StrategyActorSnapshot, StrategyFeedSnapshot, StrategyOrderSnapshot, StrategyPositionSnapshot,
 };
 use monte_execution::{LiveOrder, OrderStatus};
 use monte_signals::{SignalSnapshot, SignalValue};
 use monte_strategy::{StrategyEngine, StrategyMetrics, StrategyMode};
 use serde::{Deserialize, Serialize};
 use serde_json::Value as JsonValue;
+use std::collections::BTreeMap;
 
-use super::markouts::{FillMarkouts, StrategyMarkoutSnapshot};
+use crate::markouts::{FillMarkouts, StrategyMarkoutSnapshot};
 
 #[derive(Clone, Debug)]
 pub(crate) struct StrategyStatusContext {
@@ -78,6 +79,9 @@ pub(crate) struct StrategyStatusSnapshot {
     /// One per horizon in `MARKOUT_HORIZONS_SECONDS`, shortest first.
     #[serde(default)]
     pub(crate) markouts: Vec<StrategyMarkoutSnapshot>,
+    /// What each instrument's positions and markouts are marked to.
+    #[serde(default)]
+    pub(crate) pnl_mark_signals: BTreeMap<InstrumentId, SignalId>,
     /// False while a feed is still waiting for its first snapshot, which is
     /// also why the strategy is submitting nothing.
     pub(crate) feeds_valid: bool,
@@ -86,17 +90,6 @@ pub(crate) struct StrategyStatusSnapshot {
     pub(crate) active_orders: Vec<StrategyOrderSnapshot>,
     #[serde(default)]
     pub(crate) recently_filled_orders: Vec<StrategyOrderSnapshot>,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub(crate) struct StrategyActorSnapshot {
-    pub(crate) actor_id: String,
-    pub(crate) actor_type: String,
-    pub(crate) instrument: String,
-    pub(crate) valuation: String,
-    pub(crate) fair_value: Option<JsonValue>,
-    pub(crate) fair_value_number: Option<f64>,
-    pub(crate) fair_value_is_valid: bool,
 }
 
 pub(crate) fn build_status_snapshot(
@@ -155,6 +148,7 @@ pub(crate) fn build_status_snapshot(
         fill_volume_quote: action_diagnostics.fill_volume_quote,
         gas_spent_mon: action_diagnostics.gas_spent_mon,
         markouts: markouts.snapshots(),
+        pnl_mark_signals: engine.pnl_mark_signals.clone(),
         feeds_valid: engine.feeds_valid(),
         feeds: feed_snapshots(engine),
         actors: actor_snapshots(engine),

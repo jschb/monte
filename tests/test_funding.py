@@ -24,8 +24,14 @@ class FundingTests(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name)
         self.config = json.loads((FIXTURE / "simulation.json").read_text())
+        strategy = json.loads((FIXTURE / "strategy.json").read_text())
+        # Some tests hold a hedge without a feed, which the default PnL mark
+        # needs, so mark every position to the traded midpoint.
+        strategy["pnl_mark_signal"] = strategy["actors"][0]["valuation"]
+        strategy_path = self.root / "strategy.json"
+        strategy_path.write_text(json.dumps(strategy))
         self.config.update(
-            strategy_path=str(FIXTURE / "strategy.json"),
+            strategy_path=str(strategy_path),
             include_funding=True,
             funding_root=str(self.root / "univ"),
             output={"states_csv": str(self.root / "states.csv")},
@@ -395,6 +401,11 @@ else:
         self.config["include_funding"] = False
         self.assertEqual(client._funding_prefetch_commands(self.config, True), [])
 
+    def match_on_venue_time(self, response_ms):
+        model = self.config["simulator"]["latency_model"]
+        model.pop("fill_delta_vs_md_ms", None)
+        model.update(type="constant_venue", response_ms=response_ms)
+
     def test_funding_includes_executed_fill_before_delivery(self):
         # The first buy executes 266 ms into this recording.
         self.config.update(starting_positions={}, end_ns=self.start + 500_000_000)
@@ -403,7 +414,7 @@ else:
         self.segment([(self.start + ms * 1_000_000, 0.001, 100000.0) for ms in (265, 267, 280)])
         for delay in (0, 5):
             with self.subTest(delay=delay):
-                self.config["simulator"].update(clock="venue", response_latency_ms=delay)
+                self.match_on_venue_time(response_ms=delay)
                 self.assertAlmostEqual(self.simulate()["funding_quote"], -0.2)
                 with fills.open() as f:
                     fill = next(csv.DictReader(f))
@@ -513,8 +524,28 @@ else:
         self.assertFalse(issues(status, 2 * DAY))
         self.assertIn("two hours", issues(status, 2 * DAY + 2 * HOUR)[0])
 
+    def test_health_check_stops_failing_on_old_gaps(self):
+        from monte.deployment.funding_health import issues, older_gaps, update_status
+
+        path = self.root / "status.json"
+        first = 20_000 * DAY
+        second = first + 4 * DAY
+        report = dict(instrument=ID, snapshot="open", through=first + 8 * DAY, checked_from=0)
+        reports = [report | dict(withheld=[first, second])]
+        status = update_status(path, reports, False, first + 5 * DAY)
+        self.assertIn(f"['{first}', '{second}']", issues(status, first + 6 * DAY)[0])
+        self.assertIsNone(older_gaps(status, first + 6 * DAY))
+        # The first gap is now a week old. The second still needs attention.
+        self.assertIn(f"['{second}']", issues(status, first + 8 * DAY)[0])
+        self.assertIn("1 older funding days remain", older_gaps(status, first + 8 * DAY))
+        # A new failure is still reported once every gap is old.
+        status["updated_ns"] = now = second + 8 * DAY
+        self.assertEqual(issues(status, now), [])
+        status["failed"] = True
+        self.assertEqual(issues(status, now), ["funding collection or upload failed"])
+
     def test_settlement_at_start_with_venue_clock(self):
-        self.config["simulator"].update(clock="venue", response_latency_ms=5)
+        self.match_on_venue_time(response_ms=5)
         self.segment([(self.start, -0.0001, 100000.0)])
         self.assertEqual(self.simulate()["funding_quote"], 10.0)
 

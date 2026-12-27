@@ -137,12 +137,12 @@ trades relate in time:
 | **Book vs. trades** | Separate streams. A trade can arrive before the book update it caused. Pyth Pro publishes no trades; `PENDLELOB` pairs Socket.IO snapshots with optional on-chain `OrderFilledV2` fills | Atomic — fills carry the order change they caused | Atomic — swap level changes follow the trade in the same packet |
 | **Cadence** | Fixed throttle (e.g. 10–500 ms) or per-change | Block time (on-chain) or event time (equity MBO) | Block time |
 | **Book repair** | [Adjust books for trades](#adjusting-books-for-trades) (where trades lead) | [Remove stale orders](#removing-stale-orders-in-order-by-order-sources) | Pool state rebuilt from chain events + minute snapshots |
-| **Venues** | ATLAS, Based, Binance, Bitget, Bybit, CDC, Coinbase, Databento (`MBP-1`, `CMBP-1`, `MBP-10`), Extended, Gate, HelloTrade, Hyperliquid, Kraken, KuCoin, Lighter, OKX, `PENDLELOB`, Polymarket, Pyth Pro, QFEX, Travix, Upbit | Aftermath Perps (`AFPERPS`), Crystal, KURU2, Databento MBO (`XNAS.DBMBO.*`, `ARCX.DBMBO.*`, `BATS.DBMBO.*`, `XNYS.DBMBO.*`, `EDGX.DBMBO.*`), and Kuru (`KURU1`, retired; archived data only) | `PENDLE`, `SLIPSTREAM`, `UNIV3`, `UNIV4` |
+| **Venues** | ATLAS, Based, Binance, Bitget, Bybit, CDC, Coinbase, Databento (`MBP-1`, `CMBP-1`, `MBP-10`), Extended, Gate, Gum, HelloTrade, Hyperliquid, Kraken, KuCoin, Lighter, OKX, `PENDLELOB`, Polymarket, Pyth Pro, QFEX, Travix, Upbit | Aftermath Perps (`AFPERPS`), Crystal, KURU2, Databento MBO (`XNAS.DBMBO.*`, `ARCX.DBMBO.*`, `BATS.DBMBO.*`, `XNYS.DBMBO.*`, `EDGX.DBMBO.*`), and Kuru (`KURU1`, retired; archived data only) | `PENDLE`, `SLIPSTREAM`, `UNIV3`, `UNIV4` |
 
 Three venue quirks worth knowing up front:
 
 - **Snapshot streams vs. diff streams:** some level venues send a full top-N
-  or full limit-book image on every message (Hyperliquid `l2`, Upbit,
+  or full limit-book image on every message (Gum, Hyperliquid `l2`, Upbit,
   HelloTrade, `PENDLELOB`, QFEX, non-MBO Databento, Pyth Pro); others send one
   initial snapshot followed by `(side, price, new_size)` deltas where `0`
   removes the level (Coinbase, OKX, Lighter, Binance diff-depth, etc.).
@@ -195,12 +195,13 @@ To keep the Engine fast, deep level feeds drop levels outside
 **`max_book_depth_bps`** from the midpoint — **`200 bps` (±2%) by default**
 (set `max_book_depth_bps: 0` in
 [Feed settings](strategies/config.md#feed-settings) to keep every level, or
-raise it if a depth Signal like `PriceForNotional` walks further):
+raise it if a depth Signal like `PriceForNotional` walks further; a config whose
+Signal reads deeper than its feed keeps fails to load):
 
 | Depth handling | Venues | Why |
 | --- | --- | --- |
 | **Capped at `max_book_depth_bps`** (default 200 bps; never trims if ≤20 levels, one-sided, or crossed) | ATLAS, Based, Binance, Bitget, Bybit, CDC, Coinbase, Extended, Gate, Kraken, KuCoin, Lighter, OKX, Travix, `SLIPSTREAM`, `UNIV3`, `UNIV4` | Deep level streams and drawn AMM books can carry hundreds to thousands of distant levels. |
-| **Not capped (waits for a book image)** | HelloTrade, Hyperliquid, `PENDLE`, `PENDLELOB`, Polymarket, QFEX, Upbit | Books are already shallow or bounded in price range (e.g. Polymarket `[0, 1]`, Pendle `PT`/`YT` in `(0, 1)` where bps capping would truncate low-priced `YT` books). |
+| **Not capped (waits for a book image)** | Gum, HelloTrade, Hyperliquid, `PENDLE`, `PENDLELOB`, Polymarket, QFEX, Upbit | Books are already shallow or bounded in price range (e.g. Polymarket `[0, 1]`, Pendle `PT`/`YT` in `(0, 1)` where bps capping would truncate low-priced `YT` books). |
 | **Not capped (order-by-order)** | `AFPERPS`, Crystal, KURU2, Databento MBO, Kuru (retired) | Every level holds individual order IDs needed for queue-accurate simulation; waits for a snapshot. |
 | **Not capped (no snapshot wait)** | Non-MBO Databento (`MBP-1`, `CMBP-1`, `MBP-10`), Pyth Pro | Resolve to `SourceExchange::Other`; every message is already a fresh top-of-book or shallow image, and trades are not applied to the book. |
 
@@ -235,7 +236,7 @@ stateDiagram-v2
 | Case | Applies to | Becomes invalid when | Becomes valid when | Open orders |
 | --- | --- | --- | --- | --- |
 | **Not yet seeded** | Live and replay | At startup (connecting mid-stream to diffs misses already-resting orders) | A snapshot arrives — or 30 level updates on venues that only snapshot on subscribe (ATLAS, Bybit, Coinbase, Lighter, OKX) | None yet |
-| **Stale** | Live only | Data arrives >30 s old, or nothing arrives for 30 s (90 s on-chain, where quiet markets emit 1-minute snapshots) | Data arrives <2 s old (prevents trading while draining a backlog) | Canceled |
+| **Stale** | Late data: live only. Silence: live and simulation | Data arrives >30 s old, or nothing arrives for 30 s (90 s on-chain, where quiet markets emit 1-minute snapshots) | Data arrives <2 s old (prevents trading while draining a backlog) | Canceled |
 | **Crossed** | Live and replay | `best_bid > best_ask` (impossible on a real venue; means local state missed a removal) | An update uncrosses it | Canceled |
 | **Gapped** | Live only | NATS envelope `publisher_sequence` skips (messages were dropped in transit) | 10 s later | Canceled |
 
@@ -286,9 +287,9 @@ trade callback:
 
 | Applies | Venues | Why |
 | --- | --- | --- |
-| **On** | Binance, Bitget, Bybit, CDC, HelloTrade, Kraken, Lighter, OKX, QFEX | Measured over recorded data: trades reliably lead the matching book reduction. |
+| **On** | Bybit, CDC, HelloTrade, Kraken, OKX, QFEX | Measured over recorded data: trades reliably lead the matching book reduction. |
 | **Sequence-gated** | ATLAS | `trades_lead_the_book_by_sequence`: applies a trade only when its `core:<seq>:<idx>` sequence exceeds the book's `updateId` and its venue timestamp exceeds the book's latest venue timestamp, cleaning leading trades without double-subtracting book-first or `bbo`-first fills. |
-| **Off** | Based, Coinbase, Extended, Gate, Hyperliquid, KuCoin, Polymarket, Travix, Upbit | Book leads trades (e.g. Hyperliquid, Gate, Polymarket), leading-trade timing is inconsistent, or not yet measured. |
+| **Off** | Based, Binance, Bitget, Coinbase, Extended, Gate, Gum, Hyperliquid, KuCoin, Lighter, Polymarket, Travix, Upbit | Book leads trades (e.g. Binance, Hyperliquid, Gate, Gum, Lighter, Polymarket), leading-trade timing is inconsistent, or not yet measured. |
 | **Off** | Pyth Pro | Resolves to `SourceExchange::Other`, and publishes no trades. |
 | **Off** | Databento | Non-MBO (`Other`) and MBO (`DatabentoMbo`) do not apply trades to the book. |
 | **Not needed** | `AFPERPS`, Crystal, KURU2, Kuru (retired) | Order-by-order updates already carry the book change with each fill. |

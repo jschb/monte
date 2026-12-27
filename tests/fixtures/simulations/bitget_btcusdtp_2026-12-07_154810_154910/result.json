@@ -1,10 +1,9 @@
 {
   "closed_usd": 95.01038876000001,
-  "num_actions": 109,
   "instr_stats": {
     "BITGET.BTCUSDTP": {
       "aggr_volume": 0.0,
-      "ending_mark_price": 47560.75,
+      "ending_mark_price": 47560.77486990029,
       "ending_position": -0.002,
       "max_position": 0.0,
       "min_position": -0.0030000000000000005,
@@ -19,5 +18,7 @@
       "volume": 0.012000000000000002
     }
   },
-  "pnl": -0.1111112399999854
+  "max_drawdown": 0.2161360221791,
+  "num_actions": 109,
+  "pnl": -0.11116097980057305
 }

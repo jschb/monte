@@ -69,7 +69,7 @@ contract ClmmInvariantHandler is TestBase {
     function act_v3Swap(bool zeroForOne, uint32 amtSeed) external {
         uint256 amt = (uint256(amtSeed) % 1e7) + 1;
         vm.prank(OWNER);
-        exec.v3Swap(address(v3Pool), zeroForOne, int256(amt), 0, nextCloid++);
+        exec.v3Swap(address(v3Pool), zeroForOne, int256(amt), openLimit(zeroForOne), nextCloid++);
     }
 
     function act_v3PlaceLimit(uint8 offSeed, uint64 liqSeed, bool isBuy) external {
@@ -161,7 +161,7 @@ contract ClmmInvariantHandler is TestBase {
         uint256 amt = (uint256(amtSeed) % 1e7) + 1;
         MonteClmmExecutor.PoolKey memory key = useNative ? v4NativeKey : v4Erc20Key;
         vm.prank(OWNER);
-        exec.v4Swap(key, zeroForOne, -int256(amt), 0, nextCloid++);
+        exec.v4Swap(key, zeroForOne, -int256(amt), openLimit(zeroForOne), nextCloid++);
     }
 
     function act_v4PlaceLimit(bool useNative, uint8 offSeed, uint64 liqSeed, bool isBuy) external {

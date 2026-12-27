@@ -15,6 +15,16 @@ import {
 } from "./og.mjs";
 import { generateLlmsFiles } from "./llms.mjs";
 
+// Give headings the same IDs as GitHub, so that a link to a heading works in
+// both places. VitePress's own rule turns "1. Ticks" into "_1-ticks", for example.
+// `scripts/docs/check_links.py` checks links against this rule; keep them the same.
+const githubSlug = (heading: string) =>
+  heading
+    .trim()
+    .toLowerCase()
+    .replace(/[^\p{L}\p{M}\p{N}_\s-]/gu, "")
+    .replace(/\s/g, "-");
+
 const siteUrl = resolveSiteUrl();
 const ogPages = new Map<
   string,
@@ -44,6 +54,7 @@ const config = withMermaid({
   ignoreDeadLinks: true,
   markdown: {
     html: false,
+    anchor: { slugify: githubSlug },
     config(md) {
       const repoGithubUrl = "https://github.com/monad-xyz/monte";
       const configDir = path.dirname(fileURLToPath(import.meta.url));
@@ -337,6 +348,7 @@ const config = withMermaid({
                 link: "/signals/price-for-resting-quantity",
               },
               { text: "BookField", link: "/signals/book-field" },
+              { text: "BookActivityImpulse", link: "/signals/book-activity-impulse" },
               { text: "PassiveOFIImpulse", link: "/signals/passive-ofi-impulse" },
             ],
           },
@@ -381,7 +393,9 @@ const config = withMermaid({
               { text: "EMA", link: "/signals/ema" },
               { text: "WeightedEMA", link: "/signals/weighted-ema" },
               { text: "VolumeClockedEMA", link: "/signals/volume-clocked-ema" },
+              { text: "EWCovariance", link: "/signals/ew-covariance" },
               { text: "BollingerBand", link: "/signals/bollinger-band" },
+              { text: "RollingRank", link: "/signals/rolling-rank" },
             ],
           },
           {
@@ -430,12 +444,14 @@ const config = withMermaid({
               { text: "Based (Atlas)", link: "/venues/market-data/based" },
               { text: "Binance", link: "/venues/market-data/binance" },
               { text: "Bitget", link: "/venues/market-data/bitget" },
+              { text: "Bullet", link: "/venues/market-data/bullet" },
               { text: "Bybit", link: "/venues/market-data/bybit" },
               { text: "Coinbase", link: "/venues/market-data/coinbase" },
               { text: "Crypto.com (CDC)", link: "/venues/market-data/cdc" },
               { text: "EdgeX", link: "/venues/market-data/edgex" },
               { text: "Extended", link: "/venues/market-data/extended" },
               { text: "Gate", link: "/venues/market-data/gate" },
+              { text: "Gum Perps", link: "/venues/market-data/gum" },
               { text: "Hyperliquid", link: "/venues/market-data/hyperliquid" },
               { text: "Kalshi", link: "/venues/market-data/kalshi" },
               { text: "Kraken", link: "/venues/market-data/kraken" },

@@ -5,7 +5,7 @@
 
 mod cli;
 mod csv;
-mod funding;
+mod feed_silence;
 mod gas;
 mod handler;
 mod lookahead;
@@ -13,6 +13,7 @@ mod output;
 mod profile;
 mod records;
 mod run;
+mod settlement;
 mod spec;
 mod summary;
 mod venue_stream;

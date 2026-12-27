@@ -2,7 +2,7 @@
 //! invocation so a broken archive cannot suppress diagnostics for other feeds.
 use anyhow::Result;
 use monte_core::{InstrumentId, Side};
-use monte_engine::MarketDataEngine;
+use monte_engine::{FeedPolicyOverride, MarketDataEngine};
 use monte_feed::MarketDataUpdate;
 use monte_market_data::replay::{
     CONTINUOUS_REPLAY_WINDOW_NS, HistoricalMarketDataReader, HistoricalReplayRun,
@@ -10,6 +10,7 @@ use monte_market_data::replay::{
 use monte_signals::SignalRegistry;
 use serde::Deserialize;
 use serde_json::{Value, json};
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 #[derive(Deserialize)]
@@ -42,8 +43,20 @@ impl Run {
         if end <= self.start || (self.top.is_some() && end - self.start < threshold) {
             return;
         }
+        let kind = if self.top.is_some() {
+            "unchanged_bbo"
+        } else {
+            "invalid_book"
+        };
+        self.report(kind, end, issues);
+    }
+
+    fn report(&self, kind: &str, end: u64, issues: &mut Vec<Value>) {
+        if end <= self.start {
+            return;
+        }
         issues.push(json!({
-            "kind": if self.top.is_some() {"unchanged_bbo"} else {"invalid_book"},
+            "kind":kind,
             "start_ns":self.start,"end_ns":end,"bbo":self.top,"trades":self.trades,
             "packets":self.packets,"book_updates":self.books,"clock_changes":self.clock_changes,
             "snapshots":self.snapshots
@@ -63,7 +76,7 @@ fn main() -> Result<()> {
         })
     });
     // Keep in sync with monte.market_data.quality.VERSION.
-    result["version"] = json!(6);
+    result["version"] = json!(10);
     println!("{result}");
     Ok(())
 }
@@ -92,6 +105,11 @@ fn confirmed_sides(
     confirmed
 }
 
+fn touch(engine: &MarketDataEngine, id: &InstrumentId) -> [Option<[f64; 2]>; 2] {
+    let feed = engine.feeds.get(id).unwrap();
+    [feed.best_bid(), feed.best_ask()].map(|level| level.map(|x| [x.price, x.quantity]))
+}
+
 fn scan(q: &Request) -> Result<Value> {
     let id = InstrumentId::from(q.instrument.as_str());
     let reader = HistoricalMarketDataReader::new(Some(q.root.clone()))?
@@ -102,6 +120,19 @@ fn scan(q: &Request) -> Result<Value> {
     let mut stream = replay.load_continuous_packet_stream(CONTINUOUS_REPLAY_WINDOW_NS)?;
     let mut engine =
         MarketDataEngine::from_signal_configs(&[], [id.clone()], &SignalRegistry::new())?;
+    // The recorded book. Trades never change it, so a sweep past the recorded
+    // depth cannot make a sound recording look broken. `engine` keeps the
+    // venue's default policy and shows what signals and strategies will see.
+    let mut recorded =
+        MarketDataEngine::from_signal_configs(&[], [id.clone()], &SignalRegistry::new())?
+            .with_feed_policy_overrides(BTreeMap::from([(
+                id.clone(),
+                FeedPolicyOverride {
+                    trades_lead_the_book: Some(false),
+                    ..Default::default()
+                },
+            )]));
+    let mut depleted: Option<Run> = None;
     let mut issues = Vec::new();
     let mut moves = Vec::new();
     let mut last = q.start_ns;
@@ -173,11 +204,10 @@ fn scan(q: &Request) -> Result<Value> {
             let book = update.updates_book();
             let confirmed = confirmed_sides(&update, actual, quoted);
             let stamp = update.header.venue_timestamp_ns;
-            engine.on_update_into(update, &mut cycles);
+            engine.on_update_into(update.clone(), &mut cycles);
+            recorded.on_update_into(update, &mut cycles);
             cycles.clear();
-            let feed = engine.feeds.get(&id).unwrap();
-            let next = [feed.best_bid(), feed.best_ask()]
-                .map(|level| level.map(|x| [x.price, x.quantity]));
+            let next = touch(&recorded, &id);
             if book {
                 last_stamp = stamp.or(last_stamp);
                 for side in 0..2 {
@@ -189,8 +219,10 @@ fn scan(q: &Request) -> Result<Value> {
             }
             actual = next;
         }
-        engine.on_before_end_of_packet();
-        engine.on_after_packet();
+        for engine in [&mut engine, &mut recorded] {
+            engine.on_before_end_of_packet();
+            engine.on_after_packet();
+        }
 
         // A fresh deep delta cannot repair a stale snapshot still supplying
         // either quote. Seed history collapses to the state at initialization.
@@ -209,7 +241,7 @@ fn scan(q: &Request) -> Result<Value> {
         }
         let top = match (actual, quoted) {
             ([Some(b), Some(a)], [Some(bid), Some(ask)])
-                if engine.feeds.get(&id).unwrap().is_valid()
+                if recorded.feeds.get(&id).unwrap().is_valid()
                     && b[0] < a[0]
                     && b.iter().chain(&a).all(|v| v.is_finite() && *v > 0.) =>
             {
@@ -233,8 +265,25 @@ fn scan(q: &Request) -> Result<Value> {
                 ..Run::default()
             };
         }
+        // The recording is sound here, but trades took every level it holds on
+        // one side, so replay has no best price there until the next update.
+        let swept = top.is_some() && touch(&engine, &id).contains(&None);
+        if !swept && let Some(run) = depleted.take() {
+            run.report("depleted_book", t, &mut issues);
+        } else if swept && depleted.is_none() {
+            depleted = Some(Run {
+                start: t,
+                ..Run::default()
+            });
+        }
         if seed {
             continue;
+        }
+        if let Some(run) = &mut depleted {
+            run.trades += trades;
+            run.books += books;
+            run.snapshots += snapshots;
+            run.packets += 1;
         }
         run.trades += trades;
         run.books += books;
@@ -252,7 +301,10 @@ fn scan(q: &Request) -> Result<Value> {
         );
     }
     if !q.scalar {
-        run.close(q.end_ns, q.flat_ns, &mut issues)
+        run.close(q.end_ns, q.flat_ns, &mut issues);
+        if let Some(run) = depleted {
+            run.report("depleted_book", q.end_ns, &mut issues);
+        }
     }
     if count == 0 || q.end_ns - last > q.gap_ns {
         issues.push(json!({"kind":"packet_gap","start_ns":last,"end_ns":q.end_ns}));

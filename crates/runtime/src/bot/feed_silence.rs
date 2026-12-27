@@ -83,7 +83,7 @@ pub(super) fn update_feed_age(
     live_feed_health::update_feed_age(
         market_data,
         packet,
-        envelope,
+        envelope.map(EnvelopeMeta::as_feed_health_ref),
         now_ns,
         &FeedAgePolicy::default(),
     )
@@ -105,9 +105,12 @@ pub(super) struct FeedSilence {
 
 impl FeedSilence {
     pub(super) fn from_config(config: &RuntimeConfig) -> Self {
-        let mut limits = config.feed_overrides.iter().filter_map(|(instrument, settings)| {
+        // The runtime config replaces the strategy's own limits.
+        let mut limits =
+            monte_config::max_feed_silence_from_settings(&config.strategy.feed_settings);
+        limits.extend(config.feed_overrides.iter().filter_map(|(instrument, settings)| {
             Some((instrument.clone(), settings.max_feed_silence_seconds?))
-        }).collect::<BTreeMap<_, _>>();
+        }));
         limits.extend(config.max_feed_silence_seconds.clone());
         Self {
             inner: live_feed_health::FeedSilence::from_seconds(feed_overrides::age_policy(config), &limits),
@@ -129,7 +132,12 @@ impl FeedSilence {
         envelope: &ParsedEnvelope,
         now_ns: u64,
     ) {
-        self.inner.heard_envelope(market_data, envelope, now_ns);
+        self.inner.heard_envelope(
+            market_data,
+            envelope.as_feed_health_ref(),
+            envelope.packet.as_ref(),
+            now_ns,
+        );
     }
 
     pub(super) fn reset_packet_ts(&mut self, instrument: &InstrumentId) {
@@ -187,9 +195,12 @@ impl FeedSequences {
         envelope: &EnvelopeMeta,
         now_ns: u64,
     ) -> Option<FeedHold> {
-        let event = self
-            .inner
-            .observe(market_data, envelope, now_ns, FEED_GAP_HOLD_NS)?;
+        let event = self.inner.observe(
+            market_data,
+            envelope.as_feed_health_ref(),
+            now_ns,
+            FEED_GAP_HOLD_NS,
+        )?;
         Some(match event {
             SequenceEvent::SessionChanged {
                 instrument,
@@ -274,7 +285,7 @@ impl FeedSequences {
 
     #[cfg(test)]
     pub(super) fn reseeding(&self) -> &BTreeSet<InstrumentId> {
-        &self.inner.reseeding
+        self.inner.reseeding()
     }
 
     /// Run the shared live packet-preparation pipeline (strictly-older
@@ -291,7 +302,7 @@ impl FeedSequences {
         live_feed_health::prepare_packet(
             market_data,
             packet,
-            envelope,
+            envelope.map(EnvelopeMeta::as_feed_health_ref),
             now_ns,
             &mut self.inner,
             silence.inner_mut(),

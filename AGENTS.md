@@ -5,6 +5,9 @@
 - When creating git commits, use Conventional Commits format for the first line:
   `type(scope): concise summary`
 - Use common types such as `feat`, `fix`, `docs`, `test`, `refactor`, `chore`, `perf`, `ci`, and `build`.
+- To choose the scope for a commit or PR title, follow
+  [Choosing a commit scope](docs/checklists/choosing-a-commit-scope.md).
+  `feat`, `fix`, and `perf` PR titles must have one.
 - Include extra detail in the commit body when useful.
 - Favor bullet points on subsequent lines.
 - Explain both what changed and why when the context is not obvious.
@@ -43,6 +46,17 @@
   configs, wallets or accounts, or incidents tied to one. Describe the general
   case instead, such as "a Quoter in `modify` mode on KURU2" rather than
   "strategy N".
+
+## Disk Space And Build Speed
+
+- Before a `cargo` build or test, run
+  `python3 scripts/prune_target.py --if-below 25`. When less than 25 GB is
+  free, it deletes superseded builds, which Cargo never does itself. Claude
+  Code does this through a hook, so skip it there.
+- Do not delete `target/debug/incremental` or set `CARGO_INCREMENTAL=0`
+  locally: rebuilding the tests after an edit then takes about 4x as long.
+- If space is still short, delete `target/release` before `target/debug`, unless
+  services run from this checkout: they use the binaries in `target/release`.
 
 ## Running Tests
 
@@ -108,17 +122,19 @@
 ## Markouts
 
 - Markouts are a common way to compare and select strategies, configs, and
-  fill rules, so every markout must use the same mark: the instrument's
-  `Microprice` with `exclude_own_orders: true` (the markout mark in
-  `docs/glossary.md`). This holds live, in simulation analysis, and in
-  one-off research scripts. Do not mark to a midpoint, which reads a fill on
-  the book's thin side as a loss before the market moves, nor to the
-  strategy's PnL mark signal, which is often a midpoint.
+  fill rules. Mark every fill to the strategy's PnL mark: its
+  `pnl_mark_signal`, or when unset the traded instrument's `Microprice` with
+  `exclude_own_orders: true`. This holds live, in simulation analysis, and in
+  one-off research scripts. A script with no strategy uses the `Microprice`.
+- Only compare markouts that use the same mark, and name the mark wherever it
+  is not that `Microprice`. Compare strategies with different PnL marks by
+  rescoring their fills against one mark.
+- Prefer leaving `pnl_mark_signal` unset. A midpoint of the traded book reads
+  a fill on its thin side as a loss before the market moves, and a mark on
+  another venue adds the price gap between the venues to every markout.
 - Replayed books never show our own orders, so offline a plain `Microprice`
   gives the same value; set `exclude_own_orders` anyway, so the same code is
   right live.
-- A markout number computed against any other mark is not comparable with the
-  rest; say so wherever it is reported.
 
 ## Signal And Venue Parser Changes
 

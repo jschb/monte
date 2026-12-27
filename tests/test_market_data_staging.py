@@ -51,6 +51,7 @@ class DatasetStagingTests(unittest.TestCase):
         self.calls = []
         self.scans = []
         self.backfills = []
+        self.missing_key_fails = True
         for target, replacement in [
             ("monte.market_data.sync._run_checked", self.rclone),
             ("monte.market_data.staging.run_checked", self.rclone),
@@ -76,7 +77,7 @@ class DatasetStagingTests(unittest.TestCase):
         if cmd == "cat":
             src = Path(args[2])
             if not src.exists():
-                raise subprocess.CalledProcessError(4, args)
+                return self.missing_key(args)
             return subprocess.CompletedProcess(args, 0, src.read_text())
         if cmd == "copy" and "--files-from-raw" in args:
             paths = Path(args[args.index("--files-from-raw") + 1]).read_text().splitlines()
@@ -90,10 +91,15 @@ class DatasetStagingTests(unittest.TestCase):
             self.assertEqual(cmd, "copyto")
             src, dst = map(Path, args[2:4])
             if not src.exists():
-                raise subprocess.CalledProcessError(4, args)
+                return self.missing_key(args)
             dst.parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(src, dst)
         return subprocess.CompletedProcess(args, 0)
+
+    def missing_key(self, args):
+        if self.missing_key_fails:
+            raise subprocess.CalledProcessError(4, args)
+        return subprocess.CompletedProcess(args, 0, "")
 
     def writer(self, runner, argv, env, cwd):
         self.assertIn("tardis_backfill", argv)
@@ -110,7 +116,7 @@ class DatasetStagingTests(unittest.TestCase):
         self.assertTrue(list(view.rglob("*.avro")))
         issues = []
         if name == self.name and not alt:
-            issues = [dict(kind="invalid_book", start_ns=self.a, end_ns=self.mid)]
+            issues = [dict(kind="stale_book_packet", start_ns=self.a, end_ns=self.mid)]
         return dict(moves=[], issues=issues, spans=[dict(source="primary", start_ns=self.a, end_ns=self.b)], changes=10)
 
     def stage(self, publish=True):
@@ -180,6 +186,12 @@ class DatasetStagingTests(unittest.TestCase):
         self.assertTrue(self.stage()["approved"])
         self.assertEqual(self.backfills, [(self.a, self.b)])
         self.assertEqual(len(self.scans), 3)
+
+    def test_missing_manifest_in_a_bucket_exits_zero(self):
+        self.missing_key_fails = False
+        self.assertEqual(self.stage(False)["status"], "needs_fallback")
+        self.assertTrue(self.stage()["approved"])
+        self.assertEqual(self.backfills, [(self.a, self.b)])
 
     def test_reject_without_alternate(self):
         del self.spec["feeds"][self.name]["fallback"]

@@ -1,10 +1,12 @@
 use super::*;
 use monte_config::OnchainBlocks;
-use monte_engine::BookSnapshot;
+use monte_engine::{BookSnapshot, MarketDataEngine, MarketDataPacket, MarketDataUpdate};
+use monte_core::InstrumentId;
 use monte_feed::FeedBookLevel;
-use monte_market_data::live_consume::parse_market_data_envelope;
+use monte_market_data::live_consume::{EnvelopeMeta, ParsedEnvelope, parse_market_data_envelope};
 use monte_signals::SignalRegistry;
 use serde_json::json;
+use std::collections::BTreeMap;
 
 const SECOND: u64 = 1_000_000_000;
 
@@ -129,13 +131,21 @@ fn stale_bbo_rejected_before_and_after_publisher_restart_while_recorder_images_p
         meta: make_meta("BINANCE.BTCUSDT", base, 0, "sess-1"),
         packet: Some(snapshot_packet("BINANCE.BTCUSDT", base, 100.0, 102.0)),
     };
-    assert_eq!(health.observe_envelope(&mut market_data, &env0, base), None);
+    assert_eq!(
+        health.observe_envelope(
+            &mut market_data,
+            env0.as_feed_health_ref(),
+            env0.packet.as_ref(),
+            base,
+        ),
+        None
+    );
     let PreparePacketOutcome::Processed {
         packet: Some(pkt0), ..
     } = health.prepare_packet(
         &mut market_data,
         env0.packet.unwrap(),
-        Some(&env0.meta),
+        Some(env0.meta.as_feed_health_ref()),
         base,
     )
     else {
@@ -155,12 +165,17 @@ fn stale_bbo_rejected_before_and_after_publisher_restart_while_recorder_images_p
             12.0,
         )),
     };
-    health.observe_envelope(&mut market_data, &older, t1);
+    health.observe_envelope(
+        &mut market_data,
+        older.as_feed_health_ref(),
+        older.packet.as_ref(),
+        t1,
+    );
     assert!(matches!(
         health.prepare_packet(
             &mut market_data,
             older.packet.unwrap(),
-            Some(&older.meta),
+            Some(older.meta.as_feed_health_ref()),
             t1
         ),
         PreparePacketOutcome::DroppedOutOfOrder(Some(OutOfOrderDrop { count: 1, .. }))
@@ -174,7 +189,12 @@ fn stale_bbo_rejected_before_and_after_publisher_restart_while_recorder_images_p
         packet: Some(snapshot_packet("BINANCE.BTCUSDT", t2, 101.0, 103.0)),
     };
     assert!(matches!(
-        health.observe_envelope(&mut market_data, &restart_env, t2),
+        health.observe_envelope(
+            &mut market_data,
+            restart_env.as_feed_health_ref(),
+            restart_env.packet.as_ref(),
+            t2,
+        ),
         Some(SequenceEvent::SessionChanged { .. })
     ));
     let PreparePacketOutcome::Processed {
@@ -182,7 +202,7 @@ fn stale_bbo_rejected_before_and_after_publisher_restart_while_recorder_images_p
     } = health.prepare_packet(
         &mut market_data,
         restart_env.packet.unwrap(),
-        Some(&restart_env.meta),
+        Some(restart_env.meta.as_feed_health_ref()),
         t2,
     )
     else {
@@ -190,7 +210,7 @@ fn stale_bbo_rejected_before_and_after_publisher_restart_while_recorder_images_p
     };
     market_data.on_packet(pkt2);
     assert!(
-        health.sequences.reseeding.is_empty(),
+        health.sequences().reseeding().is_empty(),
         "non-empty level BookSnapshot must clear reseeding"
     );
 
@@ -205,12 +225,17 @@ fn stale_bbo_rejected_before_and_after_publisher_restart_while_recorder_images_p
             6.0,
         )),
     };
-    health.observe_envelope(&mut market_data, &post_restart_older, t3);
+    health.observe_envelope(
+        &mut market_data,
+        post_restart_older.as_feed_health_ref(),
+        post_restart_older.packet.as_ref(),
+        t3,
+    );
     assert!(matches!(
         health.prepare_packet(
             &mut market_data,
             post_restart_older.packet.unwrap(),
-            Some(&post_restart_older.meta),
+            Some(post_restart_older.meta.as_feed_health_ref()),
             t3
         ),
         PreparePacketOutcome::DroppedOutOfOrder(Some(OutOfOrderDrop { count: 2, .. }))
@@ -230,12 +255,17 @@ fn stale_bbo_rejected_before_and_after_publisher_restart_while_recorder_images_p
             52.0,
         )),
     };
-    health.observe_envelope(&mut market_data, &rec_img, t4);
+    health.observe_envelope(
+        &mut market_data,
+        rec_img.as_feed_health_ref(),
+        rec_img.packet.as_ref(),
+        t4,
+    );
     assert!(matches!(
         health.prepare_packet(
             &mut market_data,
             rec_img.packet.unwrap(),
-            Some(&rec_img.meta),
+            Some(rec_img.meta.as_feed_health_ref()),
             t4
         ),
         PreparePacketOutcome::Processed {
@@ -262,13 +292,18 @@ fn simultaneous_gap_hold_and_silence_expiry_keeps_feed_invalid() {
         meta: make_meta("BINANCE.BTCUSDT", base, 0, "sess-1"),
         packet: Some(snapshot_packet("BINANCE.BTCUSDT", base, 100.0, 102.0)),
     };
-    health.observe_envelope(&mut market_data, &env0, base);
+    health.observe_envelope(
+        &mut market_data,
+        env0.as_feed_health_ref(),
+        env0.packet.as_ref(),
+        base,
+    );
     if let PreparePacketOutcome::Processed {
         packet: Some(pkt), ..
     } = health.prepare_packet(
         &mut market_data,
         env0.packet.unwrap(),
-        Some(&env0.meta),
+        Some(env0.meta.as_feed_health_ref()),
         base,
     ) {
         market_data.on_packet(pkt);
@@ -282,7 +317,12 @@ fn simultaneous_gap_hold_and_silence_expiry_keeps_feed_invalid() {
         packet: None,
     };
     assert!(matches!(
-        health.observe_envelope(&mut market_data, &gap_env, t_gap),
+        health.observe_envelope(
+            &mut market_data,
+            gap_env.as_feed_health_ref(),
+            gap_env.packet.as_ref(),
+            t_gap,
+        ),
         Some(SequenceEvent::Gap {
             missing: 4,
             validity_changed: true,
@@ -309,13 +349,18 @@ fn simultaneous_gap_hold_and_silence_expiry_keeps_feed_invalid() {
         meta: make_meta("BINANCE.BTCUSDT", t_late, 6, "sess-1"),
         packet: Some(snapshot_packet("BINANCE.BTCUSDT", t_late, 100.0, 101.0)),
     };
-    health.observe_envelope(&mut market_data, &heal_env, t_late);
+    health.observe_envelope(
+        &mut market_data,
+        heal_env.as_feed_health_ref(),
+        heal_env.packet.as_ref(),
+        t_late,
+    );
     if let PreparePacketOutcome::Processed {
         packet: Some(pkt), ..
     } = health.prepare_packet(
         &mut market_data,
         heal_env.packet.unwrap(),
-        Some(&heal_env.meta),
+        Some(heal_env.meta.as_feed_health_ref()),
         t_late,
     ) {
         market_data.on_packet(pkt);
@@ -337,11 +382,11 @@ fn deliver_envelope(
     now: u64,
 ) {
     let env = ParsedEnvelope { meta, packet };
-    health.observe_envelope(md, &env, now);
+    health.observe_envelope(md, env.as_feed_health_ref(), env.packet.as_ref(), now);
     if let Some(p) = env.packet
         && let PreparePacketOutcome::Processed {
             packet: Some(kept), ..
-        } = health.prepare_packet(md, p, Some(&env.meta), now)
+        } = health.prepare_packet(md, p, Some(env.meta.as_feed_health_ref()), now)
     {
         md.on_packet(kept);
     }
@@ -740,13 +785,18 @@ fn out_of_order_guard_preserves_unseed_markers_and_deltas_and_checks_seeded_stat
         meta: make_meta("BINANCE.BTCUSDT", base, 0, "sess-1"),
         packet: Some(snapshot_packet("BINANCE.BTCUSDT", base, 100.0, 102.0)),
     };
-    health.observe_envelope(&mut market_data, &seed, base);
+    health.observe_envelope(
+        &mut market_data,
+        seed.as_feed_health_ref(),
+        seed.packet.as_ref(),
+        base,
+    );
     let PreparePacketOutcome::Processed {
         packet: Some(pkt), ..
     } = health.prepare_packet(
         &mut market_data,
         seed.packet.unwrap(),
-        Some(&seed.meta),
+        Some(seed.meta.as_feed_health_ref()),
         base,
     )
     else {
@@ -768,12 +818,17 @@ fn out_of_order_guard_preserves_unseed_markers_and_deltas_and_checks_seeded_stat
             91.0,
         )),
     };
-    health.observe_envelope(&mut market_data, &older_bbo, base + 10_000_000);
+    health.observe_envelope(
+        &mut market_data,
+        older_bbo.as_feed_health_ref(),
+        older_bbo.packet.as_ref(),
+        base + 10_000_000,
+    );
     assert!(matches!(
         health.prepare_packet(
             &mut market_data,
             older_bbo.packet.unwrap(),
-            Some(&older_bbo.meta),
+            Some(older_bbo.meta.as_feed_health_ref()),
             base + 10_000_000,
         ),
         PreparePacketOutcome::DroppedOutOfOrder(_)
@@ -787,12 +842,17 @@ fn out_of_order_guard_preserves_unseed_markers_and_deltas_and_checks_seeded_stat
             monte_feed::BookUpdate::new(base - 2 * SECOND, monte_core::Side::Buy, 99.5, 0.0, 1.0),
         ))),
     };
-    health.observe_envelope(&mut market_data, &older_delta, base + 20_000_000);
+    health.observe_envelope(
+        &mut market_data,
+        older_delta.as_feed_health_ref(),
+        older_delta.packet.as_ref(),
+        base + 20_000_000,
+    );
     assert!(matches!(
         health.prepare_packet(
             &mut market_data,
             older_delta.packet.unwrap(),
-            Some(&older_delta.meta),
+            Some(older_delta.meta.as_feed_health_ref()),
             base + 20_000_000,
         ),
         PreparePacketOutcome::Processed {
@@ -813,12 +873,17 @@ fn out_of_order_guard_preserves_unseed_markers_and_deltas_and_checks_seeded_stat
             ),
         ))),
     };
-    health.observe_envelope(&mut market_data, &empty_unseed, base + 30_000_000);
+    health.observe_envelope(
+        &mut market_data,
+        empty_unseed.as_feed_health_ref(),
+        empty_unseed.packet.as_ref(),
+        base + 30_000_000,
+    );
     assert!(matches!(
         health.prepare_packet(
             &mut market_data,
             empty_unseed.packet.unwrap(),
-            Some(&empty_unseed.meta),
+            Some(empty_unseed.meta.as_feed_health_ref()),
             base + 30_000_000,
         ),
         PreparePacketOutcome::Processed {
@@ -871,10 +936,15 @@ fn kraken_futures_restart_requires_a_book_even_at_sequence_zero() {
                 ),
                 packet: Some(packet),
             };
-            health.observe_envelope(&mut data, &env, t);
+            health.observe_envelope(&mut data, env.as_feed_health_ref(), env.packet.as_ref(), t);
             let PreparePacketOutcome::Processed {
                 packet: Some(pkt), ..
-            } = health.prepare_packet(&mut data, env.packet.unwrap(), Some(&env.meta), t)
+            } = health.prepare_packet(
+                &mut data,
+                env.packet.unwrap(),
+                Some(env.meta.as_feed_health_ref()),
+                t,
+            )
             else {
                 panic!()
             };
@@ -932,7 +1002,7 @@ fn kraken_futures_restart_gap_outlives_the_timer_until_a_snapshot() {
 
 #[test]
 fn trades_cannot_refresh_silent_depth_or_mask_an_old_join_image() {
-    for symbol in ["ASTER.BTCUSDTP", "KALSHI.TEST"] {
+    for symbol in ["ASTER.BTCUSDTP", "BULLET.BTCUSDCP", "KALSHI.TEST", "GUM.BTCUSDCP"] {
         let id = InstrumentId::from(symbol);
         let setup = || {
             (
@@ -1093,7 +1163,7 @@ fn aster_keeps_unchanged_depth_when_the_midpoint_moves() {
 
 #[test]
 fn recorder_image_silence_deadline_uses_depth_time_on_join_and_gap_recovery() {
-    for symbol in ["ASTER.BTCUSDTP", "KALSHI.TEST", "KALSHI.PERP.XRPUSDP"] {
+    for symbol in ["ASTER.BTCUSDTP", "BULLET.BTCUSDCP", "KALSHI.TEST", "KALSHI.PERP.XRPUSDP"] {
         let id = InstrumentId::from(symbol);
         for (trade_first, recovering) in [(false, false), (true, false), (true, true)] {
             let mut md = MarketDataEngine::from_signal_configs(
@@ -1132,11 +1202,17 @@ fn recorder_image_silence_deadline_uses_depth_time_on_join_and_gap_recovery() {
             assert_eq!(md.feed_is_gapped(&id), recovering);
             // The image has only one second of freshness left on arrival.
             let depth = 31 * SECOND;
+            // Bullet's recorder publishes its images as plain book snapshots.
+            let image = if symbol.starts_with("BULLET") {
+                snapshot_packet(symbol, depth, 0.50, 0.60)
+            } else {
+                recorder_snapshot_packet(symbol, depth, 0.50, 0.60)
+            };
             deliver_envelope(
                 &mut health,
                 &mut md,
                 make_meta(symbol, depth, 102, "s"),
-                Some(recorder_snapshot_packet(symbol, depth, 0.50, 0.60)),
+                Some(image),
                 60 * SECOND,
             );
             health.release_expired_holds(&mut md, 60 * SECOND);
@@ -1150,7 +1226,7 @@ fn recorder_image_silence_deadline_uses_depth_time_on_join_and_gap_recovery() {
 
 #[test]
 fn overdue_trades_can_trip_the_stale_hold_but_only_depth_can_clear_it() {
-    for symbol in ["ASTER.BTCUSDTP", "KALSHI.TEST", "KALSHI.PERP.XRPUSDP"] {
+    for symbol in ["ASTER.BTCUSDTP", "BULLET.BTCUSDCP", "KALSHI.TEST", "KALSHI.PERP.XRPUSDP", "GUM.BTCUSDCP"] {
         let id = InstrumentId::from(symbol);
         let mut md = MarketDataEngine::from_signal_configs(
             &[],
@@ -1234,4 +1310,30 @@ fn scalar_only_channels_on_depth_venues_refresh_and_recover_after_silence() {
             assert_eq!(health.next_silence_check_ns(), Some(ts + 30 * SECOND + 1));
         }
     }
+}
+
+#[test]
+fn gum_markets_on_one_connection_have_independent_silence_deadlines() {
+    let btc = "GUM.BTCUSDCP";
+    let eth = "GUM.ETHUSDCP";
+    let ids = [btc, eth].map(InstrumentId::from);
+    let mut md = MarketDataEngine::from_signal_configs(
+        &[], ids.clone(), &SignalRegistry::with_builtins(),
+    ).unwrap();
+    let mut health = LiveFeedHealth::new(Default::default(), &BTreeMap::new(), 10 * SECOND);
+    for (symbol, seq, at) in [(btc, 0, 1), (eth, 0, 1), (eth, 1, 25)] {
+        let ts = at * SECOND;
+        deliver_envelope(
+            &mut health, &mut md, make_meta(symbol, ts, seq, "shared"),
+            Some(snapshot_packet(symbol, ts, 0.50, 0.60)), ts,
+        );
+    }
+    health.hold_silent_feeds(&mut md, 32 * SECOND);
+    assert!(md.feed_is_stale(&ids[0]));
+    assert!(md.feed_is_valid(&ids[1]));
+    deliver_envelope(
+        &mut health, &mut md, make_meta(btc, 33 * SECOND, 1, "shared"),
+        Some(snapshot_packet(btc, 33 * SECOND, 0.51, 0.61)), 33 * SECOND,
+    );
+    assert!(ids.iter().all(|id| md.feed_is_valid(id)));
 }

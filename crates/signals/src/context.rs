@@ -29,9 +29,41 @@ impl SignalValue {
     }
 }
 
+/// The [`SignalValue`] variant a signal publishes while valid.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ValueType {
+    #[default]
+    Number,
+    Integer,
+    Text,
+}
+
+impl ValueType {
+    pub fn of(value: &SignalValue) -> Self {
+        match value {
+            SignalValue::Number(_) => Self::Number,
+            SignalValue::Integer(_) => Self::Integer,
+            SignalValue::Text(_) => Self::Text,
+        }
+    }
+}
+
 impl Default for SignalValue {
     fn default() -> Self {
         Self::Number(0.0)
+    }
+}
+
+impl TryFrom<&SignalValue> for monte_core::signal_envelope::SignalOutputValue {
+    type Error = &'static str;
+
+    fn try_from(value: &SignalValue) -> Result<Self, Self::Error> {
+        match value {
+            SignalValue::Number(v) if v.is_finite() => Ok(Self::Number(*v)),
+            SignalValue::Number(_) => Err("non-finite floating-point signal value"),
+            SignalValue::Integer(v) => Ok(Self::Integer(*v)),
+            SignalValue::Text(v) => Ok(Self::Text(v.clone())),
+        }
     }
 }
 
@@ -98,6 +130,9 @@ impl Dependency {
 pub struct SignalContext {
     signal_indices: SignalIndices,
     snapshots: Vec<SignalSnapshot>,
+    /// Each signal's [`ValueType`], filled in topological order while the graph
+    /// is built.
+    value_types: Vec<ValueType>,
     // Dense numeric view for repeated dependency reads. NaN represents
     // invalid or nonnumeric values and never escapes to a valid output.
     pub(super) numeric: Vec<f64>,
@@ -125,6 +160,7 @@ impl Clone for SignalContext {
         Self {
             signal_indices: self.signal_indices.clone(),
             snapshots: self.snapshots.clone(),
+            value_types: self.value_types.clone(),
             numeric: self.numeric.clone(),
             now_ns: self.now_ns,
             propagation_id: self.propagation_id,
@@ -142,6 +178,7 @@ impl SignalContext {
             signal_indices,
             numeric: snapshots.iter().map(Self::numeric_value).collect(),
             snapshots,
+            value_types: Vec::new(),
             now_ns: 0,
             propagation_id: 0,
             feed_event_id: 0,
@@ -217,6 +254,20 @@ impl SignalContext {
             "valid signal snapshot at index {index} has non-finite value: {:?}",
             snapshot.value
         );
+        // Only for this crate's signals: an extension's signal may predate
+        // `value_type`, and consumers that rely on the type check it themselves.
+        #[cfg(test)]
+        assert!(
+            !snapshot.is_valid
+                || self
+                    .value_types
+                    .get(index)
+                    .is_none_or(|declared| *declared == ValueType::of(&snapshot.value)),
+            "signal {:?} published {:?} but its value_type is {:?}",
+            self.signal_indices.iter().find(|(_, i)| **i == index),
+            snapshot.value,
+            self.value_types[index],
+        );
         self.numeric[index] = Self::numeric_value(&snapshot);
         self.snapshots[index] = snapshot;
     }
@@ -250,6 +301,20 @@ impl SignalContext {
 
     pub fn snapshot_by_index(&self, index: usize) -> Option<&SignalSnapshot> {
         self.snapshots.get(index)
+    }
+
+    pub(crate) fn push_value_type(&mut self, value_type: ValueType) {
+        self.value_types.push(value_type);
+    }
+
+    pub fn value_type_by_index(&self, index: usize) -> Option<ValueType> {
+        self.value_types.get(index).copied()
+    }
+
+    /// The type `dependency` publishes, for a signal that passes its input's
+    /// value through. Panics if `dependency` was never resolved.
+    pub fn dependency_value_type(&self, dependency: &Dependency) -> ValueType {
+        self.value_types[dependency.index]
     }
 
     /// Panics if `dependency` was never resolved.

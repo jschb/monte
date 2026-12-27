@@ -28,7 +28,7 @@ use monte_feed::{
 };
 
 use crate::{
-    BuildError, MutableSignalState, Signal, SignalContext, SignalUpdate, SignalValue, required_id,
+    BuildError, MutableSignalState, Signal, SignalContext, SignalUpdate, SignalValue, ValueType, required_id,
     required_string_param,
 };
 
@@ -251,6 +251,13 @@ impl Signal for AggressorTradeImpulseSignal {
         }
     }
 
+    fn value_type(&self, _ctx: &SignalContext) -> ValueType {
+        match self.attr {
+            AggressorTradeAttr::AggressorKey => ValueType::Text,
+            _ => ValueType::Number,
+        }
+    }
+
     fn value(&self) -> SignalValue {
         self.value.clone()
     }
@@ -370,6 +377,14 @@ fn extract_aggressor_trade(event: &MarketDataUpdate) -> Option<(u64, TradeUpdate
                     } else {
                         fnv1a_key(0, trade.side, &fallback_ts.to_le_bytes(), &[])
                     }
+                }
+                PublicTradeUpdate::Gum(u) => {
+                    // Several independent transactions can share a chain second.
+                    let taker = match trade.side {
+                        Side::Buy => &u.buyer,
+                        Side::Sell => &u.seller,
+                    };
+                    fnv1a_key(7, trade.side, u.trade_id.as_bytes(), taker.as_bytes())
                 }
                 PublicTradeUpdate::Lighter(u) => {
                     let taker_order_id = match trade.side {

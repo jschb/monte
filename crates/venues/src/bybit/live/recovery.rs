@@ -17,20 +17,26 @@ use crate::live_session::{
     SessionEnd, disconnected, drain_commands_during_recovery, fatal, read_frame,
     reject_command_during_recovery, retry_until_or_shutdown,
 };
-use crate::recovery::native::{Book, Recovery};
+use crate::recovery::{
+    driver::units,
+    native::{Book, Recovery},
+};
 use crate::worker::now_timestamp_ns;
 use futures_util::StreamExt;
 use monte_execution::ExecutionError;
 use std::time::Duration;
 use tokio::time::{Instant, sleep_until};
 
-/// Fixed-point scale for comparing positions / balances during recovery
-/// (1e8 = 8 decimal places).
-const POSITION_SCALE: f64 = 1e8;
+/// Base tolerance for spot base balance reconciliation (scaled with balance
+/// magnitude for large-unit spot tokens).
+const SPOT_BALANCE_TOLERANCE: f64 = 1e-8;
 
 impl Session {
     pub(super) async fn recover(&mut self, reason: String) -> Result<(), SessionEnd> {
         eprintln!("Bybit connection lost ({reason}); recovering");
+        let quiet_ms = self.last_private_frame.elapsed().as_millis() as u64;
+        self.stream_lost_ms
+            .get_or_insert_with(|| now_unix_ms().saturating_sub(quiet_ms));
         let now = now_timestamp_ns();
         let rejected = self.orders.reject_queued(&reason, now);
         self.emit(rejected);
@@ -94,6 +100,7 @@ impl Session {
         })?;
 
         let recovery = self.settle_orders_and_position(cancel_deadline).await?;
+        self.read_missed_funding(recovery.deadline()).await?;
         // Refuse anything queued during the final position/balance read so
         // stale pre-recovery orders never enter `trade()`.
         self.reject_pending_commands()?;
@@ -186,14 +193,53 @@ impl Session {
         Ok(())
     }
 
+    /// Funding settles whether or not an order is open, but `read_orders`
+    /// runs only with one open. A read still failing at `deadline` is left to
+    /// the next recovery.
+    async fn read_missed_funding(&mut self, deadline: Instant) -> Result<(), SessionEnd> {
+        let Some(lost_ms) = self
+            .stream_lost_ms
+            .filter(|_| self.category == Category::Linear)
+        else {
+            return Ok(());
+        };
+        let start_ms = lost_ms.saturating_sub(5_000).max(self.started_ms);
+        let symbol = self.orders.units().symbol.clone();
+        loop {
+            match self
+                .rest
+                .executions_since(self.category, &symbol, start_ms)
+                .await
+            {
+                Ok(executions) => {
+                    let mut events = Vec::new();
+                    for item in executions.iter().rev() {
+                        if item["execType"] == "Funding" {
+                            self.orders
+                                .apply_execution(item, now_timestamp_ns(), &mut events)
+                                .map_err(fatal)?;
+                        }
+                    }
+                    self.emit(events);
+                    self.stream_lost_ms = None;
+                    return Ok(());
+                }
+                Err(error) => eprintln!("Bybit recovery funding history: {error}"),
+            }
+            if Instant::now() + self.limits.poll >= deadline {
+                return Ok(());
+            }
+            self.recover_wait(self.limits.poll).await?;
+        }
+    }
+
     async fn read_account(&mut self, recovery: &mut Recovery) -> Result<bool, SessionEnd> {
         let deadline = recovery.deadline();
         let symbol = self.orders.units().symbol.clone();
         let base = self.orders.units().base.clone();
         let category = self.category;
         // 2. Confirm account position (linear) or base balance (spot) matches fills.
-        let expected = to_scaled(self.orders.expected_position())
-            .map_err(|e| fatal(ExecutionError::new(e)))?;
+        let expected = self.orders.expected_position();
         self.reject_pending_commands()?;
         let book = Book::after_sweep(
             "Bybit",
@@ -202,17 +248,37 @@ impl Session {
             async |_| self.rest.cancel_all(category, &symbol).await,
         )
         .await;
-        let read = match category {
-            Category::Linear => self.rest.linear_position(&symbol).await,
-            Category::Spot => self.rest.spot_base_balance(&base).await,
+        match category {
+            Category::Linear => {
+                let step = self.orders.units().qty_step.value();
+                let expected = units(expected, step).map_err(fatal)?;
+                let read = self
+                    .rest
+                    .linear_position(&symbol)
+                    .await
+                    .and_then(|size| units(size, step).map_err(|error| error.to_string()));
+                recovery.position(
+                    book,
+                    read,
+                    expected,
+                    Instant::now() >= deadline,
+                    |steps| format!("{:.8}", steps as f64 * step),
+                )
+            }
+            Category::Spot => {
+                let tolerance = SPOT_BALANCE_TOLERANCE.max(expected.abs() * 1e-9);
+                let read = self.rest.spot_base_balance(&base).await;
+                recovery.balance(
+                    book,
+                    &base,
+                    read,
+                    expected,
+                    tolerance,
+                    Instant::now() >= deadline,
+                )
+            }
         }
-        .and_then(to_scaled);
-        let past_deadline = Instant::now() >= deadline;
-        recovery
-            .position(book, read, expected, past_deadline, |scaled| {
-                format!("{:.8}", scaled as f64 / POSITION_SCALE)
-            })
-            .map_err(fatal)
+        .map_err(fatal)
     }
 
     /// Wait up to `delay` while keeping the reconnected websockets drained
@@ -263,12 +329,4 @@ impl Session {
         }
         Ok(())
     }
-}
-
-fn to_scaled(value: f64) -> Result<i128, String> {
-    let scaled = value * POSITION_SCALE;
-    if !scaled.is_finite() || scaled.abs() >= (1_u64 << 53) as f64 {
-        return Err(format!("invalid Bybit account quantity {value}"));
-    }
-    Ok(scaled.round() as i128)
 }

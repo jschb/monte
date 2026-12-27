@@ -6,7 +6,8 @@
 //! and authenticated User WebSocket channel.
 
 use super::live::{
-    PolymarketLiveConfig, PolymarketNetwork, connect_polymarket_live_venue_with_limits,
+    PolymarketBalanceParams, PolymarketLiveConfig, PolymarketNetwork,
+    connect_polymarket_live_venue_with_limits, read_polymarket_wallet_balances,
 };
 use super::signing::{PolymarketApiCredentials, PolymarketSignatureType};
 use crate::live_session::RecoveryLimits;
@@ -307,8 +308,10 @@ fn route_http(
         ("GET", "/balance-allowance") => {
             let bal = if query.contains("COLLATERAL") {
                 st.collateral_balance_atoms
-            } else {
+            } else if query.contains("CONDITIONAL-V2") == query.contains(TEST_TOKEN_ID) {
                 st.conditional_balance_atoms
+            } else {
+                0
             };
             (200, json!({ "balance": bal.to_string() }).to_string())
         }
@@ -358,6 +361,12 @@ fn route_http(
                         .zip(st.trades_after)
                         .is_none_or(|(time, after)| time > after)
                 })
+                .cloned()
+                .map(|mut trade| {
+                    let status = trade["status"].as_str().unwrap();
+                    trade["status"] = json!(format!("TRADE_STATUS_{status}"));
+                    trade
+                })
                 .collect();
             (
                 200,
@@ -368,8 +377,17 @@ fn route_http(
             if let Some((code, msg)) = st.reject_post_order_with.take() {
                 return (code, json!({ "errorMsg": msg }).to_string());
             }
-            st.submitted_orders
-                .push(serde_json::from_str::<Value>(body).unwrap_or(Value::Null));
+            let posted = serde_json::from_str::<Value>(body).unwrap_or(Value::Null);
+            let usdc = posted["order"]["makerAmount"].as_str().unwrap_or("");
+            if posted["orderType"] == "FAK"
+                && posted["order"]["side"] == "BUY"
+                && !usdc.ends_with("0000")
+            {
+                let msg = "invalid amounts, the market buy orders maker amount supports a max \
+                           accuracy of 2 decimals, taker amount a max of 4 decimals";
+                return (400, json!({ "error": msg }).to_string());
+            }
+            st.submitted_orders.push(posted);
             st.next_order_seq += 1;
             let oid = format!("0xorder{:04}", st.next_order_seq);
             let status = if st.unmatched_next_order {
@@ -580,6 +598,27 @@ fn startup_cancels_resting_orders_before_failing_fee_lookup() {
     let state = server.state.lock().unwrap();
     assert_eq!(state.cancel_market_orders_calls, 1);
     assert!(state.open_orders.is_empty());
+}
+
+#[test]
+fn wallet_balances_read_shares_of_either_protocol_version() {
+    let ctf_token = "63563009510989471204377539732457086916124654411092982704760023438039220215330";
+    let server = FakeClobServer::start(FakeClobState {
+        conditional_balance_atoms: 10_000_000,
+        ..Default::default()
+    });
+    for token_id in [ctf_token, TEST_TOKEN_ID] {
+        let balances = read_polymarket_wallet_balances(&PolymarketBalanceParams {
+            rest_url: server.rest_url.clone(),
+            token_id: token_id.to_owned(),
+            outcome_label: "Up".to_owned(),
+            signer_address: [0; 20],
+            signature_type: PolymarketSignatureType::Eoa,
+            credentials: server.config().credentials,
+        })
+        .unwrap();
+        assert_eq!(balances[0].amount, "10.000000", "{token_id}");
+    }
 }
 
 #[test]
@@ -1105,6 +1144,32 @@ fn ioc_the_venue_refuses_as_unmatched_expires() {
         .unwrap();
     let events = wait_for_events(&mut venue, 1);
     assert!(matches!(&events[..], [OrderEvent::Expired { .. }]), "{events:?}");
+}
+
+#[test]
+fn an_ioc_buy_spends_whole_cents() {
+    let server = FakeClobServer::start(FakeClobState::default());
+    let (mut venue, _) =
+        connect_polymarket_live_venue_with_limits(server.config(), RecoveryLimits::default())
+            .unwrap();
+
+    for (side, price, quantity, maker, taker) in [
+        (Side::Buy, 0.52, 10.01, "5200000", "10000000"),
+        (Side::Buy, 0.07, 5.33, "370000", "5285700"),
+        (Side::Buy, 0.52, 10.0, "5200000", "10000000"),
+        (Side::Sell, 0.52, 10.01, "10010000", "5205200"),
+    ] {
+        let id = format!("{side:?}-{quantity}-{price}");
+        venue
+            .submit(submit_req(&id, side, price, quantity, OrderType::Ioc, false))
+            .unwrap();
+        let events = wait_for_events(&mut venue, 1);
+        assert!(matches!(&events[..], [OrderEvent::Accepted { .. }]), "{events:?}");
+        let state = server.state.lock().unwrap();
+        let order = &state.submitted_orders.last().unwrap()["order"];
+        assert_eq!(order["makerAmount"], maker, "{id}");
+        assert_eq!(order["takerAmount"], taker, "{id}");
+    }
 }
 
 #[test]

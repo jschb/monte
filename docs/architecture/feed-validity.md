@@ -80,9 +80,9 @@ running. The strategy waits for both.
 | Condition | Applies to | What went wrong | What clears this condition |
 | --- | --- | --- | --- |
 | [Not yet seeded](#not-yet-seeded) | Live and replay | No starting book, or the recorder signaled that it lost the book | A nonempty venue or book snapshot, or 30 level updates on supported venues |
-| [Stale](#stale) | Live only | Data arrives over 30 s old, or the [silence timer](#silent-feeds) expires (30 s off-chain, 90 s on-chain) | A qualifying update less than 2 s old. Aster and Kalshi book feeds require a book update |
+| [Stale](#stale) | Late data: live only. [Silence](#silent-feeds): live and replay | Data arrives over 30 s old, or the silence timer expires (30 s off-chain, 90 s on-chain) | A qualifying update less than 2 s old. Aster, Bullet, Gum and Kalshi book feeds require a book update |
 | [Crossed](#crossed) | Live and replay | The best bid exceeds the best ask | An update removes the crossing |
-| [Gapped](#gapped) | Live only | The recorder's message sequence skips a number | At least 10 s **and** a qualifying book update. Aster and Kalshi require a nonempty full book. Scalar-only feeds need only the timer |
+| [Gapped](#gapped) | Live only | The recorder's message sequence skips a number | At least 10 s **and** a qualifying book update. Aster, Bullet, Gum and Kalshi require a nonempty full book. Scalar-only feeds need only the timer |
 
 The live checks also run in shadow live. The runtime continues to process
 updates during a hold so the book can catch up.
@@ -109,7 +109,7 @@ A book feed can seed in two ways.
   Coinbase, OKX, Lighter, and Bybit. The first four send a venue snapshot
   only on subscription. Older Bybit recordings lack the periodic book
   snapshots introduced on 2026-10-29.
-  - Aster, Kalshi, and other venues where
+  - Aster, Bullet, Gum, Kalshi, and other venues where
     `SourceExchange::feed_waits_for_a_snapshot` is true wait for a full
     book even if many levels have changed.
   - A level update gives the quantity at one price. Counting updates
@@ -144,8 +144,9 @@ than reporting a flat result.
 
 ### Stale
 
-Live only. There are two ways to go stale. Data can arrive too late, or
-the feed can go [silent](#silent-feeds). By default, the first check trips
+There are two ways to go stale. Data can arrive too late, or
+the feed can go [silent](#silent-feeds). The first check is live only, since
+replayed data always arrives on time. By default, it trips
 when data arrives more than 30 seconds old.
 
 The [runtime config](../reference/config-schema.md#runtime-config) can set
@@ -179,7 +180,7 @@ Recovery:
   soon as one is under 30: a recorder working through a backlog crosses 30
   seconds on its way down, and quoting then would price against data still
   most of 30 seconds behind.
-- On Aster and Kalshi book feeds, a late trade can make the feed stale.
+- On Aster, Bullet, Gum and Kalshi book feeds, a late trade can make the feed stale.
   Only a fresh book update can clear that hold. A
   [scalar-only feed](../signals/external-scalar.md#behavior-and-validity)
   on the same instrument ID can recover on a fresh scalar update.
@@ -190,7 +191,7 @@ Recovery:
 - Logs `live feed <instrument> fresh again: data arrived <age>s old (under
   2s)`, written as info to the strategy log.
 
-See `FeedAgePolicy` in `crates/runtime/src/live_feed_health/mod.rs`.
+See `FeedAgePolicy` in `crates/engine/src/live_feed_health/mod.rs`.
 
 #### Silent feeds
 
@@ -216,13 +217,13 @@ coming; the silent-feed tests replay both.
   of the last venue book update it applied. Within a publisher session,
   off-chain packets with a repeated or older timestamp cannot reset
   silence or refresh feed age.
-- **Aster and Kalshi book feeds** track depth independently of trades.
+- **Aster, Bullet, Gum and Kalshi book feeds** track depth independently of trades.
   The first envelope starts the timer. After that, only a book update with a newer
   timestamp resets it. Trades, scalar updates and empty envelopes cannot extend the
   deadline or advance the book timestamp. A scalar-only subscription on
-  either venue follows the default rule.
+  any of these venues follows the default rule.
 - On these book feeds, the first depth packet in a session and any
-  recorder book snapshot with a newer timestamp start the timer from the depth receipt time,
+  recorder book snapshot (on Bullet, any book snapshot) with a newer timestamp start the timer from the depth receipt time,
   capped at the current time. This applies both on joining and after a
   gap. For example, if a minute image arrives with 29-second-old depth,
   only one second remains under the default 30-second limit.
@@ -233,9 +234,10 @@ coming; the silent-feed tests replay both.
   in passes over it.
 - Watching a feed starts with its first envelope; before that it is unseeded,
   which holds the strategy anyway.
-- A run can set its own limit per feed in the runtime JSON,
-  `max_feed_silence_seconds` (see
-  [Config Schema](../reference/config-schema.md#runtime-config)). An on-chain
+- A strategy sets its own limit per feed with
+  [`feed_settings.<instrument>.max_feed_silence_seconds`](../concepts/strategies/config.md#max_feed_silence_seconds),
+  used live and in simulation. The runtime config can replace it for one live
+  run with `feed_overrides`. An on-chain
   limit at or under a minute holds a quiet but healthy feed between its
   snapshots. An off-chain market that can go quiet for more than 30 s, such as
   a thinly traded one or Databento outside trading hours, needs a longer
@@ -258,6 +260,38 @@ too, once a [qualifying update](#stale) arrives, logging `fresh again`. When tha
 data is an on-chain recorder's minute snapshot, which the runtime does not
 apply, the strategy requotes in a cycle of its own (action trigger
 `feed_hold_released`) rather than waiting for the next update.
+
+**Strategy simulation** runs the same timer on replayed time, so a strategy
+stops quoting around a book whose recording has a gap, as it would have live.
+For example, if Binance updates stop at 10:00:00, the simulated strategy
+cancels its orders at 10:00:30 and quotes again on the next Binance update.
+
+- The limit is the strategy's own, so a simulation and a live run share it. A
+  busy feed can use a much shorter limit than 30 s. Measure its longest normal
+  gap first.
+- An on-chain recorder's snapshot resets the timer and ends a hold, as live.
+  Replay takes one to arrive at every UTC minute, so a limit of a minute or
+  more, the 90 s default included, never runs out. A recorder that was down
+  fills in the minutes it missed, so the recording does not show the outage,
+  and a simulation does not hold for it as live would have.
+- A feed replayed from an [external archive](../operations/external-feeds.md)
+  gets no assumed snapshots, since its publisher may send none. Every recorded
+  message counts as it would have live, and the on-chain 90 s default can run
+  out.
+- An off-chain envelope that carries no update resets the live timer but does
+  not appear in replay, so replay can hold slightly sooner under a short limit.
+- An off-chain recorder's minute image neither resets the timer nor ends a
+  hold, as live. Its archived row carries the time it was written, so replay
+  recognizes one as a book snapshot with no venue time on a feed whose book
+  updates have one. It cannot recognize the images of Travix, whose book never
+  has a venue time, or those before a feed's first book update. Those
+  reset the timer and end a hold.
+- A run can end while a feed is held. The hold counts up to the end of the run.
+- `summary.json` lists each feed that was held under `silent_feeds`, with the
+  number of `holds` and `held_seconds`. The field is omitted when there were none.
+- In a batch, a silent feed holds only the cases that read it. Those cases must
+  set the same limit for it.
+- Signal sampling does not run this check.
 
 ### Crossed
 
@@ -346,7 +380,7 @@ Recovery:
   each scalar key until the publisher updates or invalidates it.
 - All other feeds also need an accepted book update. The envelope that
   detected the gap qualifies only if it carries a non-empty full book
-  snapshot. Aster and Kalshi keep this requirement until a nonempty venue
+  snapshot. Aster, Gum and Kalshi keep this requirement until a nonempty venue
   snapshot or recorder minute image restores the full book. A delta at one
   price cannot repair a lost deletion at another. Other venues generally accept a book
   update on a subsequent consecutive sequence or on sequence zero of a
@@ -366,7 +400,7 @@ Recovery:
 
 For example, suppose message 42 removed the last order at $99. Message
 43 updates $101. Even if message 44 updates $102, the local book still
-shows an order at $99 that no longer exists. On Aster and Kalshi the
+shows an order at $99 that no longer exists. On Aster, Bullet, Gum and Kalshi the
 strategy waits for a full replacement book. On venues that accept a
 later delta, the error can survive the hold undetected if the book stays
 fresh and uncrossed.

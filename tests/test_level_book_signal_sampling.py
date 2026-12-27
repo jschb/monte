@@ -126,6 +126,13 @@ def sample_level_book(output_path: Path, instrument, init_ts, start_ts, end_ts) 
         ],
         init_ts=init_ts, start_ts=start_ts, end_ts=end_ts,
         output_path=str(output_path), output_format='csv',
+        feed_settings={instrument: {
+            # The notional walk has no depth limit.
+            'max_book_depth_bps': 0,
+            # Recorded before `@bookTicker` and `ticker`, when trades led the book.
+            **({'trades_lead_the_book': True}
+               if instrument in ('BINANCE.MONUSDTP', 'LIGHTER.MONUSDCP') else {}),
+        }},
     )
     SignalSampling.run(spec, env={'MARKET_DATA_ROOT': FIXTURES / 'market_data'})
 

@@ -30,6 +30,7 @@ from monte.signal_sampling import (
     TradeCountLookahead,
     TradeSampler,
     VolumeLookahead,
+    load_npy_samples,
 )
 from monte.fit_signals import CumulativeTradeVolumeFitSignal
 from monte.signals import (
@@ -56,8 +57,10 @@ from monte.signals import (
     TradePacketAccumulatorImpulse,
     VolumeClockedEMA,
     WeightedEMA,
+    Now,
 )
-from tests.signal_sampling_fixture import assert_matches_fixture
+from monte.fitting import read_sample_table
+from tests.signal_sampling_fixture import assert_matches_fixture, trades_lead
 from tests.venue_sampling import book_level_fields, trade_fields
 
 
@@ -73,6 +76,7 @@ class SignalSamplingSpecTests(unittest.TestCase):
         start_ts: str,
         end_ts: str,
         lookaheads: Sequence[Lookahead] = (),
+        feed_settings: dict | None = None,
     ) -> str:
         with TemporaryDirectory() as tmpdir:
             output_path = Path(tmpdir) / "samples.csv"
@@ -85,6 +89,7 @@ class SignalSamplingSpecTests(unittest.TestCase):
                 end_ts=end_ts,
                 output_path=str(output_path),
                 output_format="csv",
+                feed_settings=feed_settings,
             )
             SignalSampling.run(spec, env={"MARKET_DATA_ROOT": self.FIXTURES / "market_data"})
             return output_path.read_text(encoding="utf-8")
@@ -1049,6 +1054,147 @@ class SignalSamplingSpecTests(unittest.TestCase):
             self.assertNotIn("--also-sample", mixed.args)
             self.assertTrue((root / "ask.csv").exists())
 
+    def test_npy_output_loads_as_the_csv_cells_and_is_cached(self) -> None:
+        instrument = "KURU1.MONUSDC"
+
+        def spec(side, output_format, **kwargs):
+            signal = BookField(instrument, side, "price", 0)
+            return SignalSamplingSpec(
+                signals=[signal],
+                output_signals=[signal],
+                samplers=[ClockSampler(1000), TradeSampler(instrument)],
+                lookaheads=[TimeLookahead(signal, 10)],
+                start_ts="2026-05-26T00:00:00 GMT",
+                end_ts="2026-05-26T00:03:00 GMT",
+                output_format=output_format,
+                **kwargs,
+            )
+
+        with TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            env = {
+                "MARKET_DATA_ROOT": self.FIXTURES / "market_data",
+                "SIGNAL_SAMPLING_ROOT": root,
+            }
+            # Staging hides the final array paths from Rust's batch checks.
+            managed = spec("bid", "npy", name="bid")
+            for name in ("integers.npy", "text_offsets.npy", "columns.json"):
+                csv_path = root / "bid" / "samples" / name
+                with self.assertRaisesRegex(ValueError, "duplicate sampling destination"):
+                    SignalSampling.run_many([spec("ask", "csv", output_path=csv_path), managed], env=env)
+                self.assertFalse(csv_path.exists())
+
+            # Managed runs publish from staging even for a single cache miss.
+            jobs = [spec("bid", "npy", name="bid"), spec("ask", "npy", name="ask"), spec("bid", "csv")]
+            result = SignalSampling.run_many(jobs, env=env)
+            npy_path, _, csv_path = result.output_paths
+            self.assertEqual(npy_path, root / "bid" / "samples")
+
+            with csv_path.open(encoding="utf-8", newline="") as file:
+                header, *rows = csv.reader(file)
+            samples = load_npy_samples(npy_path)
+            self.assertEqual(samples.columns, header[1:])
+            self.assertEqual({kind for _, kind in samples.schema}, {"number"})
+            self.assertEqual((samples.ts.dtype.str, samples.values.dtype.str), ("<u8", "<f8"))
+            self.assertEqual(samples.ts.tolist(), [int(row[0]) for row in rows])
+            blanks = 0
+            for row, values in zip(rows, samples.values.tolist(), strict=True):
+                for cell, value in zip(row[1:], values, strict=True):
+                    if cell:
+                        self.assertEqual(float(cell), float(f"{value:.15g}"))
+                    else:
+                        blanks += 1
+                        self.assertNotEqual(value, value)
+            self.assertGreater(blanks, 0)
+            mapped = load_npy_samples(npy_path, mmap=True)
+            self.assertEqual(mapped.values.tobytes(), samples.values.tobytes())
+            del mapped
+
+            self.assertIn("reused sampling", SignalSampling.run(jobs[0], env=env).stdout)
+            with contextlib.redirect_stderr(io.StringIO()):
+                (npy_path / "columns.json").unlink()
+                self.assertNotIn("reused", SignalSampling.run(jobs[0], env=env).stdout)
+                # A batch replaces the files of an existing directory.
+                (npy_path / "ts.npy").unlink()
+                (root / "ask" / "samples" / "ts.npy").unlink()
+                self.assertNotIn("reused", SignalSampling.run_many(jobs[:2], env=env).stdout)
+            self.assertEqual(load_npy_samples(npy_path).values.tobytes(), samples.values.tobytes())
+
+            (npy_path / "columns.json").write_text('[{"name": "one", "type": "number"}]', encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "does not hold one sampling run"):
+                load_npy_samples(npy_path)
+
+    def test_npy_output_holds_integer_and_text_columns_exactly(self) -> None:
+        instrument = "KURU1.MONUSDC"
+        clock = Now()
+        block = BlockchainAttr(instrument, "BlockNumber")
+        tx = BlockchainAttr(instrument, "TransactionHash")
+        price = BookField(instrument, "bid", "price", 0)
+
+        def spec(outputs, output_format, **kwargs):
+            return SignalSamplingSpec(
+                signals=outputs,
+                output_signals=outputs,
+                samplers=[ClockSampler(1000), TradeSampler(instrument)],
+                lookaheads=[TimeLookahead(outputs[-1], 10)],
+                # The book starts inside the window, so early cells are blank.
+                start_ts="2026-06-29T01:00:00Z",
+                end_ts="2026-06-29T01:01:00Z",
+                output_format=output_format,
+                **kwargs,
+            )
+
+        outputs = [clock, tx, price, block]
+        with TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            env = {
+                "MARKET_DATA_ROOT": self.FIXTURES / "market_data",
+                "SIGNAL_SAMPLING_ROOT": root,
+            }
+            npy = spec(outputs, "npy", name="typed")
+            jobs = [npy, spec(outputs, "csv"), spec([price], "npy", name="numeric")]
+            npy_path, csv_path, _ = SignalSampling.run_many(jobs, env=env).output_paths
+            samples = load_npy_samples(npy_path)
+            kinds = [kind for _, kind in samples.schema]
+            self.assertEqual(
+                kinds, ["number", "number", "integer", "text", "number", "integer", "integer"]
+            )
+            with csv_path.open(encoding="utf-8", newline="") as file:
+                header, *rows = csv.reader(file)
+            self.assertEqual([name for name, _ in samples.schema], header[1:])
+            parse = {"number": float, "integer": int, "text": str}
+            blanks = 0
+            for index, (name, kind) in enumerate(samples.schema, start=1):
+                column = samples.column(name).tolist()
+                for row, value in zip(rows, column, strict=True):
+                    if row[index]:
+                        self.assertEqual(float(f"{value:.15g}") if kind == "number" else value, parse[kind](row[index]))
+                    else:
+                        blanks += 1
+                        self.assertTrue(value is None or value != value, (name, value))
+            self.assertGreater(blanks, 0)
+            with self.assertRaisesRegex(KeyError, "no column is named"):
+                samples.column("missing")
+
+            from_csv, from_npy = read_sample_table(csv_path), read_sample_table(npy_path)
+            self.assertEqual(list(from_npy.columns), list(from_csv.columns))
+            for name in from_csv.columns:
+                blank = from_csv[name].isna()
+                self.assertEqual(from_npy[name].isna().tolist(), blank.tolist(), name)
+                if not name.startswith("best"):
+                    self.assertEqual(from_npy[name][~blank].tolist(), from_csv[name][~blank].tolist(), name)
+
+            self.assertIn("reused sampling", SignalSampling.run(npy, env=env).stdout)
+            with contextlib.redirect_stderr(io.StringIO()):
+                (npy_path / "text_bytes.npy").unlink()
+                self.assertNotIn("reused", SignalSampling.run(npy, env=env).stdout)
+                # A batch with other column types leaves none of these files behind.
+                swapped = [spec([price], "npy", name="typed"), spec(outputs, "npy", name="numeric")]
+                SignalSampling.run_many(swapped, env=env)
+            self.assertEqual(
+                {path.name for path in npy_path.iterdir()}, {"ts.npy", "columns.npy", "columns.json"}
+            )
+
     def test_failed_replacements_preserve_cached_csv_and_spec(self) -> None:
         def spec(side, **kwargs):
             signal = BookField("KURU1.MONUSDC", side, "price", 0)
@@ -1252,16 +1398,10 @@ output_path.write_text("timestamp,value\\n1,2\\n")
     def test_sampling_data_reuses_matching_sampling_metadata(self) -> None:
         script = """
 from pathlib import Path
-import json
 import os
 import sys
 
-spec_path = Path(sys.argv[sys.argv.index("--spec") + 1])
-spec = json.loads(spec_path.read_text())
-output_path = Path(
-    spec.get("output_path")
-    or Path(os.environ["SIGNAL_SAMPLING_ROOT"]) / spec["name"] / "samples.csv"
-)
+output_path = Path(sys.argv[sys.argv.index("--output-path") + 1])
 output_path.parent.mkdir(parents=True, exist_ok=True)
 count_path = Path(os.environ["COUNT_PATH"])
 count = int(count_path.read_text()) if count_path.exists() else 0
@@ -1301,6 +1441,15 @@ output_path.write_text("timestamp,value\\n1,2\\n")
                 {"spec", "sampling_params", "binary"},
             )
 
+            # A remote run with this name, or a run with this path, replaces
+            # only the table.
+            (sampling_root / "cached_sampling" / "samples.csv").write_text("timestamp,value\n3,4\n")
+            miss_log = io.StringIO()
+            with contextlib.redirect_stderr(miss_log):
+                SignalSampling.run(spec, binary_path=command, env=env)
+            self.assertEqual(count_path.read_text(), "2")
+            self.assertIn("sampling output replaced by another run", miss_log.getvalue())
+
             # Version 1 omitted source overrides, so even matching hashes
             # could refer to data from a different colo.
             metadata["version"] = 1
@@ -1308,18 +1457,18 @@ output_path.write_text("timestamp,value\\n1,2\\n")
             miss_log = io.StringIO()
             with contextlib.redirect_stderr(miss_log):
                 SignalSampling.run(spec, binary_path=command, env=env)
-            self.assertEqual(count_path.read_text(), "2")
+            self.assertEqual(count_path.read_text(), "3")
             self.assertIn("sampling metadata version changed", miss_log.getvalue())
 
             changed_env = {**env, "MARKET_DATA_ROOT": tmp_path / "other_market_data"}
             miss_log = io.StringIO()
             with contextlib.redirect_stderr(miss_log):
                 SignalSampling.run(spec, binary_path=command, env=changed_env)
-            self.assertEqual(count_path.read_text(), "3")
+            self.assertEqual(count_path.read_text(), "4")
             self.assertIn("sampling env changed: MARKET_DATA_ROOT", miss_log.getvalue())
 
             # These also choose which recorded data the binary reads.
-            count = 3
+            count = 4
             for key in (
                 "DATA_DIR",
                 "INSTRUMENT_METADATA_PATH",
@@ -1361,7 +1510,12 @@ output_path.write_text("timestamp,value\\n1,2\\n")
             self.assertEqual(row[mid.id], row[mid1.id])
 
     def _check_bbo_sampling(
-        self, instrument: str, start_ts: str, end_ts: str, fixture_stem: str
+        self,
+        instrument: str,
+        start_ts: str,
+        end_ts: str,
+        fixture_stem: str,
+        feed_policy: dict | None = None,
     ) -> str:
         fields = [
             BookField(instrument, "bid", "price", 0),
@@ -1386,6 +1540,8 @@ output_path.write_text("timestamp,value\\n1,2\\n")
             ],
             start_ts=start_ts,
             end_ts=end_ts,
+            # The notional walk has no depth limit.
+            feed_settings={instrument: {"max_book_depth_bps": 0, **(feed_policy or {})}},
         )
         self.assert_matches_fixture(produced, fixture_stem)
         return produced
@@ -1412,6 +1568,8 @@ output_path.write_text("timestamp,value\\n1,2\\n")
             "2026-06-23T14:36:16 GMT",
             "2026-06-23T14:36:18 GMT",
             "lighter_mon_bbo_2026-06-23_143616_143618",
+            # Recorded before `ticker`, when trades led the book.
+            feed_policy={"trades_lead_the_book": True},
         )
         # The receive time of the L2Update whose exchange time is
         # 1782225376789117000, 74ms earlier. Live and replay both stamp
@@ -1447,6 +1605,8 @@ output_path.write_text("timestamp,value\\n1,2\\n")
             ],
             start_ts="2026-06-03T09:49:48 GMT",
             end_ts="2026-06-03T09:49:54 GMT",
+            # The notional walk has no depth limit.
+            feed_settings={instrument: {"max_book_depth_bps": 0}},
         )
         self.assert_matches_fixture(output, fixture_stem)
 
@@ -1609,6 +1769,7 @@ output_path.write_text("timestamp,value\\n1,2\\n")
                     ],
                     start_ts=start_ts,
                     end_ts=end_ts,
+                    feed_settings=trades_lead(instrument),
                 )
                 self.assert_matches_fixture(output, fixture_stem)
 
@@ -1639,6 +1800,7 @@ output_path.write_text("timestamp,value\\n1,2\\n")
             ],
             start_ts="2026-06-23T09:00:00 GMT",
             end_ts="2026-06-23T09:05:00 GMT",
+            feed_settings=trades_lead(instrument),
         )
         self.assert_matches_fixture(output, fixture_stem)
 
@@ -1721,6 +1883,7 @@ output_path.write_text("timestamp,value\\n1,2\\n")
             ],
             start_ts="2026-07-11T01:55:00 GMT",
             end_ts="2026-07-11T01:56:33 GMT",
+            feed_settings=trades_lead(instrument),
         )
         lines = output.splitlines()
         self.assertGreaterEqual(len(lines) - 1, 200)
@@ -1767,6 +1930,7 @@ output_path.write_text("timestamp,value\\n1,2\\n")
             ],
             start_ts="2026-06-23T09:00:00 GMT",
             end_ts="2026-06-23T09:05:00 GMT",
+            feed_settings=trades_lead(instrument),
         )
         lines = output.splitlines()
         self.assertGreaterEqual(len(lines) - 1, 200)
@@ -1846,6 +2010,7 @@ output_path.write_text("timestamp,value\\n1,2\\n")
             ],
             start_ts="2026-06-23T09:00:00 GMT",
             end_ts="2026-06-23T09:05:00 GMT",
+            feed_settings=trades_lead(instrument),
         )
         lines = output.splitlines()
         self.assertGreaterEqual(len(lines) - 1, 200)
@@ -1897,6 +2062,7 @@ output_path.write_text("timestamp,value\\n1,2\\n")
             ],
             start_ts="2026-06-23T09:00:00 GMT",
             end_ts="2026-06-23T09:05:00 GMT",
+            feed_settings=trades_lead(instrument),
         )
         self.assert_matches_fixture(output, fixture_stem)
 
@@ -1960,6 +2126,7 @@ output_path.write_text("timestamp,value\\n1,2\\n")
             samplers=samplers,
             start_ts="2026-06-29T06:00:00 GMT",
             end_ts="2026-06-29T06:01:00 GMT",
+            feed_settings=trades_lead("BINANCE.ETHUSDTP", "BINANCE.ETHUSDT"),
         )
         self.assert_matches_fixture(output, fixture_stem)
 
@@ -2027,6 +2194,7 @@ output_path.write_text("timestamp,value\\n1,2\\n")
             ],
             start_ts="2026-06-23T09:00:00 GMT",
             end_ts="2026-06-23T09:05:00 GMT",
+            feed_settings=trades_lead(instrument),
         )
         lines = output.splitlines()
         self.assertGreaterEqual(len(lines) - 1, 200)

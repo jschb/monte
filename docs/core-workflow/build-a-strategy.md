@@ -41,6 +41,7 @@ Concepts: [Strategies](../concepts/strategies/README.md),
 - [Configure Actors and Strategy](#configure-actors-and-strategy)
 - [Run A Strategy Simulation](#run-a-strategy-simulation)
 - [Funding in perpetual simulations](#funding-in-perpetual-simulations)
+- [Fill markouts in simulations](#fill-markouts-in-simulations)
 - [Compare Parameterizations](#compare-parameterizations)
 - [Outputs](#outputs)
 - [Validation](#validation)
@@ -74,7 +75,7 @@ instrument = "KURU2.MONUSDC"
 fair_value = LinearCombination(
     weights=[0.8, 0.2],
     signals=[
-        PriceForSize("COINBASE.MONUSD", target_qty=10_000),
+        PriceForSize("COINBASE.MONUSD", target_qty=10_000, max_depth_bps=200),
         Midpoint("OKX.MONUSDT"),
     ],
 )
@@ -134,7 +135,12 @@ next to the requested outputs, and runs the `strategy_simulation` binary from
   an optional earlier `init_ns` for warm-up).
 - The executable instrument (`SimulatorConfig`) with its
   [latency parameters](../concepts/execution-and-simulator-semantics.md#latency-parameters),
-  and tick sizes.
+  and optional `tick_sizes` overrides. When `tick_sizes` is omitted for a
+  simulated instrument whose recording carries a single fixed tick for the
+  replay window, the simulator uses that recorded tick instead of
+  `default_tick_size` (and rejects any configured tick that is not a positive
+  whole multiple of it); if no tick is recorded and none is configured, it
+  falls back to `default_tick_size` with a warning.
 - Which of the action, response, fill, and state CSVs to write, and where;
   a run writes only the ones it names (see [Outputs](#outputs)).
 
@@ -150,6 +156,7 @@ from pathlib import Path
 
 from monte.signals import Midpoint
 from monte.strategy import (
+    ConstantReceive,
     Quoter,
     SimulationOutput,
     SimulatorConfig,
@@ -193,9 +200,7 @@ simulation = StrategySimulation(
     output=output,
     simulator=SimulatorConfig(
         "KURU2.MONUSDC",
-        alo_submit_latency_ms=400,
-        non_alo_submit_latency_ms=400,
-        cancel_latency_ms=400,
+        ConstantReceive(alo_submit_ms=400, non_alo_submit_ms=400, cancel_ms=400),
     ),
     instruments=["KURU2.MONUSDC"],
     tick_sizes={"KURU2.MONUSDC": 0.000001},
@@ -215,18 +220,16 @@ print(states)
 - **The same code path as live.** Signals, Actors, and the order manager run
   unchanged; the simulator answers in the same order-event shape a live
   venue does.
-- **Latency is set per instrument** in `SimulatorConfig`:
-  use `submit_latency_ms` and `cancel_latency_ms` for shared timing, or supply
-  `alo_submit_latency_ms`, `non_alo_submit_latency_ms` and `cancel_latency_ms`
-  as totals including venue speed bumps. On receive time these run to market-data arrival.
-  Set all three to `0` explicitly for a zero-latency baseline. In `--live-sim`,
-  provide each value globally or per instrument in `--sim-config`.
-  Modifies take the longer of the replacement’s submit delay and the cancel
-  delay, including speed bumps.
-  When replay supplies venue timestamps, `clock="venue"` matches on
-  the venue's own time instead, with
-  `response_latency_ms` from the venue to the Strategy; see
+- **Latency is set per instrument** by the `latency_model` in `SimulatorConfig`.
+  `ConstantReceive` takes fixed latencies for post-only submits, other submits
+  and cancels, each running to the market data that shows the request's effect.
+  Include any venue speed bump (a delay the venue adds to some requests).
+  Modifies take the longer of the submit and cancel latency. Set all three to
+  `0` for a zero-latency baseline.
+  When replay supplies venue timestamps, `ConstantVenue` matches on the venue's
+  own time instead, with `response_ms` from the venue to the Strategy; see
   [Venue Time](../concepts/execution-and-simulator-semantics.md#venue-time).
+  In `--live-sim`, set latencies in `--sim-config`.
 - **Passive orders queue behind real orders (FIFO queue priority)** at their
   price, and fill from recorded trades: a trade through our price (executing at
   or past our limit price) fills us, up to the trade's size. On a level venue
@@ -244,6 +247,12 @@ print(states)
 
 The full rules: [Execution And Simulator Semantics](../concepts/execution-and-simulator-semantics.md)
 and the [Simulator Fill Model](../concepts/simulator-fill-model/README.md).
+
+### Yield in Pendle simulations
+
+Interest on Pendle Yield Tokens (`YT`) and redemption at maturity are off by
+default. Set `include_yield=True` to count them; see
+[Yield and maturity](../venues/market-data/pendle.md#yield-and-maturity).
 
 ### Funding in perpetual simulations
 
@@ -306,6 +315,76 @@ host. Pass `binary=` to override its path. Replay still checks coverage on
 every run. To stage funding alongside book quality checks, use
 [`--funding-spec`](../market-data-quality.md#stage-funding-for-a-simulation).
 
+### Fill markouts in simulations
+
+Fill markouts are off by default so existing configs and run times stay
+unchanged. Set `include_markouts=True` on `StrategySimulation` or
+`StrategySimulationBatch` to score every fill against the Strategy's PnL mark
+at `0`, `1`, `2`, `4`, `8`, and `16` seconds after fill receipt. The PnL mark
+is `pnl_mark_signal`, or when unset, each traded instrument's own `Microprice`
+with `exclude_own_orders: true`:
+
+```python
+simulation = StrategySimulation(
+    ...,
+    include_markouts=True,
+)
+result = simulation.run(repo)
+print(result.summary["max_drawdown"])
+stats = result.summary["instr_stats"]["KURU2.MONUSDC"]
+print(stats["pnl_mark_signal"])
+for row in stats["markouts"]:
+    print(row["horizon_seconds"], row["num_fills"], row.get("net_markout_bps"))
+```
+
+Each entry in `instr_stats.<instrument>.markouts` reports `horizon_seconds`,
+`num_fills`, `num_unmarked`, `notional_quote`, `markout_quote` (gross, before
+fees), `fee_quote` (covering only the fills scored at that horizon), and
+`net_markout_bps` (`(markout_quote - fee_quote) / notional_quote * 10_000`,
+omitted when `num_fills == 0`). Both `max_drawdown` and `markouts` are before
+gas, like `pnl` and unlike `pnl_after_gas`. Enabling `include_markouts` never
+changes strategy decisions, fills, or CSV outputs.
+
+`instr_stats.<instrument>.pnl_mark_signal` names the Signal the fills were
+marked to. When comparing Strategies by markout, check that it matches: a
+different mark changes the numbers even for identical fills. See
+[Fill Edge vs. Markouts](post-trade-analysis.md#fill-edge-vs-markouts).
+
+### Compare strategies without drawdown limits
+
+A Strategy's [drawdown limits](../concepts/strategies/README.md#drawdown-thresholds)
+are mainly a production safeguard: after a large enough loss from its highest
+PnL, the Strategy only reduces its position, then stops. In production, a
+person can look at what happened and restart it. Nobody does that in a
+simulation, so one early loss can cut short the rest of the replay. Suppose two
+similar Strategies replay the same volatile day, and one touches its limit at
+06:30. It misses the rest of the day, so the results compare 6 hours of trading
+with 24.
+
+Set `ignore_drawdown_limits=True` on `StrategySimulation` or
+`StrategySimulationBatch` to turn both limits off for every case:
+
+```python
+simulation = StrategySimulation(
+    ...,
+    ignore_drawdown_limits=True,
+)
+result = simulation.run(repo)
+print(result.summary["max_drawdown"])
+```
+
+The Strategy JSON files keep their limits, and `max_drawdown` reports the
+largest drawdown over the whole window, so you can still reject a Strategy
+that loses too much. The summary also has `ignore_drawdown_limits: true`, so a
+saved result shows that its limits were off: its PnL can include a recovery
+that a live Strategy would have missed after stopping.
+
+| You want to | `ignore_drawdown_limits` |
+| --- | --- |
+| Compare parameters, valuations, or a new Strategy with the current one | `True` for every Strategy compared |
+| Check the exact Strategy you plan to run live | `False` (the default) |
+| Choose or test the limits themselves | `False` |
+
 ## Compare Parameterizations
 
 Use `StrategySimulationBatch` to replay several Strategies over the same
@@ -355,9 +434,7 @@ batch = StrategySimulationBatch(
     end_ns=1792421820000000000,
     simulator=SimulatorConfig(
         "KURU2.MONUSDC",
-        alo_submit_latency_ms=400,
-        non_alo_submit_latency_ms=400,
-        cancel_latency_ms=400,
+        ConstantReceive(alo_submit_ms=400, non_alo_submit_ms=400, cancel_ms=400),
     ),
     instruments=["KURU2.MONUSDC"],
     tick_sizes={"KURU2.MONUSDC": 0.000001},
@@ -367,14 +444,81 @@ batch_result = batch.run(repo)
 print(batch_result.summary["strategies"])
 ```
 
+## Stress-Test Simulator Settings
+
+A backtest's PnL depends on simulator assumptions such as order latency and how
+the queue ahead of a resting order shrinks on a level venue. Use `StressTest`
+to run every Strategy in a `StrategySimulationBatch` under several named
+simulator scenarios in one batch, then compare which Strategies hold up:
+
+```python
+from monte.strategy import ConstantReceive, SimulatorConfig, StressTest
+
+inst = "KURU2.MONUSDC"
+stress = StressTest(
+    batch,
+    scenarios={
+        "fast": SimulatorConfig(
+            inst,
+            ConstantReceive(alo_submit_ms=200, non_alo_submit_ms=200, cancel_ms=200),
+        ),
+        "base": SimulatorConfig(
+            inst,
+            ConstantReceive(alo_submit_ms=400, non_alo_submit_ms=400, cancel_ms=400),
+        ),
+        "slow": SimulatorConfig(
+            inst,
+            ConstantReceive(alo_submit_ms=800, non_alo_submit_ms=800, cancel_ms=800),
+        ),
+    },
+    base="base",
+)
+report = stress.run(repo)
+print(report.table())
+```
+
+On venues that send price levels (L2), `level_queue_model` can also be varied
+as a scenario: for example `RiskAverseQueue()` alongside the default
+`PowerQueue()`.
+
+The report prints each Strategy's PnL in the `base` scenario, its lowest and
+highest PnL across scenarios, whether the sign flips, how many scenarios it
+won (ties share the win), and its **worst gap to the best strategy** (the
+largest deficit behind the scenario winner — the smallest worst gap points to
+the safest choice when you do not know which simulator setting is true). It
+uses `pnl_after_gas` when the summary includes gas and `pnl` otherwise, and
+keeps every `(strategy, scenario)` summary in `report.summaries` so you can
+compare markouts or fill counts too.
+
+Keep three points in mind when choosing and reading scenarios:
+
+- **Pick plausible settings.** Extreme latencies or queue settings always
+  produce wide ranges. Reasonable starting points are latencies bracketing
+  your measured round-trip time (for example 5 ms, 50 ms, and 200 ms) paired
+  with the default queue model (`power`, exponent `2`) and `risk_averse`.
+- **Not a confidence interval.** The range measures sensitivity to simulator
+  assumptions, not statistical uncertainty, and does not replace testing on a
+  longer sample.
+- **Not mainly a speed feature.** A batch keeps scenario results together in
+  one run, rather than serving primarily as a speedup over separate batches.
+
+Stress outputs and the default stress config are written under
+`<common parent>/stress` (or `output_dir` if you pass one to `StressTest`).
+
+For remote runs, call `expanded = stress.to_batch()`, pass `expanded` to
+`run_simulation_batch(...)`, and build the report with `stress.report(result)`.
+
 ## Outputs
 
 `simulation.run(...)` returns a `SimulationResult`:
 
 - `summary`: parsed summary JSON with aggregate counts, PnL, and
-  per-instrument stats. Single-case top-level fields are `num_actions`, `pnl`, `closed_usd`
+  per-instrument stats. Single-case top-level fields are `num_actions`, `pnl`,
+  `max_drawdown` (the largest `StrategyMetrics.drawdown` observed during the
+  run, omitted if the strategy never produced valid metrics), `closed_usd`
   (cash flow in quote currency including any funding, excluding unrealized
-  open-position value), and `instr_stats`; a batch summary maps each case name
+  open-position value), and `instr_stats` (which includes per-horizon
+  `markouts` when `include_markouts=True`); a batch summary maps each case name
   to its summary under `strategies`.
 - `summary_json`: the path of the same summary on disk, `summary.json` in the
   run's directory. Every run writes it; a batch writes each case's own summary
@@ -384,7 +528,8 @@ print(batch_result.summary["strategies"])
 `simulation.json`, `strategy.json`, and `summary.json`, and which CSVs to write there as
 `<name>.csv`: any of `"actions"`, `"responses"`, `"fills"`, and `"states"`
 (`SIMULATION_CSVS`). It writes none by default, leaving the summary as the
-whole result; `{"fills", "states"}` is a common choice. `result.actions_csv`,
+whole result; `{"fills", "states"}` is a common choice. A relative directory
+starts at Python's working directory, not the repository. `result.actions_csv`,
 `result.responses_csv`, `result.fills_csv`, and `result.states_csv` are each
 the file's path, or `None` when the run did not write it. Before running, a
 simulation deletes any of those four CSVs and any `summary.json` already in
@@ -448,13 +593,13 @@ the live host measures, not by fitting simulated volume to live.
 
 ### Hyperliquid
 
-- **Simulate on venue time** (`clock="venue"`).
-- **Request latencies** (`alo_submit_latency_ms`, `non_alo_submit_latency_ms`,
-  `cancel_latency_ms`): the median trip
+- **Simulate on venue time** (`ConstantVenue`).
+- **Request latencies** (`alo_submit_ms`, `non_alo_submit_ms`, `cancel_ms`):
+  the median trip
   from the strategy's host to the venue; see
   [Hyperliquid order entry timestamps](../venues/order-entry/hyperliquid.md#timestamps).
   225 ms from the tok colo.
-- **`response_latency_ms`:** the median from a fill's Hyperliquid time to
+- **`response_ms`:** the median from a fill's Hyperliquid time to
   the strategy receiving it. 230 ms from the tok colo.
 - **Replay the colo the strategy trades from:** the feed's delay differs by
   colo.

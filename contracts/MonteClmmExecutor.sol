@@ -15,7 +15,8 @@ pragma solidity ^0.8.24;
 /// - IOC orders execute as single-pool swaps (`v3Swap` / `v4Swap`) capped by
 ///   `sqrtPriceLimitX96`. `SwapExecuted` always reports caller-perspective
 ///   deltas (negative = paid into pool, positive = received from pool) for both
-///   v3 and v4.
+///   v3 and v4. If the pool is already at or past the limit, where its `swap`
+///   would revert, the order trades nothing and both deltas are zero.
 /// - Limit orders execute as single-sided concentrated-liquidity positions
 ///   (`v3PlaceLimit` / `v4PlaceLimit`) keyed by a strategy-assigned `uint64 cloid`.
 ///   Expected market-move refusals (`PostOnlyWouldCross`, `OrderNotLive`) emit
@@ -209,6 +210,13 @@ contract MonteClmmExecutor {
         uint160 sqrtPriceLimitX96,
         uint64 cloid
     ) external onlyOwner returns (int256 amount0, int256 amount1) {
+        bytes32 poolHash = v3PoolKeyHash(pool);
+        (uint160 sqrtPriceX96, int24 tick,,,,,) = IUniswapV3Pool(pool).slot0();
+        if (_limitPassed(zeroForOne, sqrtPriceX96, sqrtPriceLimitX96)) {
+            emit SwapExecuted(poolHash, cloid, 0, 0, sqrtPriceX96, tick);
+            return (0, 0);
+        }
+
         _activeV3Pool = pool;
         (int256 poolDelta0, int256 poolDelta1) = IUniswapV3Pool(pool).swap(
             address(this),
@@ -221,8 +229,8 @@ contract MonteClmmExecutor {
         // Normalize pool-perspective deltas to caller-perspective (matching v4).
         amount0 = -poolDelta0;
         amount1 = -poolDelta1;
-        (uint160 sqrtPriceX96, int24 tick,,,,,) = IUniswapV3Pool(pool).slot0();
-        emit SwapExecuted(v3PoolKeyHash(pool), cloid, amount0, amount1, sqrtPriceX96, tick);
+        (sqrtPriceX96, tick,,,,,) = IUniswapV3Pool(pool).slot0();
+        emit SwapExecuted(poolHash, cloid, amount0, amount1, sqrtPriceX96, tick);
     }
 
     function v3PlaceLimit(
@@ -472,6 +480,13 @@ contract MonteClmmExecutor {
                 uint64 cloid
             ) = abi.decode(rawData, (V4Action, PoolKey, bool, int256, uint160, uint64));
 
+            bytes32 poolHash = v4PoolKeyHash(key);
+            (uint160 sqrtPriceX96, int24 tick) = _v4Slot0(poolHash);
+            if (_limitPassed(zeroForOne, sqrtPriceX96, sqrtPriceLimitX96)) {
+                emit SwapExecuted(poolHash, cloid, 0, 0, sqrtPriceX96, tick);
+                return "";
+            }
+
             int256 delta = IPoolManager(v4PoolManager).swap(
                 key,
                 IPoolManager.SwapParams({
@@ -485,8 +500,7 @@ contract MonteClmmExecutor {
             _settleOrTake(key.currency0, d0);
             _settleOrTake(key.currency1, d1);
 
-            bytes32 poolHash = v4PoolKeyHash(key);
-            (uint160 sqrtPriceX96, int24 tick) = _v4Slot0(poolHash);
+            (sqrtPriceX96, tick) = _v4Slot0(poolHash);
             emit SwapExecuted(poolHash, cloid, int256(d0), int256(d1), sqrtPriceX96, tick);
         } else if (action == V4Action.PlaceLimit) {
             (
@@ -705,6 +719,16 @@ contract MonteClmmExecutor {
         if (tickLower >= tickUpper) revert InvalidTickRange();
         if (liquidity == 0) revert InvalidLiquidity();
         if (_orders[poolHash][cloid].live) revert DuplicateOrderId();
+    }
+
+    /// Whether the pool is already at or past a swap's limit, where both v3 and
+    /// v4 pools revert. `zeroForOne` moves the price down.
+    function _limitPassed(bool zeroForOne, uint160 sqrtPriceX96, uint160 sqrtPriceLimitX96)
+        private
+        pure
+        returns (bool)
+    {
+        return zeroForOne ? sqrtPriceLimitX96 >= sqrtPriceX96 : sqrtPriceLimitX96 <= sqrtPriceX96;
     }
 
     function _isPostOnly(int24 currentTick, int24 tickLower, int24 tickUpper, bool isBuy)

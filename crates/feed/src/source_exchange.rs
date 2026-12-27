@@ -10,12 +10,16 @@ pub enum SourceExchange {
     Based,
     Binance,
     Bitget,
+    /// Bullet perpetual futures: top-100 sequenced depth updates (`@depth100`) and trades (`@aggTrade`).
+    Bullet,
     Bybit,
     Cdc,
     Coinbase,
     Extended,
     EdgeX,
     Gate,
+    /// Gum Perps: a whole aggregate book image on every change, and trades.
+    Gum,
     Hyperliquid,
     Kalshi,
     Kraken,
@@ -83,12 +87,14 @@ impl SourceExchange {
             Some(("BASED", _)) => Self::Based,
             Some(("BINANCE", _)) => Self::Binance,
             Some(("BITGET", _)) => Self::Bitget,
+            Some(("BULLET", _)) => Self::Bullet,
             Some(("BYBIT", _)) => Self::Bybit,
             Some(("CDC", _)) => Self::Cdc,
             Some(("COINBASE", _)) => Self::Coinbase,
             Some(("EXTENDED", _)) => Self::Extended,
             Some(("EDGEX", _)) => Self::EdgeX,
             Some(("GATE", _)) => Self::Gate,
+            Some(("GUM", _)) => Self::Gum,
             Some(("HYPERLIQUID", _)) => Self::Hyperliquid,
             Some(("KALSHI", _)) => Self::Kalshi,
             Some(("KRAKEN", symbol)) if monte_core::is_perp_symbol(symbol) => Self::KrakenFutures,
@@ -138,12 +144,14 @@ impl SourceExchange {
             | Self::Based
             | Self::Binance
             | Self::Bitget
+            | Self::Bullet
             | Self::Bybit
             | Self::Cdc
             | Self::Coinbase
             | Self::Extended
             | Self::EdgeX
             | Self::Gate
+            | Self::Gum
             | Self::Hyperliquid
             | Self::Kalshi
             | Self::Kraken
@@ -180,12 +188,14 @@ impl SourceExchange {
             | Self::Based
             | Self::Binance
             | Self::Bitget
+            | Self::Bullet
             | Self::Bybit
             | Self::Cdc
             | Self::Coinbase
             | Self::Extended
             | Self::EdgeX
             | Self::Gate
+            | Self::Gum
             | Self::Hyperliquid
             | Self::Kalshi
             | Self::Kraken
@@ -245,6 +255,8 @@ impl SourceExchange {
             // move back inside the cap without receiving another delta.
             Self::Aster
             | Self::AftermathPerps
+            | Self::Bullet
+            | Self::Gum
             | Self::Hyperliquid
             | Self::Kalshi
             | Self::Kuru
@@ -273,7 +285,7 @@ impl SourceExchange {
     /// comes.
     ///
     /// This asks what the feed can count on arriving, not who sends it or how
-    /// it is tagged: Hyperliquid, HelloTrade, Ondo, PENDLELOB, QFEX, and Upbit send a whole book as
+    /// it is tagged: Gum, Hyperliquid, HelloTrade, Ondo, PENDLELOB, QFEX, and Upbit send a whole book as
     /// every book message, Binance's diff-depth recorder, Bitget's recorder,
     /// CDC's book recorder, Extended's recorder (1-minute merged-book snapshots),
     /// Gate's OBU recorder, KuCoin's OBU recorder, the Kraken
@@ -302,10 +314,12 @@ impl SourceExchange {
             | Self::Based
             | Self::Binance
             | Self::Bitget
+            | Self::Bullet
             | Self::Cdc
             | Self::Extended
             | Self::EdgeX
             | Self::Gate
+            | Self::Gum
             | Self::Hyperliquid
             | Self::HelloTrade
             | Self::Kalshi
@@ -342,14 +356,12 @@ impl SourceExchange {
     /// already carry the book change.
     pub fn trades_lead_the_book(&self) -> bool {
         match self {
-            Self::Binance
-            | Self::Bitget
+            Self::Bullet
             | Self::Bybit
             | Self::EdgeX
             | Self::Cdc
             | Self::HelloTrade
             | Self::Kraken
-            | Self::Lighter
             | Self::Okx
             | Self::Ondo
             | Self::Qfex => true,
@@ -359,14 +371,18 @@ impl SourceExchange {
             | Self::Aster
             | Self::Atlas
             | Self::Based
+            | Self::Binance
+            | Self::Bitget
             | Self::Coinbase
             | Self::Extended
             | Self::Gate
+            | Self::Gum
             | Self::Hyperliquid
             | Self::Kalshi
             | Self::Kucoin
             | Self::Kuru
             | Self::Kuru2
+            | Self::Lighter
             | Self::Pendle
             | Self::PendleLob
             | Self::Phoenix

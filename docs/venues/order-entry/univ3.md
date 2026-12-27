@@ -47,7 +47,7 @@ Venue-neutral steps: [Running Live Strategies](../../operations/live-strategies.
 
 ## Fills and Fees
 
-- **Swaps:** `SwapExecuted` reports exact `(amount0, amount1)`; adapter emits pre-fee average execution price and positive `fee_quote`.
+- **Swaps:** `SwapExecuted` reports exact `(amount0, amount1)`; adapter emits pre-fee average execution price and positive `fee_quote`. If an IOC fills only in part, its unfilled remainder is reported `Expired`.
 - **LP limit orders:** fills emit on burn/collect (`LimitCanceled` or `LimitReplaced`) using realized `(amount0, amount1, fee0, fee1)`. Accrued LP fees report as a **negative `fee_quote`** (maker rebate).
 - **Default simulation fees:** parsed from the instrument's `_<pips>` suffix (`maker = -pips / 100`, `taker = +pips / 100`, e.g. `-30` / `+30` bps for `UNIV3.143.MONUSDC_3000`; `default_fee_bps` in `crates/venues/src/fees.rs`). `QueueModel::Clmm` de-grosses recorded fee-inclusive levels/swaps to pre-fee pool prices so simulation matches live.
 
@@ -78,6 +78,7 @@ Shutdown:
 | Condition | Severity | Behavior |
 | --- | --- | --- |
 | **Expected market-move refusals (`PostOnlyWouldCross`, `OrderNotLive`)** | Reject | Emitted as `LimitRejected` on confirmed receipts (never trigger revert escalation) |
+| **IOC limit already passed** | None | The executor checks the pool price first and reports a swap of zero, so the order ends `Expired`. An executor deployed without this check reverts, and the order is rejected as `Reverted` |
 | **Unexpected on-chain revert** | Reject | Mapped to `RejectReason::Reverted` |
 | **RPC poll failures** | Retry | Retried by shared [`evm::transport`](../../../crates/venues/src/evm/transport.rs) and [`evm::live`](../../../crates/venues/src/evm/live.rs) worker (off-thread reads, block-cursor polling) |
 | **External nonce move or unhealthy state** | Fatal | Runs `sweep_after_fatal` + `v3CancelAll` and stops |

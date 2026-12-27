@@ -64,12 +64,14 @@ and process layout.
 | Based (Atlas) | [✓](venues/market-data/based.md) | [✓](venues/order-entry/based.md) | Off-chain (Zero) | Spot, perpetual | Levels |
 | Binance | [✓](venues/market-data/binance.md) | [✓](venues/order-entry/binance.md) | CEX | Spot, perpetual | Levels |
 | Bitget | [✓](venues/market-data/bitget.md) | [✓](venues/order-entry/bitget.md) | CEX | Spot, perpetual | Levels |
+| Bullet | [✓](venues/market-data/bullet.md) |  | Bullet (Solana rollup) | Perpetual | Levels (top 100) |
 | Bybit | [✓](venues/market-data/bybit.md) | [✓](venues/order-entry/bybit.md) | CEX | Spot, perpetual | Levels |
 | Coinbase | [✓](venues/market-data/coinbase.md) | [✓](venues/order-entry/coinbase.md) | CEX | Spot | Levels |
 | Crypto.com (CDC) | [✓](venues/market-data/cdc.md) |  | CEX | Spot, perpetual | Levels |
 | EdgeX | [✓](venues/market-data/edgex.md) | [✓](venues/order-entry/edgex.md) | Off-chain | Perpetual | Levels |
 | Extended | [✓](venues/market-data/extended.md) | [✓](venues/order-entry/extended.md) | Off-chain (Arc) | Spot, perpetual | Levels |
 | Gate | [✓](venues/market-data/gate.md) |  | CEX | Spot, perpetual | Levels |
+| Gum Perps | [✓](venues/market-data/gum.md) |  | Jupnet | Perpetual | Levels (images) |
 | Hyperliquid | [✓](venues/market-data/hyperliquid.md) | [✓](venues/order-entry/hyperliquid.md) | Hyperliquid | Perpetual, spot, prediction market | Levels |
 | Kalshi | [✓](venues/market-data/kalshi.md) | [✓](venues/order-entry/kalshi.md) | Off-chain | Binary event, perpetual | Levels |
 | Kraken | [✓](venues/market-data/kraken.md) | [✓](venues/order-entry/kraken.md) | CEX | Spot | Levels |

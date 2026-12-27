@@ -231,6 +231,7 @@ pub enum PublicTradeUpdate {
     Okx(OkxTradeUpdate),
     Coinbase(CoinbaseTradeUpdate),
     Hyperliquid(HyperliquidTradeUpdate),
+    Gum(GumTradeUpdate),
     Lighter(LighterTradeUpdate),
     /// A negotiated print visible to signals but outside the resting book.
     KalshiBlock(TradeUpdate),
@@ -238,12 +239,26 @@ pub enum PublicTradeUpdate {
 
 impl PublicTradeUpdate {
     /// Off-book prints still reach trade signals, but cannot consume visible
-    /// liquidity or fill simulated orders. Older archives may lack flags.
+    /// liquidity. The only simulated orders they can fill are those priced
+    /// better than an RPI trade ([`Self::is_rpi_trade`]). Older archives may
+    /// lack flags.
     pub fn is_book_trade(&self) -> bool {
         match self {
             Self::KalshiBlock(_) => false,
             Self::Bybit(t) => t.block_trade != Some(true) && t.rpi != Some(true),
+            Self::Okx(t) => t.rpi != Some(true),
             _ => true,
+        }
+    }
+
+    /// An off-book trade that filled a Retail Price Improvement (RPI) order.
+    /// Its taker could also have matched ordinary resting orders, unlike the
+    /// parties to a negotiated block trade.
+    pub fn is_rpi_trade(&self) -> bool {
+        match self {
+            Self::Bybit(t) => t.rpi == Some(true) && t.block_trade != Some(true),
+            Self::Okx(t) => t.rpi == Some(true),
+            _ => false,
         }
     }
 
@@ -256,6 +271,7 @@ impl PublicTradeUpdate {
             Self::Okx(update) => &update.trade_update,
             Self::Coinbase(update) => &update.trade_update,
             Self::Hyperliquid(update) => &update.trade_update,
+            Self::Gum(update) => &update.trade_update,
             Self::Lighter(update) => &update.trade_update,
         }
     }
@@ -269,6 +285,7 @@ impl PublicTradeUpdate {
             Self::Okx(update) => &mut update.trade_update,
             Self::Coinbase(update) => &mut update.trade_update,
             Self::Hyperliquid(update) => &mut update.trade_update,
+            Self::Gum(update) => &mut update.trade_update,
             Self::Lighter(update) => &mut update.trade_update,
         }
     }
@@ -282,6 +299,7 @@ impl PublicTradeUpdate {
             Self::Okx(update) => update.trade_update,
             Self::Coinbase(update) => update.trade_update,
             Self::Hyperliquid(update) => update.trade_update,
+            Self::Gum(update) => update.trade_update,
             Self::Lighter(update) => update.trade_update,
         }
     }
@@ -308,6 +326,8 @@ pub struct OkxTradeUpdate {
     pub trade_update: TradeUpdate,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub count: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rpi: Option<bool>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -348,6 +368,15 @@ pub struct HyperliquidTradeUpdate {
         with = "crate::hex_bytes::option"
     )]
     pub seller: Option<[u8; 20]>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct GumTradeUpdate {
+    pub trade_update: TradeUpdate,
+    /// Transaction signature shared by all fills in the transaction.
+    pub trade_id: String,
+    pub buyer: String,
+    pub seller: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -1164,6 +1193,14 @@ impl MarketDataPacket {
         self.updates
     }
 
+    /// Filter updates in place, preserving [`Self::archived_trigger`] and
+    /// reusing the existing vector allocation. Returns `None` if no updates
+    /// remain.
+    pub fn retain_updates(mut self, mut keep: impl FnMut(&MarketDataUpdate) -> bool) -> Option<Self> {
+        self.updates.retain(|update| keep(update));
+        (!self.updates.is_empty()).then_some(self)
+    }
+
     pub fn len(&self) -> usize {
         self.updates.len()
     }
@@ -1298,16 +1335,16 @@ mod tests {
         assert!(!hyperliquid.trades_lead_the_book());
     }
 
-    /// Coinbase and Binance are both capped but split on leading trades, so
+    /// Coinbase and Bybit are both capped but split on leading trades, so
     /// neither question follows from the other.
     #[test]
-    fn coinbase_and_binance_are_capped_but_split_on_leading_trades() {
+    fn coinbase_and_bybit_are_capped_but_split_on_leading_trades() {
         let coinbase = exchange("COINBASE.ETHUSD");
-        let binance = exchange("BINANCE.MONUSDTP");
+        let bybit = exchange("BYBIT.MONUSDTP");
         assert!(coinbase.caps_book_depth());
-        assert!(binance.caps_book_depth());
+        assert!(bybit.caps_book_depth());
         assert!(!coinbase.trades_lead_the_book());
-        assert!(binance.trades_lead_the_book());
+        assert!(bybit.trades_lead_the_book());
     }
 
     /// A venue this build has no variant for answers no to everything: it
@@ -1370,7 +1407,7 @@ mod tests {
     }
 
     #[test]
-    fn bitget_is_capped_waits_for_snapshot_and_cleans_book_on_trades() {
+    fn bitget_is_capped_waits_for_snapshot_and_does_not_clean_book_on_trades() {
         for instrument in ["BITGET.BTCUSDT", "BITGET.BTCUSDTP"] {
             let bitget = exchange(instrument);
             assert_eq!(bitget, SourceExchange::Bitget);
@@ -1378,7 +1415,7 @@ mod tests {
             assert!(!bitget.is_order_by_order());
             assert!(bitget.caps_book_depth());
             assert!(bitget.feed_waits_for_a_snapshot());
-            assert!(bitget.trades_lead_the_book());
+            assert!(!bitget.trades_lead_the_book());
         }
     }
 
@@ -1464,6 +1501,31 @@ mod tests {
         assert!(aster.feed_waits_for_a_snapshot());
         assert!(!aster.trades_lead_the_book());
         assert!(!aster.trades_lead_the_book_by_sequence());
+    }
+
+    #[test]
+    fn bullet_waits_for_a_snapshot_and_does_not_trim_top_100_depth() {
+        let bullet = exchange("BULLET.BTCUSDCP");
+        assert_eq!(bullet, SourceExchange::Bullet);
+        assert!(!bullet.is_onchain());
+        assert!(!bullet.is_order_by_order());
+        assert!(!bullet.caps_book_depth());
+        assert!(bullet.feed_waits_for_a_snapshot());
+        assert!(bullet.trades_lead_the_book());
+        assert!(!bullet.trades_lead_the_book_by_sequence());
+    }
+
+    #[test]
+    fn gum_waits_for_an_image_and_never_applies_a_trade_to_it() {
+        let gum = exchange("GUM.BTCUSDCP");
+        assert_eq!(gum, SourceExchange::Gum);
+        assert!(!gum.is_onchain());
+        assert!(!gum.is_order_by_order());
+        assert!(!gum.caps_book_depth());
+        assert!(gum.feed_waits_for_a_snapshot());
+        // The image arrives first, so it already shows what the trade took.
+        assert!(!gum.trades_lead_the_book());
+        assert!(!gum.trades_lead_the_book_by_sequence());
     }
 
     #[test]

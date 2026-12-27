@@ -274,6 +274,8 @@ mod tests {
         runtime.apply_feed_subscriptions(&mut feed);
         runtime.on_trade_update(&FeedTradeUpdate {
             feed: &feed,
+            book_reduction: 0.0,
+            book_trade: true,
             update: TradeUpdate {
                 timestamp: 1,
                 price: 100.0,
@@ -285,6 +287,8 @@ mod tests {
 
         runtime.on_trade_update(&FeedTradeUpdate {
             feed: &feed,
+            book_reduction: 0.0,
+            book_trade: true,
             update: TradeUpdate {
                 timestamp: 1,
                 price: 100.0,
@@ -370,6 +374,8 @@ mod tests {
         // Trade sweeps up to 100.05 -> +5.0 bps above pre_mid 100.0.
         runtime.on_trade_update(&FeedTradeUpdate {
             feed: &moved,
+            book_reduction: 0.0,
+            book_trade: true,
             update: TradeUpdate {
                 timestamp: 2,
                 price: 100.05,

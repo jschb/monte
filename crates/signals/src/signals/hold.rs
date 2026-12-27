@@ -18,7 +18,7 @@ use monte_config::SignalConfig;
 use monte_core::SignalId;
 
 use crate::{
-    BuildError, Dependency, MutableSignalState, Signal, SignalContext, SignalUpdate, SignalValue,
+    BuildError, Dependency, MutableSignalState, Signal, SignalContext, SignalUpdate, SignalValue, ValueType,
     required_id, required_signal_id_param,
 };
 
@@ -56,6 +56,10 @@ impl Signal for HoldSignal {
 
     fn on_after_packet_signal_changed(&mut self, ctx: &SignalContext) -> SignalUpdate {
         self.update_if_triggered(ctx)
+    }
+
+    fn value_type(&self, ctx: &SignalContext) -> ValueType {
+        ctx.dependency_value_type(&self.input_signal)
     }
 
     fn value(&self) -> SignalValue {

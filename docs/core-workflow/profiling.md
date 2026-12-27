@@ -117,7 +117,23 @@ Which large top-level total points where:
 
 The `signals:` block is usually the fastest way to find an expensive valuation:
 it attributes callback time by signal id, split into feed callbacks, dependency
-updates, validity updates, and after-packet callbacks.
+updates, validity updates, after-packet callbacks, and time-clock callbacks.
+
+```text
+  Midpoint:a: count=300 packets=100 total=45.000us avg=150ns
+```
+
+Here 100 packets (groups of market data updates applied together) called the
+signal, three callbacks each on average. A high `count / packets` ratio means
+the signal does repeated work within a packet.
+
+- `count` includes every measured callback; `packets` counts each packet once.
+- A clock tick is not a packet. Its callbacks, and the updates they cause in
+  other signals, add to `count` and `total` but not to `packets`, so a signal
+  driven only by a clock shows `packets=0`.
+- In candle replay, a candle and its clock pulse are one packet.
+  `on_time_clock` alone does not count toward `packets`; the updates it causes
+  in other signals do.
 
 ## Simulation Sections
 
@@ -327,5 +343,5 @@ Profiling counters:
 
 - `replay_load_total` includes the lazy iterator reads.
 - `csv_total` and `csv_rows` measure incremental serialization during replay as
-  well as the final drain.
+  well as the final drain, for `npy` output too.
 - Packet/update counts are collected after replay completes.

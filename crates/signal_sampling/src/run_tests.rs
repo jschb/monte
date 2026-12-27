@@ -41,7 +41,7 @@ fn config(instruments: &[&str]) -> SignalSamplingConfig {
 fn unchunked_csv(config: SignalSamplingConfig) -> String {
     let mut run = HistoricalSignalSamplingRun::new(config, Some(fixture_root())).unwrap();
     let packets = run.replay.load_packet_stream().unwrap();
-    let mut handler = SampleTableCsvHandler {
+    let mut handler = SampleTableHandler {
         market_data: &mut run.market_data,
         signal_sampling: &mut run.signal_sampling,
         writer: None,
@@ -82,7 +82,7 @@ fn chunks_preserve_books_signals_clocks_and_lookaheads_across_feeds() {
                 .unwrap();
             streamed_run
                 .signal_sampling
-                .write_ready_csv(&mut output, true)
+                .write_ready(&mut output, true)
                 .unwrap();
             assert_eq!(
                 String::from_utf8(output).unwrap(),
@@ -106,7 +106,7 @@ fn chunked_read_errors_propagate_even_after_streaming_output() {
     )
     .unwrap();
     let mut output = Vec::new();
-    assert!(run.write_csv(&mut output).is_err());
+    assert!(run.write_samples(&mut output).is_err());
     // Clock samples may already have been streamed before the lazy read error surfaces.
     assert!(output.starts_with(b"timestamp,"));
 }
@@ -199,7 +199,7 @@ fn custom_signal_runs_through_signal_sampling_with_custom_registry() {
         HistoricalSignalSamplingRun::new_with_registry(config, Some(fixture_root()), &registry)
             .unwrap();
     let mut out = Vec::new();
-    run.write_csv(&mut out).unwrap();
+    run.write_samples(&mut out).unwrap();
     let csv = String::from_utf8(out).unwrap();
     let lines: Vec<&str> = csv.lines().collect();
     assert_eq!(lines[0], "timestamp,ClockSampler:1s,CustomFixed:0123456789abcdef");
@@ -349,6 +349,7 @@ fn shared_sampling_matches_separate_runs_and_checks_clocks_before_writing() {
             base.clone(),
             first.clone(),
             vec![(spec.clone(), second.clone())],
+            None,
             Some(fixture_root()),
             &SignalRegistry::with_builtins(),
         )
@@ -361,6 +362,7 @@ fn shared_sampling_matches_separate_runs_and_checks_clocks_before_writing() {
         base.clone(),
         root.join("missing/../second.csv"),
         vec![(spec.clone(), second.clone())],
+        None,
         Some(fixture_root()),
         &SignalRegistry::with_builtins(),
     )

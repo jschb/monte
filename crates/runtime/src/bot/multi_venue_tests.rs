@@ -1,5 +1,6 @@
 use super::*;
 use super::live::{between_messages, tests::quoting_strategy_runtime};
+use monte_execution::{ExecutionLimits, FundingPayment, GuardedExecutionVenue};
 use std::sync::{Arc, Mutex};
 
 const KURU2: &str = "KURU2.CBBTCUSDC";
@@ -17,6 +18,7 @@ struct FakeVenueState {
     submitted: Vec<InternalOrderId>,
     canceled: Vec<InternalOrderId>,
     events: Vec<OrderEvent>,
+    funding: Vec<FundingPayment>,
     failure: Option<ExecutionError>,
     /// Refuse every batch, having sent nothing.
     refuse_batches: bool,
@@ -106,6 +108,10 @@ impl ExecutionVenue for FakeVenue {
         std::mem::take(&mut self.state().events)
     }
 
+    fn poll_funding(&mut self) -> Vec<FundingPayment> {
+        std::mem::take(&mut self.state().funding)
+    }
+
     fn defers_action_records_until_timing(&self) -> bool {
         self.state().defers
     }
@@ -166,6 +172,31 @@ fn a_batch_reaches_each_venue_as_its_own_batch_in_order() {
         vec![ids(&["p1", "p2"]), ids(&["p3"])]
     );
     assert_eq!(venue.venue_label(), "kuru+crystal");
+}
+
+/// Funding settles on each venue's own account, and all of it reaches the
+/// strategy through the wrappers.
+#[test]
+fn funding_is_polled_from_every_venue() {
+    let (kuru2, crystal) = (FakeVenue::default(), FakeVenue::default());
+    let payment = |instrument, quote| FundingPayment {
+        instrument: InstrumentId::from(instrument),
+        quote,
+        timestamp: 1,
+    };
+    kuru2.state().funding.push(payment(KURU2, -0.5));
+    crystal.state().funding.push(payment(CRYSTAL, 0.25));
+    let mut venue = GuardedExecutionVenue::new(
+        two_venues(&kuru2, &crystal),
+        "Test",
+        ExecutionLimits::default(),
+    );
+
+    assert_eq!(
+        venue.poll_funding(),
+        vec![payment(KURU2, -0.5), payment(CRYSTAL, 0.25)]
+    );
+    assert!(venue.poll_funding().is_empty());
 }
 
 /// One venue refusing its batch does not keep the other's from going out,
@@ -513,36 +544,39 @@ fn hyperliquid_distinct_api_wallets_cannot_share_a_vault_balance() {
     assert!(!error.contains("nonce"), "{error}");
 }
 
-/// A Lighter API key is 40 bytes and has no Ethereum address. Beside another
-/// venue it starts, and two venues signing with one key are still refused.
+/// A Lighter API key, 32 bytes for ECDSA or 40 for Schnorr, is told apart by its
+/// account and index, not an Ethereum address. Beside another venue it starts,
+/// and two venues signing with one key are still refused.
 #[test]
 fn a_lighter_venue_runs_beside_another_but_not_on_the_same_api_key() {
     use serde_json::json;
-    // Names only this test reads.
-    unsafe {
-        std::env::set_var("MULTI_VENUE_LIGHTER_TEST_EVM", format!("0x{:064x}", 7));
-        std::env::set_var("MULTI_VENUE_LIGHTER_TEST_KEY_A", "07".repeat(40));
-        std::env::set_var("MULTI_VENUE_LIGHTER_TEST_KEY_B", "07".repeat(40));
-    }
-    let lighter = |coin: &str, market_index: i64, env: &str| {
-        json!({"type": "Lighter", "instrument": format!("LIGHTER.{coin}USDCP"), "tick_size": 0.1,
-               "market_index": market_index, "account_index": 7, "api_key_index": 5,
-               "private_key_env": format!("MULTI_VENUE_LIGHTER_TEST_{env}")})
-    };
-    let json = two_venue_config_json()
-        .replace("KURU2_PRIVATE_KEY", "MULTI_VENUE_LIGHTER_TEST_EVM")
-        .replace(CRYSTAL, "LIGHTER.BTCUSDCP")
-        .replace(r#""modify""#, r#""cancel_and_submit""#);
-    let mut config: serde_json::Value = serde_json::from_str(&json).unwrap();
-    config["venues"][1] = lighter("BTC", 1, "KEY_A");
-    refuse_shared_signers(&RuntimeConfig::from_json(&config.to_string()).unwrap()).unwrap();
+    for key_bytes in [32, 40] {
+        // Names only this test reads.
+        unsafe {
+            std::env::set_var("MULTI_VENUE_LIGHTER_TEST_EVM", format!("0x{:064x}", 7));
+            std::env::set_var("MULTI_VENUE_LIGHTER_TEST_KEY_A", "07".repeat(key_bytes));
+            std::env::set_var("MULTI_VENUE_LIGHTER_TEST_KEY_B", "07".repeat(key_bytes));
+        }
+        let lighter = |coin: &str, market_index: i64, env: &str| {
+            json!({"type": "Lighter", "instrument": format!("LIGHTER.{coin}USDCP"), "tick_size": 0.1,
+                   "market_index": market_index, "account_index": 7, "api_key_index": 5,
+                   "private_key_env": format!("MULTI_VENUE_LIGHTER_TEST_{env}")})
+        };
+        let json = two_venue_config_json()
+            .replace("KURU2_PRIVATE_KEY", "MULTI_VENUE_LIGHTER_TEST_EVM")
+            .replace(CRYSTAL, "LIGHTER.BTCUSDCP")
+            .replace(r#""modify""#, r#""cancel_and_submit""#);
+        let mut config: serde_json::Value = serde_json::from_str(&json).unwrap();
+        config["venues"][1] = lighter("BTC", 1, "KEY_A");
+        refuse_shared_signers(&RuntimeConfig::from_json(&config.to_string()).unwrap()).unwrap();
 
-    let json = config.to_string().replace(KURU2, "LIGHTER.ETHUSDCP");
-    let mut config: serde_json::Value = serde_json::from_str(&json).unwrap();
-    config["venues"][0] = lighter("ETH", 0, "KEY_B");
-    let config = RuntimeConfig::from_json(&config.to_string()).unwrap();
-    let error = refuse_shared_signers(&config).unwrap_err().to_string();
-    assert!(error.contains("sign with the same key"), "{error}");
+        let json = config.to_string().replace(KURU2, "LIGHTER.ETHUSDCP");
+        let mut config: serde_json::Value = serde_json::from_str(&json).unwrap();
+        config["venues"][0] = lighter("ETH", 0, "KEY_B");
+        let config = RuntimeConfig::from_json(&config.to_string()).unwrap();
+        let error = refuse_shared_signers(&config).unwrap_err().to_string();
+        assert!(error.contains("sign with the same key"), "{error}");
+    }
 }
 
 /// Two Bitget perpetuals of one strategy whose API keys trade `uids`, on a fake

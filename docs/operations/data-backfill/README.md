@@ -3,7 +3,7 @@
 - **A backfill writes the same segments a recorder would,** so replay,
   signal sampling, and simulation read it like live recording.
 - **Live-only venues without a historical backfill source** (ATLAS, Based,
-  Extended, HelloTrade, QFEX, Travix) cannot be backfilled directly. The 13
+  Bullet, Extended, Gum, HelloTrade, QFEX, Travix) cannot be backfilled directly. The 13
   Tardis-covered crypto venues (Binance, Bitget, Bybit, CDC, Coinbase, Gate,
   Hyperliquid, Kraken, KuCoin, Lighter, OKX, Polymarket, Upbit) cannot be
   backfilled directly into live colos (`fal`/`tok`), but can be backfilled into
@@ -90,6 +90,21 @@ markets to record, by native ID. There is no "all".
 `backfill.py` supervises staging, finalization, and promotion. Run its `plan`
 command to inspect paths before `run`.
 
+With `--remote`, `run` uploads only the segments it wrote and adds them to each
+day's remote manifest, the list of segments that downloads read:
+
+- **An overlap stops the run.** If the manifest already lists a segment covering
+  part of the same time range under another file name, nothing is promoted or
+  uploaded. For example, 10:30-11:30 is refused when 10:00-11:00 is listed.
+  `--overwrite` does not change this.
+- **If an upload fails partway, delete that run's staging directory,** then run
+  the same window again with `--overwrite`. The directory is the parent of
+  `staging_market_data_root` in the `plan` output. The writer refuses to replace
+  the finished files in it, and `--overwrite` applies only to promotion. A later
+  backfill of another window does not upload the missing segments.
+- **Upload to one market and day from one host at a time.** If two hosts write
+  the same manifest at the same moment, one host's segments can be left out.
+
 ## Venue Summary
 
 | Venue | Entry point | Range given by | Book seed for a bounded run | Repair procedures |
@@ -107,7 +122,7 @@ command to inspect paths before `run`.
 - **Other on-chain venues**, such as KURU2, backfill by running their recorder
   with `END_BLOCK` (or `END_CHECKPOINT` for Aftermath Perps).
 - **Live-only colos (`fal`/`tok`)** cannot be backfilled directly (and ATLAS,
-  Based, Extended, HelloTrade, QFEX, Travix have no external backfill source).
+  Based, Bullet, Extended, Gum, HelloTrade, QFEX, Travix have no external backfill source).
   For the 13 Tardis-covered crypto venues, backfill into `trds` (and for the 11
   venues with a known Tardis recording colo — all except Crypto.com and KuCoin —
   enable `fallback_colos=["trds"]` for replay gap filling). See
@@ -281,7 +296,7 @@ path and native ID. Numeric IDs come from the recorder configuration.
 | Aftermath | `afperps/funding/<clearing_house_id>` | Per-period change in the cumulative funding index, in USD per base unit. The price multiplier is one. Different long and short rates fail collection. |
 | Atlas | `atlas/perp/funding/<market_id>` | Completed session basis points divided by 10,000 |
 | Based | `based/perp/funding/<symbol>` | Settled rate |
-| Binance USD-M | `binance/usdm/funding/<symbol>` | Settled rate |
+| Binance USD-M | `binance/usdm/funding/<symbol>` | Settled rate. A stock perpetual pays a dividend as an extra settlement within about a second of the regular one, and replay applies both. A second settlement is accepted only if it is within 10 s of the first and has a different rate. Any other in the same hour fails collection. |
 | Bitget | `bitget/perp/funding/<symbol>` | USDT futures history |
 | Bybit linear | `bybit/linear/funding/<symbol>` | Linear funding history |
 | Crypto.com | `cdc/funding/<instrument_name>` | Hourly `funding_hist` valuation |
@@ -355,11 +370,16 @@ The check reads `/var/lib/monte-funding-sync/status.json` and exits nonzero
 if a run failed, a report is missing or two hours behind, today's coverage
 is incomplete, or a gap has remained unresolved for 24 hours. Registry,
 collection, snapshot upload and current coverage failures also fail the
-systemd job. Historical
-gaps appear in the journal at error priority after 24 hours and remain in
-the check until reconciliation clears them or the market is deregistered.
-Some venues have permanent history gaps. Inspect the reported days before
-retrying a backfill.
+systemd job. A gap appears in the journal at error priority once it has been
+open for 24 hours. It stops failing the check when the day is a week old,
+because some venues have permanent history gaps. A gap first found when its
+day is six or more days old therefore never fails the check.
+
+Each sync run logs how many days at least a week old are still withheld.
+That line is below error priority, so the `journalctl` command above hides
+it. The status file lists every withheld day until reconciliation clears it
+or the market is deregistered. Inspect the file after a collector outage of
+several days or a new registration, and before retrying a backfill.
 
 ### Coverage
 
@@ -368,10 +388,11 @@ days after the exchange stops serving them. When a rolling history starts
 partway through a UTC day, the initial day may be withheld.
 
 [QFEX history](https://docs.qfex.com/api-reference/rest/2026-10-29/market-data/funding-historic)
-can carry a previous rate forward through missing hours. The collector
-withholds a day if a nonzero hourly rate repeats from the preceding hour.
-This can reject legitimate repeated rates. A run of zero rates has no
-cash flow. The archive cannot distinguish all missing observations.
+can carry a previous rate forward through missing hours. It also rounds
+rates, so real ones often repeat. When a nonzero rate repeats, the collector
+requests that hour alone. QFEX then returns nothing if it has no rate for the
+hour, and the collector withholds the day. A run of zero rates has no cash
+flow, so missing hours within one are not detected.
 
 The collector withholds days with missing or overdue settlements. For Kalshi
 it uses the market asset class. Crypto settles every eight hours and other
@@ -379,6 +400,13 @@ known asset classes settle daily, with an hour of tolerance for US clock
 changes. The collector checks for overdue settlements at the same minute
 on the US Eastern clock, including when daylight saving starts or ends.
 Missing or unknown asset classes block publication for that market.
+
+For Binance the collector takes the published history as complete, whatever the
+intervals between settlements. Binance adds hourly settlements before a stock
+perpetual's dividend and occasionally skips a regular one. A finished day is
+archived once a later settlement is published. The current day is withheld only
+while a settlement is overdue, judged by the longest interval in the past day.
+A settlement Binance adds after a day is archived is not collected.
 
 For other venues the collector checks observed settlement intervals, allowing
 changes between one, two, four and eight hours. When the last interval

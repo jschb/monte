@@ -5,8 +5,9 @@ use super::*;
 use crate::recorder_websocket::RECONNECT_LIMIT_ENV;
 use crate::test_env::{
     Hangup, Pace, assert_gave_up, assert_idle_unhealthy, frames, reconnect_books, pinging_socket,
-    reconnecting_socket, replay_recent, run_until_done, scripted_socket, segment_definition,
-    segment_files, serve_json, silent_socket, whole_books, with_recorder_env,
+    reconnecting_socket, replay_recent, replayed_best_bid, run_until_done, scripted_socket,
+    segment_definition, segment_files, serve_json, silent_socket, whole_books, with_recorder_env,
+    write_recorded_instruments,
 };
 use std::sync::atomic::Ordering;
 
@@ -196,6 +197,50 @@ fn a_newly_listed_market_records_and_replays() {
                 )
                 .unwrap();
             assert_eq!(packets.len(), 1, "the one book");
+        },
+    );
+}
+
+/// Adding a market to the file subscribes it on the open connection. Binance
+/// answers the request before the market's first message.
+#[test]
+fn a_hot_added_market_records_on_the_open_connection() {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    let depth = json!({
+        "stream": "dogeusdt@depth20@100ms",
+        "data": {
+            "e": "depthUpdate", "E": now_ms, "T": now_ms, "s": "DOGEUSDT",
+            "U": 10, "u": 11, "pu": 9,
+            "b": [["0.2", "5"]], "a": [["0.2001", "6"]]
+        }
+    });
+    let messages = vec![json!({"result": null, "id": 1}), depth];
+    let usdm = runtime.block_on(scripted_socket(1, messages));
+    with_binance_vars(
+        &runtime,
+        "binance_hot_add",
+        &[("perp", "BTCUSDT")],
+        ("ws://unused", &usdm.url),
+        Some("perp"),
+        None,
+        &[("MARKET_DATA_CONFIG_REFRESH_SECONDS", Some("1"))],
+        |root| {
+            let (dir, connections) = (root.to_path_buf(), usdm.connections.clone());
+            runtime.spawn(async move {
+                while connections.load(Ordering::SeqCst) == 0 {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                let both = entries(&[("perp", "BTCUSDT"), ("perp", "DOGEUSDT")]);
+                write_recorded_instruments(&dir, &both);
+            });
+            crate::test_env::assert_recorder_stops(
+                &runtime,
+                run_from_env,
+                "Binance usdm websocket closed by the venue",
+            );
+            let events = root.join("market_data/binance/usdm/events");
+            assert_eq!(segment_files(&events.join("DOGEUSDT")).len(), 1);
         },
     );
 }
@@ -791,6 +836,53 @@ fn usdm_book_ticker_and_fast_depth_arbitrate_and_survive_fast_gap() {
             assert!(saw_bbo_price, "expected @bookTicker BBO 100.6 to reach replay");
             assert_eq!(book.best_bid(), Some(100.6));
             assert_eq!(book.size_at(Side::Buy, 99.0), 10.0);
+        },
+    );
+}
+
+/// `@bookTicker` often shows a fill before its trade arrives, so the trade must
+/// not come off the book again.
+#[test]
+fn a_trade_the_book_ticker_already_showed_leaves_the_book_alone() {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    with_binance(
+        &runtime,
+        "binance_ticker_before_trade",
+        &[("perp", "BTCUSDT")],
+        ("ws://unused", "ws://unused"),
+        Some("perp"),
+        |root| {
+            let config = runtime.block_on(Config::from_env()).unwrap();
+            let schema = Box::leak(Box::new(
+                Schema::parse_str(include_str!("../../schemas/binance_market_event.avsc")).unwrap(),
+            ));
+            let mut app = CategoryApp::from_config(config, schema)
+                .unwrap()
+                .pop()
+                .unwrap();
+            let received = now_timestamp_ns().unwrap();
+            let ms = received / 1_000_000;
+            for (delay_ms, stream, data) in [
+                (0, "depth20@100ms", json!({
+                    "e": "depthUpdate", "E": ms, "T": ms, "s": "BTCUSDT", "U": 10, "u": 11,
+                    "pu": 9, "b": [["100", "5"], ["99", "4"]], "a": [["101", "6"]]
+                })),
+                (10, "bookTicker", json!({
+                    "e": "bookTicker", "u": 12, "E": ms + 5, "T": ms + 5, "s": "BTCUSDT",
+                    "b": "100", "B": "3", "a": "101", "A": "6"
+                })),
+                (11, "trade", json!({
+                    "e": "trade", "E": ms + 5, "T": ms + 5, "s": "BTCUSDT", "t": 42,
+                    "p": "100", "q": "2", "m": true, "X": "MARKET"
+                })),
+            ] {
+                let message = json!({"stream": format!("btcusdt@{stream}"), "data": data});
+                app.handle_text(&message.to_string(), received + delay_ms * 1_000_000)
+                    .unwrap();
+            }
+            app.close_writers().unwrap();
+            let best_bid = replayed_best_bid(&root.join("market_data"), "BINANCE.BTCUSDTP");
+            assert_eq!(best_bid, (100.0, 3.0));
         },
     );
 }

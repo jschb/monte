@@ -95,7 +95,9 @@ sudo systemctl daemon-reload
 ## Restarting
 
 Changing `GOMAXPROCS` or `http` requires a **restart** (`systemctl reload` does
-not apply either). A restart drops every connection:
+not apply either), and so does picking up an upgraded library such as `libc6`
+([Automatic restarts](deployment.md#automatic-restarts)). A restart drops every
+connection:
 - **Recorders** reconnect automatically within seconds (dropped envelopes cause
   a sequence gap; see [gapped](../architecture/feed-validity.md#gapped)).
 - **Live strategies** execute graceful shutdown (cancelling open orders) and

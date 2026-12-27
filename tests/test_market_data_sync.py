@@ -5,6 +5,7 @@ import hashlib
 import io
 import json
 from pathlib import Path
+import sqlite3
 import subprocess
 from tempfile import TemporaryDirectory
 from typing import Callable
@@ -21,6 +22,7 @@ from monte.market_data.sync import (
     build_database_upload_plan,
     build_fetch_partition_plan,
     build_manifest_upload_plan,
+    execute_manifest_upload_plan,
     build_status_update_script,
     build_upload_plan,
     build_upload_candidate_query_script,
@@ -28,6 +30,7 @@ from monte.market_data.sync import (
     execute_upload_plan,
     execute_fetch_plan,
     main,
+    merge_manifest,
 )
 from tests.market_data_fixture import segment_entry, write_file, write_manifest
 
@@ -532,6 +535,28 @@ class MarketDataSyncTests(unittest.TestCase):
             leftover = [p.name for p in root.iterdir() if p.name.endswith(".tmp")]
             self.assertEqual(leftover, [])
 
+    def test_merged_manifests_compare_segments_of_one_stream(self) -> None:
+        def manifest(*rows: tuple[str, int, int]) -> dict[str, object]:
+            return {
+                "instrument_id": "KURU1.MONUSDC",
+                "generated_at": "now",
+                "segments": [
+                    {
+                        "path": f"kuru/{stream}/0xabc/2026/06/28/{start}_{end}.avro",
+                        "start_ns": start,
+                        "end_ns": end,
+                        "closed": True,
+                    }
+                    for stream, start, end in rows
+                ],
+            }
+
+        remote = manifest(("incremental", 0, 15), ("incremental", 15, 30), ("snapshot", 0, 30))
+        merged = merge_manifest(remote, manifest(("incremental", 0, 15), ("snapshot", 0, 30)))
+        self.assertEqual(merged["segment_count"], 3)
+        with self.assertRaisesRegex(ValueError, "incremental/0xabc/2026/06/28/15_30.avro"):
+            merge_manifest(remote, manifest(("incremental", 20, 40)))
+
     def test_database_upload_plan_uses_object_keys_and_skips_bad_local_files(self) -> None:
         with TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -830,6 +855,51 @@ class MarketDataSyncTests(unittest.TestCase):
             uploaded_script = Path(db_calls[1][-1]).read_text(encoding="utf-8")
             self.assertNotIn(plan.actions[1].object_key, uploaded_script)
 
+    def test_execute_database_upload_plan_leaves_a_segment_replaced_meanwhile_pending(self) -> None:
+        with (
+            TemporaryDirectory() as tmp,
+            contextlib.closing(sqlite3.connect(":memory:", check_same_thread=False)) as db,
+        ):
+            plan = self._database_upload_plan(Path(tmp), 2)
+            same, replaced = plan.actions
+            db.create_function("now", 0, lambda: "now")
+            db.execute(
+                "CREATE TABLE market_data_segments "
+                "(object_key, sha256, status, uploaded_at, updated_at)"
+            )
+            db.executemany(
+                "INSERT INTO market_data_segments (object_key, sha256) VALUES (?, ?)",
+                [(action.object_key, action.sha256) for action in plan.actions],
+            )
+
+            def copy(argv: list[str]) -> subprocess.CompletedProcess[str]:
+                if argv[3] == replaced.remote_path:
+                    # Ingestion registers the replacement while the old file is copied.
+                    db.execute(
+                        "UPDATE market_data_segments SET sha256 = 'new', status = 'upload_pending' "
+                        "WHERE object_key = ?",
+                        [replaced.object_key],
+                    )
+                return subprocess.CompletedProcess(argv, 0, "", "")
+
+            def psql(argv: list[str], *, env: dict[str, str]) -> subprocess.CompletedProcess[str]:
+                db.executescript(Path(argv[-1]).read_text(encoding="utf-8"))
+                return subprocess.CompletedProcess(argv, 0, "", "")
+
+            execute_database_upload_plan(
+                plan,
+                database_url="postgresql://user:pass@example.com/db",
+                runner=copy,
+                db_runner=psql,
+                concurrency=1,
+            )
+
+            rows = db.execute("SELECT object_key, status, uploaded_at FROM market_data_segments")
+            self.assertEqual(
+                sorted(rows),
+                [(same.object_key, "uploaded", "now"), (replaced.object_key, "upload_pending", None)],
+            )
+
     def test_database_upload_sql_helpers(self) -> None:
         query = build_upload_candidate_query_script(
             csv_path="/tmp/segments.csv",
@@ -839,7 +909,7 @@ class MarketDataSyncTests(unittest.TestCase):
             limit=10,
         )
         update = build_status_update_script(
-            object_keys=["fal/market-data/v1/a.avro", "fal/market-data/v1/o'b.avro"],
+            segments=[("fal/market-data/v1/a.avro", "aa"), ("fal/market-data/v1/o'b.avro", "bb")],
             status="uploaded",
             table_name="analytics.market_data_segments",
         )
@@ -852,7 +922,8 @@ class MarketDataSyncTests(unittest.TestCase):
         self.assertEqual(query.count("\n"), 1)
         self.assertIn("uploaded_at = now()", update)
         self.assertIn(
-            "object_key IN ('fal/market-data/v1/a.avro', 'fal/market-data/v1/o''b.avro')",
+            "(object_key, sha256) IN (VALUES ('fal/market-data/v1/a.avro', 'aa'), "
+            "('fal/market-data/v1/o''b.avro', 'bb'))",
             update,
         )
 
@@ -873,6 +944,29 @@ class MarketDataSyncTests(unittest.TestCase):
                 plan.actions[0].remote_path,
                 "hetzner:team-bucket/fal/catalog/v1/COINBASE/MONUSD/default/2026-06-20/manifest.json",
             )
+
+    def test_manifest_upload_copies_the_catalog_in_one_command(self) -> None:
+        with TemporaryDirectory() as tmp:
+            catalog = Path(tmp)
+            store = ObjectStore.for_colo("hetzner:team-bucket", "fal")
+            commands: list[list[str]] = []
+
+            def upload() -> None:
+                plan = build_manifest_upload_plan(catalog_root=catalog, store=store)
+                execute_manifest_upload_plan(plan, runner=commands.append)
+
+            upload()
+            self.assertEqual(commands, [])
+
+            for day in ("2026-06-20", "2026-06-21"):
+                write_manifest(catalog / "COINBASE/MONUSD/default" / day / "manifest.json", [])
+            upload()
+            (command,) = commands
+            self.assertEqual(command[:2], ["rclone", "copy"])
+            self.assertEqual(command[-2:], [tmp, "hetzner:team-bucket/fal/catalog/v1"])
+            # Only manifests, and only those whose contents differ.
+            self.assertIn("--checksum", command)
+            self.assertEqual(command[command.index("--include") + 1], "manifest.json")
 
     def test_fetch_partition_plan_uses_local_manifest_and_missing_segments(self) -> None:
         with TemporaryDirectory() as tmp:

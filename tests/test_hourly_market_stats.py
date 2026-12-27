@@ -22,6 +22,7 @@ from monte.market_stats.hourly_market_stats import (
     render_csv,
 )
 from monte.signal_sampling.historical_research import HistoricalResearchClient
+from tests.market_data_fixture import write_manifest
 
 ROOT = Path(__file__).resolve().parents[1]
 DAY = date(2026, 6, 21)
@@ -207,6 +208,55 @@ class HourlyMarketStatsTests(unittest.TestCase):
             with self.assertRaises(subprocess.CalledProcessError):
                 compute(root, fake, ["BYBIT.BTCUSDT", "KURU1.MONUSDC"])
 
+    def test_keep_going_skips_an_instrument_whose_fetch_failed(self) -> None:
+        def prefetch(_client, instruments, **_kwargs):
+            if "BYBIT.BTCUSDT" in instruments:
+                raise ValueError("downloaded checksum mismatch for 1783185300000000000.avro")
+
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            with mock.patch.object(HistoricalResearchClient, "prefetch", prefetch):
+                result = compute(
+                    root,
+                    write_fake_signal_sampling(root),
+                    ["BYBIT.BTCUSDT", "KURU1.MONUSDC"],
+                    fetch=True,
+                    keep_going=True,
+                )
+
+            self.assertEqual([row.instrument for row in result.rows], ["KURU1.MONUSDC"] * 24)
+            self.assertEqual(
+                [(f.instrument, f.hour) for f in result.failures], [("BYBIT.BTCUSDT", None)]
+            )
+            self.assertIn("1783185300000000000.avro", result.failures[0].error)
+
+    def test_fetch_needs_the_day_but_not_the_day_before(self) -> None:
+        def not_in_the_bucket(argv: list[str]) -> subprocess.CompletedProcess[str]:
+            raise subprocess.CalledProcessError(3, argv, stderr="directory not found")
+
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            fake = write_fake_signal_sampling(root)
+            fetch = {"fetch": True, "remote": "bucket:monte", "fetch_runner": not_in_the_bucket}
+            # BYBIT.BTCUSDT was first recorded on DAY.
+            write_manifest(
+                root / f"catalog/BYBIT/BTCUSDT/default/{DAY.isoformat()}/manifest.json", []
+            )
+
+            stderr = io.StringIO()
+            with contextlib.redirect_stderr(stderr):
+                self.assertEqual(len(compute(root, fake, ["BYBIT.BTCUSDT"], **fetch).rows), 24)
+            self.assertIn("no manifest for BYBIT/BTCUSDT/default/2026-06-20", stderr.getvalue())
+
+            write_manifest(root / "catalog/BYBIT/BTCUSDT/default/2026-06-20/manifest.json", [])
+            stderr = io.StringIO()
+            with contextlib.redirect_stderr(stderr):
+                self.assertEqual(len(compute(root, fake, ["BYBIT.BTCUSDT"], **fetch).rows), 24)
+            self.assertEqual(stderr.getvalue(), "")
+
+            with self.assertRaises(subprocess.CalledProcessError):
+                compute(root, fake, ["KURU1.MONUSDC"], **fetch)
+
     def test_fetch_prefetches_each_day_once_with_its_warmup(self) -> None:
         with TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -218,21 +268,24 @@ class HourlyMarketStatsTests(unittest.TestCase):
                     fetch=True,
                 )
 
-            prefetch.assert_called_once()
-            self.assertEqual(prefetch.call_args.args[0], ["KURU1.MONUSDC", "BYBIT.BTCUSDT"])
-            seed_window_ns = 900 * 1_000_000_000
+            warmup_start_ns = DAY_START_NS - WARMUP_NS - 900 * 1_000_000_000
+            day_end_ns = DAY_START_NS + 24 * HOUR_NS
             self.assertEqual(
-                prefetch.call_args.kwargs["start"], DAY_START_NS - WARMUP_NS - seed_window_ns
+                [
+                    (call.args[0], call.kwargs["start"], call.kwargs["end"])
+                    for call in prefetch.call_args_list
+                ],
+                [
+                    (["KURU1.MONUSDC"], warmup_start_ns, DAY_START_NS),
+                    (["KURU1.MONUSDC"], DAY_START_NS, day_end_ns),
+                    (["BYBIT.BTCUSDT"], warmup_start_ns, DAY_START_NS),
+                    (["BYBIT.BTCUSDT"], DAY_START_NS, day_end_ns),
+                ],
             )
-            self.assertEqual(prefetch.call_args.kwargs["end"], DAY_START_NS + 24 * HOUR_NS)
             # Only the segments the replays read, not the whole previous day.
-            self.assertEqual(
-                prefetch.call_args.kwargs["segment_window_start"],
-                DAY_START_NS - WARMUP_NS - seed_window_ns,
-            )
-            self.assertEqual(
-                prefetch.call_args.kwargs["segment_window_end"], DAY_START_NS + 24 * HOUR_NS
-            )
+            for call in prefetch.call_args_list:
+                self.assertEqual(call.kwargs["segment_window_start"], warmup_start_ns)
+                self.assertEqual(call.kwargs["segment_window_end"], day_end_ns)
 
     def test_main_writes_computed_rows_and_exits_nonzero_on_a_skip(self) -> None:
         with TemporaryDirectory() as tmp:

@@ -665,10 +665,15 @@ enum Seen {
     Handshake(Value),
     Write(Value),
     Subscribe(Value),
+    Pong,
 }
+
+/// The payload of the ping behind [`MockSockets::wait_until_read`].
+const READ_PROBE: &[u8] = b"read";
 
 enum ToClient {
     Text(Value),
+    Ping,
     Close,
 }
 
@@ -912,6 +917,15 @@ impl MockSockets {
         account.last().unwrap().send(ToClient::Text(frame)).unwrap();
     }
 
+    /// Wait until the venue has handled every frame pushed so far: it reads
+    /// the account socket in order, and answers a ping sent after them.
+    fn wait_until_read(&self) {
+        let account = self.account.lock().unwrap();
+        account.last().unwrap().send(ToClient::Ping).unwrap();
+        drop(account);
+        while !matches!(self.next(), Seen::Pong) {}
+    }
+
     fn push_fill(&self, fill: Value) {
         let params = self.stream.lock().unwrap().fill(fill);
         self.push(params);
@@ -965,6 +979,10 @@ async fn serve(
                 let text = match frame {
                     Some(Ok(Message::Text(text))) => text,
                     None | Some(Err(_)) | Some(Ok(Message::Close(_))) => return,
+                    Some(Ok(Message::Pong(payload))) if payload == READ_PROBE => {
+                        let _ = seen.send(Seen::Pong);
+                        continue;
+                    }
                     Some(Ok(_)) => continue,
                 };
                 let message: Value = serde_json::from_str(&text).unwrap();
@@ -984,6 +1002,9 @@ async fn serve(
                 Some(ToClient::Text(message)) => {
                     let _ = socket.send(Message::Text(message.to_string().into())).await;
                 }
+                Some(ToClient::Ping) => {
+                    let _ = socket.send(Message::Ping(READ_PROBE.into())).await;
+                }
                 Some(ToClient::Close) | None => {
                     let _ = socket.close(None).await;
                     return;
@@ -1002,7 +1023,8 @@ struct Call {
 
 /// A local stand-in for ATLAS's HTTP API: answers each JSON-RPC method with
 /// its scripted result (the last repeating); `/seq/tx` answers with its own
-/// script. Every request is handed to the test.
+/// script. A result's `delayMs` holds the answer back that long. Every
+/// request is handed to the test.
 struct MockApi {
     url: String,
     results: Arc<Mutex<HashMap<String, VecDeque<Value>>>>,
@@ -1063,6 +1085,9 @@ impl MockApi {
                     path: path.clone(),
                     body: body.clone(),
                 });
+                if let Some(ms) = scripted.as_ref().and_then(|r| r["delayMs"].as_u64()) {
+                    thread::sleep(Duration::from_millis(ms));
+                }
                 let reply = match scripted {
                     // A scripted `/seq/tx` answer is the whole response.
                     Some(reply) if key == "/seq/tx" => {
@@ -1318,6 +1343,9 @@ fn a_lost_answer_is_settled_from_the_record_not_resent() {
     sockets.push(sockets.stream.lock().unwrap().frame(
         json!({"type": "heartbeat", "watermark": "1", "logTime": 1, "scannedThrough": "100"}),
     ));
+    // The trading socket closes below. Without this the venue could see that
+    // first and resubscribe from the start.
+    sockets.wait_until_read();
     venue.submit(ioc("o1", Side::Buy, 70_300.0, 0.5)).unwrap();
     let write = sockets.expect_write();
     let order = placed(&write);
@@ -1400,6 +1428,103 @@ fn a_lost_placement_never_recorded_is_refused_not_resent() {
     );
 }
 
+/// Giving up on a lost placement takes the whole settlement time, so the
+/// position gets its own: the first read here trails a fill.
+#[test]
+fn a_lost_placement_leaves_time_to_confirm_the_position() {
+    let sockets = MockSockets::start();
+    let api = MockApi::start();
+    let mut venue = spawn(live_config(&sockets, &api)).unwrap();
+    sockets.expect_handshake();
+    api.expect("atlas.getPositions");
+    venue.submit(gtc("q1", Side::Buy, 70_000.0, 0.5)).unwrap();
+    let write = sockets.expect_write();
+    let order = placed(&write);
+    sockets.answer(&write, ack(&order.client_order_id, "0.5", "0", "0.5", 9));
+    wait_for_events(&mut venue, |events| !events.is_empty());
+    venue.submit(ioc("o1", Side::Buy, 70_300.0, 0.5)).unwrap();
+    sockets.expect_write();
+    api.results(
+        "atlas.getPositions",
+        vec![
+            json!([]),
+            json!([{"marketId": MARKET_ID, "size": "0.5"}]),
+        ],
+    );
+    sockets.close_trading();
+    sockets.expect_subscribe();
+    sockets.restart_stream();
+    sockets.push_fill(fill("t1", &order.client_order_id, "buy", "0.5"));
+    let events = wait_for_events(&mut venue, |events| events.len() >= 2);
+    assert!(matches!(
+        events.as_slice(),
+        [
+            OrderEvent::Filled { .. },
+            OrderEvent::Rejected {
+                reason: RejectReason::NotSent(_),
+                ..
+            }
+        ]
+    ));
+    for _ in 0..2 {
+        api.expect("atlas.getPositions");
+    }
+    let health = venue.check_health();
+    assert!(health.is_ok(), "{health:?}");
+}
+
+/// Slow cancel resends can outlast both the settlement time and a nonce's
+/// life. The account socket is not read meanwhile, so the first position
+/// read can show a fill whose replayed report is not applied yet.
+#[test]
+fn a_slow_cancel_resend_leaves_time_to_confirm_the_position() {
+    let sockets = MockSockets::start();
+    let api = MockApi::start();
+    let mut venue = spawn(live_config(&sockets, &api)).unwrap();
+    sockets.expect_handshake();
+    let mut ids = Vec::new();
+    for (i, id) in ["q1", "q2"].into_iter().enumerate() {
+        venue.submit(gtc(id, Side::Buy, 70_000.0, 0.5)).unwrap();
+        let write = sockets.expect_write();
+        let order = placed(&write);
+        sockets.answer(
+            &write,
+            ack(&order.client_order_id, "0.5", "0", "0.5", 9 + i as u64),
+        );
+        wait_for_events(&mut venue, |events| !events.is_empty());
+        ids.push(order.client_order_id);
+    }
+    venue.cancel(cancel("q2")).unwrap();
+    sockets.expect_write();
+    // Longer than settle (500 ms) + NONCE_ADMISSION (300 ms).
+    api.result(
+        "/seq/tx",
+        json!({"jsonrpc": "2.0", "delayMs": 900, "error": {"code": 20, "message": "nonce"}}),
+    );
+    // The account shows the fill; its replayed report is not yet applied.
+    api.result(
+        "atlas.getPositions",
+        json!([{"marketId": MARKET_ID, "size": "0.5"}]),
+    );
+    while api.calls.try_recv().is_ok() {}
+    sockets.close_trading();
+    sockets.expect_subscribe();
+    sockets.restart_stream();
+    sockets.push_fill(fill("t1", &ids[0], "buy", "0.5"));
+    api.expect("/seq/tx");
+    let events = wait_for_events(&mut venue, |events| {
+        events
+            .iter()
+            .any(|event| matches!(event, OrderEvent::Filled { .. }))
+    });
+    assert!(!events.is_empty());
+    for _ in 0..2 {
+        api.expect("atlas.getPositions");
+    }
+    let health = venue.check_health();
+    assert!(health.is_ok(), "{health:?}");
+}
+
 /// After a reconnect, a position the fills do not explain is fatal.
 #[test]
 fn a_position_the_fills_do_not_explain_is_fatal() {
@@ -1414,6 +1539,104 @@ fn a_position_the_fills_do_not_explain_is_fatal() {
     sockets.close_trading();
     let error = wait_unhealthy(&mut venue);
     assert!(error.contains("but the fills add up to 0"), "{error}");
+}
+
+/// A nonce makes the older ones stale, so a resting order's cancel waits for
+/// an older cancel whose placement has yet to be found.
+#[test]
+fn a_lost_cancel_is_not_resent_before_an_older_one() {
+    let sockets = MockSockets::start();
+    let api = MockApi::start();
+    let mut venue = spawn(live_config(&sockets, &api)).unwrap();
+    sockets.expect_handshake();
+    venue.submit(gtc("ask", Side::Sell, 70_600.0, 0.5)).unwrap();
+    let write = sockets.expect_write();
+    let ask = placed(&write);
+    sockets.answer(&write, ack(&ask.client_order_id, "0.5", "0", "0.5", 9));
+    wait_for_events(&mut venue, |events| !events.is_empty());
+
+    venue.submit(gtc("bid", Side::Buy, 70_000.0, 0.5)).unwrap();
+    let bid = placed(&sockets.expect_write());
+    for id in ["bid", "ask"] {
+        venue.cancel(cancel(id)).unwrap();
+        sockets.expect_write();
+    }
+    api.result(
+        "atlas.getOrderByClOrdId",
+        json!({"orderId": "perp:1:10", "seq": 10, "clOrdId": bid.client_order_id,
+               "marketId": MARKET_ID, "status": "open", "size": "0.5",
+               "filledSize": "0", "remainingSize": "0.5", "txId": "0xabc"}),
+    );
+    sockets.close_trading();
+    sockets.expect_subscribe();
+    sockets.restart_stream();
+    for order in [&bid, &ask] {
+        let resent = api.expect("/seq/tx");
+        assert_eq!(cancel_target(&resent.body), order.client_order_id);
+    }
+}
+
+/// A lost placement takes 75 s to give up on, and the venue takes a cancel's
+/// nonce for 60 s, so the cancels of resting orders are resent first.
+#[test]
+fn resting_orders_are_cancelled_before_a_lost_placement_is_looked_up() {
+    let sockets = MockSockets::start();
+    let api = MockApi::start();
+    let mut venue = spawn(live_config(&sockets, &api)).unwrap();
+    sockets.expect_handshake();
+    let quotes = [
+        ("bid", Side::Buy, 70_000.0, 9),
+        ("ask", Side::Sell, 70_600.0, 10),
+    ];
+    let client_order_ids = quotes.map(|(id, side, price, seq)| {
+        venue.submit(gtc(id, side, price, 0.5)).unwrap();
+        let write = sockets.expect_write();
+        let order = placed(&write);
+        sockets.answer(&write, ack(&order.client_order_id, "0.5", "0", "0.5", seq));
+        order.client_order_id
+    });
+    wait_for_events(&mut venue, |events| events.len() >= 2);
+
+    // A reprice of both sides is lost with the connection.
+    venue.cancel(cancel("bid")).unwrap();
+    venue.submit(gtc("bid2", Side::Buy, 70_100.0, 0.5)).unwrap();
+    venue.cancel(cancel("ask")).unwrap();
+    for _ in 0..3 {
+        sockets.expect_write();
+    }
+    sockets.close_trading();
+    sockets.expect_subscribe();
+    sockets.restart_stream();
+    for client_order_id in &client_order_ids {
+        let resent = api.expect("/seq/tx");
+        assert_eq!(cancel_target(&resent.body), *client_order_id);
+        let report = json!({"orderId": "perp:1:9", "clOrdId": client_order_id,
+                            "status": "cancelled", "filledSize": "0", "remainingSize": "0"});
+        let params = sockets.stream.lock().unwrap().order(report);
+        sockets.push(params);
+    }
+    let events = wait_for_events(&mut venue, |events| events.len() >= 3);
+    let ended: Vec<_> = events
+        .iter()
+        .map(|event| match event {
+            OrderEvent::CancelAccepted {
+                internal_order_id, ..
+            } => ("cancelled", internal_order_id.as_str()),
+            OrderEvent::Rejected {
+                internal_order_id, ..
+            } => ("rejected", internal_order_id.as_str()),
+            other => panic!("{other:?}"),
+        })
+        .collect();
+    assert_eq!(
+        ended,
+        [
+            ("cancelled", "bid"),
+            ("cancelled", "ask"),
+            ("rejected", "bid2")
+        ]
+    );
+    assert!(venue.check_health().is_ok());
 }
 
 /// Dropping the venue with an order resting cancels it by client order ID

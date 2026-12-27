@@ -29,6 +29,7 @@ pub(crate) use replies::RestCallResult;
 
 use super::Category;
 use super::units::OrderUnits;
+use crate::binance_compat::held::HeldModify;
 use crate::recovery::live::LiveOrder;
 use crate::worker::{Stamp, VenueEvent};
 use monte_core::{InstrumentId, InternalOrderId, OrderType, Side, TimeInForce, Timestamp};
@@ -88,6 +89,8 @@ pub(crate) struct BasedOrders {
     pub(crate) seen_trades: HashSet<u64>,
     /// Highest trade ID seen in this session, for `fromId` pagination on recovery.
     pub(crate) last_trade_id: Option<u64>,
+    /// Applied modifies whose missed trades recovery has yet to split.
+    held_modifies: Vec<HeldModify>,
     /// Set on `userStreamGap` so recovery queries from `session_start_ms`
     /// (`fromId = None`) instead of skipping trades dropped before a newer
     /// trade arrived during the gap.
@@ -126,6 +129,7 @@ impl BasedOrders {
             by_oid: HashMap::new(),
             seen_trades: HashSet::new(),
             last_trade_id: None,
+            held_modifies: Vec::new(),
             trade_watermark_dirty: false,
             expected_position_steps: 0,
             spot_starting_base_balance: 0.0,
@@ -173,6 +177,11 @@ impl BasedOrders {
 
     pub(crate) fn last_trade_id(&self) -> Option<u64> {
         if self.trade_watermark_dirty {
+            return None;
+        }
+        // A held modify needs every missed trade, including any older than
+        // the newest one seen.
+        if !self.held_modifies.is_empty() {
             return None;
         }
         Order::replay_watermark(&self.orders, self.last_trade_id)
@@ -801,6 +810,13 @@ fn replace_local_reject(
         }),
         local_reject(now_ns, child_id, reason),
     ]
+}
+
+/// Whether a refused cancel says the venue no longer has the order. `-2011`
+/// covers every refused cancel, so only its "Unknown order" message counts:
+/// after any other, such as "Market is closed.", the order may still rest.
+pub(crate) fn cancel_found_no_order(code: i64, msg: &str) -> bool {
+    code == -2013 || (code == -2011 && msg.to_ascii_lowercase().contains("unknown order"))
 }
 
 /// Map Based API error codes (`docs.based.trade/errors`) to specific `RejectReason`s.

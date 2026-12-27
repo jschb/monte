@@ -23,47 +23,69 @@ The [changelog](../changelog.md) summarizes what changed for monte users each da
    CI, refactors, and copy edits unless they affect users. Leave out unmerged
    work and details of individual production strategies.
 
+   Decide by a change's effect, not its type. Read `refactor` PRs too: include
+   one that changes what users write or see, such as a renamed setting or a
+   refused config. Always include a breaking change, which has a `!` in its
+   title, as in `refactor(simulator)!: …`, or a `BREAKING CHANGE` note, and say
+   how to migrate.
+
 ## Organize each day
 
 Use one `## YYYY-MM-DD` heading per day, newest first. Separate days with
 `---`. Use only these `###` headings, in this order, and omit empty sections.
+Apart from **Narrow fixes**, they match the topics in the
+[release notes](../operations/deployment.md#releases).
 
 | Heading | What belongs here |
 | --- | --- |
-| Venues & Order Entry | New trading venues, supported products, order handling, risk checks, and reconciliation |
-| Market Data & Signals | Data-only sources, recorders, feeds, Signals, and signal sampling |
-| Replay & Simulation | Historical replay, strategy simulation, fill models, and simulated latency |
-| Runtime & Tools | Strategy configuration, live operations, dashboards, CLI tools, and deployment |
+| Strategy & Runtime | Strategy configuration, actors, risk checks, and live trading behavior shared by all venues |
+| Signals | Signals, the signal graph, signal sampling, and model fitting |
+| Simulator | Historical replay, strategy simulation, fill models, and simulated latency |
+| Venues | Trading venues and data-only sources: supported products, order handling, reconciliation, recorders, and feeds |
+| Tools | LiveViewer, dashboards, CLI tools, and deployment |
 | Narrow fixes | Fixes limited to specific configurations, uncommon conditions, or minor display and diagnostic issues |
 
+Under each topic, group bullets by type of change with these `####`
+subheadings, in this order. Omit empty ones. **Narrow fixes** has no
+subheadings.
+
+| Subheading | What belongs here |
+| --- | --- |
+| Features | New capabilities and intended behavior changes, usually `feat` PRs |
+| Bug Fixes | Corrections to existing behavior, usually `fix` PRs |
+| Performance Improvements | Changes that make something faster or use less memory, usually `perf` PRs |
+
+Start from the type in the PR title. Put a `refactor` that affects users under
+**Features**. If a bullet covers several types, use
+the one that matters most to users.
+
 Place each change where users would look for it. For example, put a new
-trading venue with both market data and order entry under **Venues & Order
-Entry**. Put a recorder fix that affects all feeds under **Market Data & Signals**. Group
+trading venue under **Venues**, along with a recorder fix that affects all
+feeds. Put a Quoter change that applies to every venue under **Strategy &
+Runtime**. Group
 related changes on the same day and split unrelated changes into separate
 bullets. Put each performance improvement in the section for the feature it
 affects.
 
-Within each section, order bullets by descending importance to users.
+Within each subheading, order bullets by descending importance to users.
 Weigh the consequences of missing a change and how many users it affects.
 Lead with required migrations, changes to trading behavior, critical fixes,
 or major new capabilities. Keep required migrations and fixes with serious
-trading or data integrity consequences in their feature sections.
+trading or data integrity consequences under their topic.
 
 Collect the day’s remaining narrow fixes under **Narrow fixes** at the end
 of the day. Name the affected feature or venue in each bullet. If a change
-also adds a major capability, describe it separately in its feature section.
+also adds a major capability, describe it separately under its topic.
 
-Keep `(perf)` bullets last and rank them separately by the size and reach
-of the improvement.
+Rank performance improvements by the size and reach of the improvement.
 
 ## Write and verify
 
 - Give each bullet a **bold subject** and explain the effect in one or
   two sentences. State any action users need to take. Use the
   [glossary](../glossary.md) and put identifiers and flags in backticks.
-- For performance improvements, put `(perf)` before the bold subject, as in
-  `- (perf) **Replay** …`. State what gets faster,
-  uses less memory, or has lower latency. Include numbers only when supported
+- For performance improvements, state what gets faster, uses less memory, or
+  has lower latency. Include numbers only when supported
   by measurements.
 - Link to relevant docs using paths relative to `docs/changelog.md`. End
   each bullet with the supporting pull request links in parentheses, separated

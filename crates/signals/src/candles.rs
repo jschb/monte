@@ -59,6 +59,8 @@ impl SignalGraph {
         instrument: &InstrumentId,
         candle: &Candle,
     ) -> Vec<SignalNotification> {
+        #[cfg(feature = "profiling")]
+        self.profile.begin_candle();
         self.process_subscriber_callbacks(
             |graph| &graph.candle_subscribers,
             |signal, ctx| {

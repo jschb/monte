@@ -2,7 +2,7 @@
 pragma solidity ^0.8.24;
 
 import {MonteClmmExecutor, IUniswapV3Pool, IPoolManager} from "../MonteClmmExecutor.sol";
-import {checkedAmount} from "./TestBase.sol";
+import {checkedAmount, MIN_SQRT_PRICE, MAX_SQRT_PRICE} from "./TestBase.sol";
 
 contract MockERC20 {
     string public symbol;
@@ -190,9 +190,15 @@ contract MockV3Pool is IUniswapV3Pool {
         address recipient,
         bool zeroForOne,
         int256 amountSpecified,
-        uint160,
+        uint160 sqrtPriceLimitX96,
         bytes calldata data
     ) external override returns (int256 amount0, int256 amount1) {
+        require(
+            zeroForOne
+                ? sqrtPriceLimitX96 < sqrtPriceX96 && sqrtPriceLimitX96 > MIN_SQRT_PRICE
+                : sqrtPriceLimitX96 > sqrtPriceX96 && sqrtPriceLimitX96 < MAX_SQRT_PRICE,
+            "SPL"
+        );
         if (useCustomSwap) {
             amount0 = customPoolDelta0;
             amount1 = customPoolDelta1;
@@ -324,6 +330,9 @@ contract MockV3Pool is IUniswapV3Pool {
 /// Uniswap v4 PoolManager mock matching StateLibrary.POOLS_SLOT == 6, Slot0 packing,
 /// single-entry unlock lock, int256 flash-accounting deltas, and native MON handling.
 contract MockV4PoolManager is IPoolManager {
+    error PriceLimitOutOfBounds(uint160 sqrtPriceLimitX96);
+    error PriceLimitAlreadyExceeded(uint160 sqrtPriceCurrentX96, uint160 sqrtPriceLimitX96);
+
     uint256 public constant POOLS_SLOT = 6;
 
     bool public unlocked;
@@ -503,6 +512,13 @@ contract MockV4PoolManager is IPoolManager {
         uint160 newSqrt;
         int24 newTick;
         (uint160 curSqrt, int24 curTick, uint24 pf, uint24 lf) = _readSlot0(poolHash);
+        uint160 limit = params.sqrtPriceLimitX96;
+        if (params.zeroForOne ? limit >= curSqrt : limit <= curSqrt) {
+            revert PriceLimitAlreadyExceeded(curSqrt, limit);
+        }
+        if (params.zeroForOne ? limit <= MIN_SQRT_PRICE : limit >= MAX_SQRT_PRICE) {
+            revert PriceLimitOutOfBounds(limit);
+        }
         if (overrideNextSwap) {
             overrideNextSwap = false;
             d0 = overrideSwapD0;

@@ -100,6 +100,8 @@ impl Default for ValidationRegistry {
             "WeightedEMA",
             "VolumeClockedEMA",
             "BollingerBand",
+            "EWCovariance",
+            "RollingRank",
             "Expression",
             "Accumulator",
             "Aggregate",
@@ -107,6 +109,7 @@ impl Default for ValidationRegistry {
             "PreviousPacket",
             "BookField",
             "CandleField",
+            "BookActivityImpulse",
             "PassiveOFIImpulse",
             "BlockchainAttr",
             "ExternalScalar",
@@ -936,6 +939,13 @@ pub(crate) fn validate_feed_settings(
                 "must be a non-negative number of basis points, or 0 to keep every level",
             ));
         }
+        if let Some(seconds) = settings.max_feed_silence_seconds {
+            validate_silence_limit(
+                format!("{owner}.max_feed_silence_seconds"),
+                seconds,
+                errors,
+            );
+        }
         if let Some(channel) = &settings.archive_channel {
             let valid = !channel.is_empty()
                 && !channel.starts_with('_')
@@ -983,12 +993,16 @@ pub(crate) fn validate_max_feed_silence(
                 "names an instrument with no feed",
             ));
         }
-        if !(seconds.is_finite() && *seconds > 0.0 && *seconds <= MAX_FEED_SILENCE_SECONDS) {
-            errors.push(ValidationError::new(
-                owner,
-                format!("must be a positive number of seconds, at most {MAX_FEED_SILENCE_SECONDS}"),
-            ));
-        }
+        validate_silence_limit(owner, *seconds, errors);
+    }
+}
+
+fn validate_silence_limit(owner: String, seconds: f64, errors: &mut Vec<ValidationError>) {
+    if !(seconds.is_finite() && seconds > 0.0 && seconds <= MAX_FEED_SILENCE_SECONDS) {
+        errors.push(ValidationError::new(
+            owner,
+            format!("must be a positive number of seconds, at most {MAX_FEED_SILENCE_SECONDS}"),
+        ));
     }
 }
 
@@ -1475,7 +1489,7 @@ pub(crate) fn validate_output_format(
     errors: &mut Vec<ValidationError>,
 ) {
     match output_format {
-        Some("hdf5" | "csv") | None => {}
+        Some("hdf5" | "csv" | "npy") | None => {}
         Some(output_format) => errors.push(ValidationError::new(
             "output_format",
             format!("unknown output format {output_format}"),

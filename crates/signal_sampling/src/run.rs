@@ -1,7 +1,7 @@
 #[cfg(feature = "profiling")]
 use crate::profile::profiling_enabled_from_env;
 use crate::{
-    process::{SampleTableCsvHandler, SignalSamplingProcess, sampling_event_loop_clock_config},
+    process::{SampleSink, SampleTableHandler, SignalSamplingProcess, sampling_event_loop_clock_config},
     util::{
         feed_instruments_from_config, feed_sources_from_settings, init_ns_from_config,
         required_timestamp_ns,
@@ -17,7 +17,7 @@ use monte_signals::SignalRegistry;
 use anyhow::{Result, bail};
 #[cfg(feature = "profiling")]
 use std::time::Instant;
-use std::{io::Write, path::PathBuf};
+use std::path::PathBuf;
 
 #[path = "shared.rs"]
 pub(crate) mod shared;
@@ -42,11 +42,6 @@ impl HistoricalSignalSamplingRun {
         market_data_root: Option<PathBuf>,
         registry: &SignalRegistry,
     ) -> Result<Self> {
-        let output_format = config.output_format.as_deref().unwrap_or("csv");
-        if output_format != "csv" {
-            bail!("signal sampling currently supports csv output, got {output_format}");
-        }
-
         let start_ns = required_timestamp_ns(config.start_ts.as_ref(), "start_ts")?;
         let end_ns = required_timestamp_ns(config.end_ts.as_ref(), "end_ts")?;
         let init_ns = init_ns_from_config(&config, start_ns)?;
@@ -65,6 +60,7 @@ impl HistoricalSignalSamplingRun {
         // A sampling spec carries feed_settings like a strategy does, so a sample
         // runs with the same book depth and feed policies as simulation and live.
         market_data.apply_feed_settings(&config.feed_settings);
+        market_data.check_book_reach()?;
         #[cfg(feature = "profiling")]
         let market_data = {
             let mut market_data = market_data;
@@ -106,10 +102,10 @@ impl HistoricalSignalSamplingRun {
     fn run_sampling_chunked(
         &mut self,
         chunk_ns: Timestamp,
-        writer: Option<&mut dyn Write>,
+        writer: Option<&mut dyn SampleSink>,
     ) -> Result<()> {
         let mut packets = self.replay.load_continuous_packet_stream(chunk_ns)?;
-        let mut handler = SampleTableCsvHandler {
+        let mut handler = SampleTableHandler {
             market_data: &mut self.market_data,
             signal_sampling: &mut self.signal_sampling,
             writer,
@@ -137,10 +133,10 @@ impl HistoricalSignalSamplingRun {
         Ok(())
     }
 
-    pub(crate) fn write_csv<W: Write>(&mut self, writer: &mut W) -> Result<()> {
-        self.run_sampling_chunked(CONTINUOUS_REPLAY_WINDOW_NS, Some(writer))?;
+    pub(crate) fn write_samples(&mut self, writer: &mut dyn SampleSink) -> Result<()> {
+        self.run_sampling_chunked(CONTINUOUS_REPLAY_WINDOW_NS, Some(&mut *writer))?;
         // End-of-run finalization leaves unfulfilled event lookaheads blank.
-        self.signal_sampling.write_ready_csv(writer, true)?;
+        self.signal_sampling.write_ready(writer, true)?;
         Ok(())
     }
 

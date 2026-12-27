@@ -237,7 +237,8 @@ commit messages. Use these terms; do not introduce synonyms.
   model that produces it is also a valuation. Use the word for nothing else.
   - Replaces: fair value signal (as a name for the signal itself).
 - **PnL mark signal**: the signal used to mark positions for PnL: a strategy's
-  `pnl_mark_signal`.
+  `pnl_mark_signal`, or by default each traded instrument's `Microprice` with
+  `exclude_own_orders`. Markouts are marked to it too.
   - Replaces: `pnl_valuation` and `pnl_valuation_resume_delay_seconds`, still
     read from older strategy files.
 - **Clock**: time-driven callbacks and signals (`TimeClock`, `ClockSampler`).
@@ -262,7 +263,8 @@ Name each activity by what it does, and qualify it with **replay** or
 - **Signal sampling**: replay through the Engine and signal graph, delivering
   callbacks to the signals; whenever a sampler fires, write a **sample**: one
   row with one column per output signal, plus lookahead columns. Its output is a
-  **sample table** (`samples.csv`). Signal sampling tests, market stats, and
+  **sample table** (`samples.csv`, or a `samples/` directory of NumPy
+  arrays with `npy` output). Signal sampling tests, market stats, and
   model fitting are all built on it.
   - In code: the `signal_sampling` binary, `SignalSamplingSpec`, and
     `SignalSampling.run(spec)`.
@@ -280,11 +282,21 @@ Name each activity by what it does, and qualify it with **replay** or
   - In code: the `strategy_simulation` binary.
   - Replaces: backtest, historical strategy replay,
     `strategy_simulation_replay`.
+- **Latency model** (`LatencyModel`): how long a simulated instrument's requests
+  and responses take, and so which clock its exchange simulator matches on.
+  `ConstantReceive`, `ConstantVenue` or `RecordedVenue`; see
+  [Latency Parameters](concepts/execution-and-simulator-semantics.md#latency-parameters).
+- **Level queue model** (`LevelQueueModel`): on a venue that shows only the
+  total quantity at each price, how the exchange simulator splits canceled
+  quantity between ahead of and behind a simulated order. `PowerQueue` or
+  `RiskAverseQueue`; see
+  [Cancels](concepts/simulator-fill-model/level-venues.md#cancels).
 - **Receive time** and **venue time**: when the recorder received an update,
   and the venue's own time for the event, when its matching engine handled
   it or, for some venues' books, published it. Replay and live trading run
   on receive time. An exchange simulator can match on venue time
-  (`clock: "venue"`) when replay supplies venue timestamps. See
+  (the `ConstantVenue` and `RecordedVenue` latency models) when replay
+  supplies venue timestamps. See
   [Venue Time](concepts/execution-and-simulator-semantics.md#venue-time).
   - In code: `MarketUpdateHeader::venue_timestamp_ns`, read from an
     archived row's `timestampNs`.
@@ -420,14 +432,14 @@ telemetry, and accepting control commands, but not trading.
     receipt polling keep the name.
 - **Fill**: an execution of one of our orders. **Trade**: a market trade print,
   ours or anyone's.
-- **Markout**: a fill marked to its instrument's markout mark a fixed time
+- **Markout**: a fill marked to its instrument's PnL mark signal a fixed time
   (the horizon) after it, in the quote currency: `signed quantity × (mark − fill
   price)`, positive when the market moved our way. The 0s horizon marks it to
-  the mark in effect when the fill is applied. **Markout mark**: the
-  instrument's `Microprice` with `exclude_own_orders`, not its PnL mark signal
-  or a midpoint (a midpoint misreads a fill on the thin side of an imbalanced
-  book as a loss before the market moves, and including own orders lets our own
-  resting orders distort the mark).
+  the mark in effect when the fill is applied. Markouts on different marks are
+  not comparable. The default mark, the instrument's own `Microprice` with
+  `exclude_own_orders`, avoids two distortions: a midpoint misreads a fill on
+  the thin side of an imbalanced book as a loss before the market moves, and
+  including own orders lets our own resting orders move the mark.
 - **Quote**: the quote currency only (`quote_pnl`, `fee_quote`). Resting orders
   are orders.
 - **Wallet**: the on-chain account a strategy trades from. **Private key**: the

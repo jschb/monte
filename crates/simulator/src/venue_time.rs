@@ -169,6 +169,8 @@ mod tests {
         for instrument in [
             "HELLOTRADE.BTCUSDCP",
             "ASTER.BTCUSDTP",
+            "BULLET.BTCUSDCP",
+            "GUM.BTCUSDCP",
             "AFPERPS.BTCUSDCP",
             "KURU1.MONUSDC",
             "KURU2.MONUSDC",

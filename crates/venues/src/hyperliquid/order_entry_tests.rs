@@ -2288,6 +2288,30 @@ fn an_ioc_that_matches_nothing_expires_rather_than_rejects() {
 }
 
 #[test]
+fn a_partly_filled_ioc_reported_as_filled_expires() {
+    let mut orders = orders();
+    let post = ioc(&mut orders, "o1");
+    let partial = fills(vec![fill_json(77, 1, "B", "0.0006", true)]);
+    assert!(events(&mut orders, partial).is_empty());
+    let ended = events(
+        &mut orders,
+        update(cloid(1), 77, "filled", "0.001", "0.0004"),
+    );
+    assert!(matches!(
+        ended.as_slice(),
+        [
+            OrderEvent::Accepted { .. },
+            OrderEvent::Filled { quantity, .. },
+            OrderEvent::Expired { .. },
+        ] if *quantity == 0.0006
+    ));
+    let status = json!([{"filled": {"totalSz": "0.0006", "avgPx": "60000.0", "oid": 77}}]);
+    assert!(events(&mut orders, reply(&post, status)).is_empty());
+    assert!(!orders.has_open_orders());
+    assert_eq!(orders.position(), 60);
+}
+
+#[test]
 fn an_error_for_the_whole_batch_rejects_every_order_in_it() {
     let mut orders = orders();
     for id in ["o1", "o2"] {
@@ -2636,6 +2660,7 @@ fn what_the_order_state_cannot_explain_is_fatal() {
         fatal(update(cloid(1), 77, "liquidatedCanceled", "0.003", "0.003")).contains("liquidation")
     );
     assert!(fatal(update(cloid(1), 77, "canceled", "0.002", "0.002")).contains("size"));
+    assert!(fatal(update(cloid(1), 77, "filled", "0.003", "0.001")).contains("remaining size"));
     assert!(fatal(update(cloid(1), 78, "open", "0.003", "0.003")).contains("after 77"));
     // Another run's orders and other coins are not ours to account for.
     let mut orders = orders();
@@ -3269,9 +3294,28 @@ fn spawn(
         RecoveryLimits {
             reconnect: Duration::from_secs(2),
             settle,
-            poll: Duration::from_millis(10),
+            // Also the timeout of each recovery request, so leave the mock
+            // time to answer on a busy machine.
+            poll: Duration::from_millis(100),
         },
     )
+}
+
+// Recovery also uses the poll interval as the timeout for each REST request.
+// Give the mock time to deliver its one nonempty snapshot and each cancel
+// before the next sweep, even when other tests are running.
+fn spawn_for_sweep_test(socket: &MockSocket, api: &MockApi) -> crate::worker::WorkerVenue {
+    let config = live_config(socket, api);
+    let signer = HyperliquidSigner::new(KEY, config.mainnet).unwrap();
+    spawn_live_venue_with(
+        config,
+        signer,
+        RecoveryLimits {
+            poll: Duration::from_millis(200),
+            ..TEST_RECOVERY_LIMITS
+        },
+    )
+    .unwrap()
 }
 
 fn wait_unhealthy(venue: &mut impl ExecutionVenue) -> String {
@@ -3293,6 +3337,11 @@ fn trading_with_a_partial_fill(
     settle: Duration,
 ) -> (crate::worker::WorkerVenue, Cloid) {
     let mut venue = spawn(live_config(socket, api), settle).unwrap();
+    let cloid = partially_fill_order(&mut venue, socket);
+    (venue, cloid)
+}
+
+fn partially_fill_order(venue: &mut crate::worker::WorkerVenue, socket: &MockSocket) -> Cloid {
     venue
         .submit(submit("o1", Side::Buy, 60_000.0, 0.003))
         .unwrap();
@@ -3301,12 +3350,12 @@ fn trading_with_a_partial_fill(
     let cloid = Cloid::from_str_radix(&cloid[2..], 16).unwrap();
     socket.send(reply(&post, json!([{"resting": {"oid": 77}}])));
     socket.send(fills(vec![fill_json(77, 1, "B", "0.001", false)]));
-    let events = wait_for_events(&mut venue, |events| events.len() >= 2);
+    let events = wait_for_events(venue, |events| events.len() >= 2);
     assert!(matches!(
         events.as_slice(),
         [OrderEvent::Accepted { .. }, OrderEvent::Filled { quantity, .. }] if *quantity == 0.001
     ));
-    (venue, cloid)
+    cloid
 }
 
 #[test]
@@ -3491,6 +3540,43 @@ fn a_lost_connection_reconnects_and_settles_the_missed_fills() {
     assert!(venue.check_health().is_ok());
 }
 
+#[test]
+fn a_reconnect_settles_a_partly_filled_ioc() {
+    let socket = MockSocket::start();
+    let api = MockApi::start();
+    let mut venue = spawn(live_config(&socket, &api), Duration::from_secs(2)).unwrap();
+    let mut request = submit("o1", Side::Buy, 60_000.0, 0.003);
+    request.time_in_force = TimeInForce::Ioc;
+    request.post_only = false;
+    venue.submit(request).unwrap();
+    let post = socket.expect("order");
+    let mut status = update(cloid(1), 77, "filled", "0.003", "0.002")["data"][0].clone();
+    status["order"]["cloid"] = action(&post)["orders"][0]["c"].clone();
+    api.reply("orderStatus", json!({"status": "order", "order": status}));
+    api.reply(
+        "userFillsByTime",
+        json!([fill_json(77, 1, "B", "0.001", true)]),
+    );
+    api.reply(
+        "clearinghouseState",
+        json!({"assetPositions": [{"type": "oneWay", "position": {"coin": "BTC", "szi": "0.001"}}]}),
+    );
+    socket.close();
+    let settled = wait_for_events(&mut venue, |events| events.len() >= 3);
+    assert!(
+        matches!(
+            settled.as_slice(),
+            [
+                OrderEvent::Accepted { .. },
+                OrderEvent::Filled { .. },
+                OrderEvent::Expired { .. },
+            ]
+        ),
+        "{settled:?}"
+    );
+    venue.check_health().unwrap();
+}
+
 /// Commands queued while reconnecting and drained by `try_recv()` at the end
 /// of `recover()` are timed as locally answered so no action record leaks.
 #[test]
@@ -3612,7 +3698,8 @@ fn slow_settlement_leaves_time_for_position_retry() {
 fn position_throttle_does_not_skip_a_pending_sweep() {
     let socket = MockSocket::start();
     let api = MockApi::start();
-    let (mut venue, o1) = trading_with_a_partial_fill(&socket, &api, Duration::from_secs(2));
+    let mut venue = spawn_for_sweep_test(&socket, &api);
+    let o1 = partially_fill_order(&mut venue, &socket);
     api.expect_action("scheduleCancel");
     let status = update(o1, 77, "canceled", "0.003", "0.002")["data"][0].clone();
     api.replies("orderStatus", vec![
@@ -3643,7 +3730,7 @@ fn canceled_untracked(oid: u64) -> Value {
 fn idle_reconnect_sweeps_untracked_orders_and_requires_a_fresh_empty_book() {
     let socket = MockSocket::start();
     let api = MockApi::start();
-    let mut venue = spawn(live_config(&socket, &api), Duration::from_secs(2)).unwrap();
+    let mut venue = spawn_for_sweep_test(&socket, &api);
     api.expect_action("scheduleCancel");
     let snapshots = api.route_count("openOrders");
     api.replies("openOrders", vec![json!([{"coin":"BTC", "oid":900}]), json!([])]);
@@ -3754,7 +3841,7 @@ fn accounted_partial_gtc_cancel_survives_late_opens_in_either_order() {
 fn pending_rest_cancel_retries_even_when_local_placement_never_resolves() {
     let socket = MockSocket::missing_order();
     let api = MockApi::start();
-    let mut venue = spawn(live_config(&socket, &api), Duration::from_millis(300)).unwrap();
+    let mut venue = spawn_for_sweep_test(&socket, &api);
     api.expect_action("scheduleCancel");
     venue
         .submit(submit("prior", Side::Buy, 60_000., 0.001))
@@ -6750,7 +6837,8 @@ fn stalled_status_and_position_reads_keep_sweeping() {
     for route in ["orderStatus", "clearinghouseState"] {
         let socket = MockSocket::start();
         let api = MockApi::start();
-        let (mut venue, o1) = trading_with_a_partial_fill(&socket, &api, Duration::from_secs(2));
+        let mut venue = spawn_for_sweep_test(&socket, &api);
+        let o1 = partially_fill_order(&mut venue, &socket);
         api.expect_action("scheduleCancel");
         let status = update(o1, 77, "canceled", "0.003", "0.002")["data"][0].clone();
         api.replies(

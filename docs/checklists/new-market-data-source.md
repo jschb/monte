@@ -45,7 +45,13 @@ across the transition. Read [Recording](../architecture/recording.md) first.
   through recording and replay and classify them in
   `PublicTradeUpdate::is_book_trade`. Test an off-book print large enough
   to sweep the best level at its price. Trade Signals should see it, while
-  visible depth, simulated queue position and fills stay unchanged.
+  visible depth and simulated queue position stay unchanged. If its taker
+  could also have matched ordinary orders, as with Retail Price Improvement
+  (RPI) trades, classify it in `PublicTradeUpdate::is_rpi_trade` too. It then
+  fills simulated orders priced better than the print and clears the queue
+  ahead of them. Other off-book prints,
+  such as block trades, fill nothing. See
+  [Off-book trades](../concepts/simulator-fill-model/level-venues.md#off-book-trades).
 - If subscribing returns recent trades, test adding a market after the
   recorder starts. Include a print between recorder startup and the new
   market's recording start. Exclude it from both archive and live output.
@@ -124,7 +130,11 @@ across the transition. Read [Recording](../architecture/recording.md) first.
   earlier segment where that run stopped and starts a new one where the restart
   began, so the gap shows in the names. Recorders finalize their open segments on SIGINT and
   SIGTERM, and on start finalize any segment a crashed run left open.
-- A live-only recorder must exit with an error when any required connection
+- For a live-only recorder using the shared [in-process reconnect policy](../operations/recorder-setup/README.md#reconnects),
+  test that each loss invalidates every affected book in the archive and live
+  stream, a new image seeds it again, and exhausting the retry limit stops
+  the recorder. Document how to identify gaps within a segment.
+- Other live-only recorders must exit with an error when any required connection
   closes (including a WebSocket Close frame), fails or times out. Multiple
   sockets may share a process if each has independent liveness checks and any
   failure stops the whole recorder. Test that closing one socket while another

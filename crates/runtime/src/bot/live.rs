@@ -824,6 +824,7 @@ impl<V: LiveVenue> LiveRuntime<V> {
                 )
             })
             .map_err(RuntimeBuildError::from)?;
+        let fill_markouts = strategy_control::FillMarkouts::for_engine(&runner.engine);
         Ok(Self {
             runner,
             event_loop: VenueEventLoop::live(clock_config),
@@ -832,7 +833,7 @@ impl<V: LiveVenue> LiveRuntime<V> {
             last_status_publish: None,
             status_dirty: false,
             action_diagnostics: strategy_control::StrategyActionDiagnostics::default(),
-            fill_markouts: strategy_control::FillMarkouts::for_strategy(&config.strategy)?,
+            fill_markouts,
             cancel_reject_policy: CancelRejectPolicy::default(),
             shutdown_grace,
             feeds_valid: false,
@@ -1237,6 +1238,17 @@ impl<V: LiveVenue> LiveRuntime<V> {
         // A worker failure can coincide with late fills for pruned orders.
         // Their reconciliation details are only available in this poll.
         let poll = self.runner.poll_venue_all();
+        for payment in &poll.funding {
+            let action = if payment.quote < 0.0 { "paid" } else { "received" };
+            self.strategy_log.info(
+                payment.timestamp,
+                format!(
+                    "{action} {} funding on {}",
+                    payment.quote.abs(),
+                    payment.instrument
+                ),
+            );
+        }
         match poll.errors.as_slice() {
             [] => {
                 self.record_order_event_cycles(&poll.cycles);

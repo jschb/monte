@@ -239,8 +239,8 @@ pub struct RuntimeBuildOptions {
     /// books a simulation replays never show its orders. When set, signals
     /// that exclude our orders are handed them before each cycle.
     pub feeds_show_own_orders: bool,
-    /// The exchange simulator prepares Kalshi amends synchronously.
-    pub kalshi_count_fixed_at_intent: bool,
+    /// The exchange simulator fixes a modify's total quantity when it is sent.
+    pub modify_total_fixed_at_intent: bool,
 }
 
 impl RuntimeBuildOptions {
@@ -256,15 +256,15 @@ impl RuntimeBuildOptions {
             submit_reject_policy: Some(SubmitRejectPolicyConfig::minimal_live()),
             starting_positions: BTreeMap::new(),
             feeds_show_own_orders: false,
-            kalshi_count_fixed_at_intent: false,
+            modify_total_fixed_at_intent: false,
         }
     }
 
-    /// Both replay and live simulation use public books and prepare
-    /// Kalshi amendments synchronously when the strategy sends them.
+    /// Both replay and live simulation use public books and fix a modify's
+    /// total quantity when the strategy sends it.
     pub fn with_simulated_execution(mut self) -> Self {
         self.feeds_show_own_orders = false;
-        self.kalshi_count_fixed_at_intent = true;
+        self.modify_total_fixed_at_intent = true;
         self
     }
 
@@ -516,6 +516,26 @@ impl StrategyRuntime {
         self.positions_by_instrument
             .insert(instrument.clone(), position);
         true
+    }
+
+    /// Apply a signed non-trade change, such as a deposit or withdrawal.
+    ///
+    /// Each call adds the delta to live inventory. The caller must apply each
+    /// change once and exclude fills already accounted for by the fill stream.
+    /// A zero delta creates no new position or requirement for a mark.
+    /// Starting inventory, cash and fees are unchanged. To keep marked PnL
+    /// unchanged, offset the change in position value in `state.quote_pnl`.
+    /// Returns false without mutation if the delta or result is not finite.
+    pub fn adjust_position_for_instrument(
+        &mut self,
+        instrument: &InstrumentId,
+        delta: f64,
+    ) -> bool {
+        if delta == 0.0 && !self.positions_by_instrument.contains_key(instrument) {
+            return true;
+        }
+        let position = self.position_for_instrument(instrument) + delta;
+        self.set_position_for_instrument(instrument, position)
     }
 
     pub fn apply_fill(&mut self, instrument: &InstrumentId, fill: crate::Fill) {
@@ -1364,7 +1384,7 @@ fn build_actor_slot(
     let tick_size = options.tick_size_for(&instrument)?;
     let order_rules = options.order_rules_for(&instrument);
     // A configured size is sent as it is, so it must be one the venue takes.
-    if params.quantity < order_rules.min_quantity {
+    if !order_rules.meets_min_quantity(params.quantity) {
         return Err(StrategyBuildError::InvalidField {
             owner,
             field: "quantity",

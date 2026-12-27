@@ -3,6 +3,10 @@ pragma solidity ^0.8.24;
 
 error SafeCastOverflow();
 
+// Uniswap pools refuse a swap price limit at or beyond these.
+uint160 constant MIN_SQRT_PRICE = 4295128739;
+uint160 constant MAX_SQRT_PRICE = 1461446703485210103287273052203988822378723970342;
+
 /// PoolManager converts each unsigned take or payment to int128 before accounting.
 function checkedAmount(uint256 amount) pure returns (int128) {
     if (amount >= 1 << 127) revert SafeCastOverflow();
@@ -35,6 +39,11 @@ interface Vm {
 
 abstract contract TestBase {
     Vm internal constant vm = Vm(address(uint160(uint256(keccak256("hevm cheat code")))));
+
+    /// The furthest swap price limit that Uniswap pools accept.
+    function openLimit(bool zeroForOne) internal pure returns (uint160) {
+        return zeroForOne ? MIN_SQRT_PRICE + 1 : MAX_SQRT_PRICE - 1;
+    }
 
     function assertTrue(bool condition, string memory msg_) internal pure {
         require(condition, msg_);

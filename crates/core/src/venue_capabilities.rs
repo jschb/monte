@@ -5,7 +5,7 @@
 //! so a strategy that simulates also passes live validation and behaves in
 //! simulation as its venue lets it behave live.
 
-use crate::InstrumentId;
+use crate::{InstrumentId, is_perp_instrument};
 
 /// Whether a Quoter can reprice with a modify (`price_change_mode: modify`):
 /// one request that cancels the resting order and rests a new one.
@@ -16,6 +16,9 @@ pub enum ModifySupport {
     Unsupported,
     /// Only for a post-only order (KURU2: one in-place `replaceBySlotPacked`).
     PostOnlyOnly,
+    /// Only for an order with no fills (QFEX). A modify of a partially filled
+    /// order is refused.
+    UnfilledOnly,
     Supported,
 }
 
@@ -31,6 +34,19 @@ pub enum ModifyPipelining {
     /// client order ID across modifies and reconciles the surviving order.
     /// The simulator applies them in the order sent.
     Unordered,
+}
+
+/// What a venue does with a modify whose new total quantity, fills included,
+/// is no more than the order has already filled.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FilledTotal {
+    /// The order ends as filled.
+    Completes,
+    /// The order ends as filled if the total equals its fills. A lower total
+    /// is refused and the old order keeps resting.
+    CompletesIfExact,
+    /// The order is canceled and the modify refused.
+    Cancels,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -99,7 +115,7 @@ impl VenueCapabilities {
         match self.modify {
             ModifySupport::Unsupported => false,
             ModifySupport::PostOnlyOnly => post_only,
-            ModifySupport::Supported => true,
+            ModifySupport::UnfilledOnly | ModifySupport::Supported => true,
         }
     }
 
@@ -439,10 +455,10 @@ pub fn venue_capabilities(venue: &str) -> VenueCapabilities {
         //   cancels by it (enabling cancels before ACK).
         // - `modify_order` takes the venue-assigned `order_id` (known after
         //   ACK), replaces `order_id` on success, and rejects partially filled
-        //   orders (`CANNOT_MODIFY_PARTIAL_FILL`), so modifies are supported
-        //   without pipelining (`ModifyPipelining::None`). Rejected modifies
-        //   leave the resting order intact per QFEX error status docs (should
-        //   be verified live).
+        //   orders (`CANNOT_MODIFY_PARTIAL_FILL`), so only unfilled orders can
+        //   be modified, without pipelining (`ModifyPipelining::None`).
+        //   Rejected modifies leave the resting order intact per QFEX error
+        //   status docs (should be verified live).
         // - Both `LIMIT GTC` (500 ms speed bump) and `ALO GTC` (no speed bump)
         //   are accepted, so resting orders need not be post-only.
         // - `fill_response` and `get_user_trades` report per-fill `fee`.
@@ -450,7 +466,7 @@ pub fn venue_capabilities(venue: &str) -> VenueCapabilities {
         //   account, so `cancel_all` stays false.
         "QFEX" => VenueCapabilities {
             client_order_ids: true,
-            modify: ModifySupport::Supported,
+            modify: ModifySupport::UnfilledOnly,
             rejected_modify_keeps_parent: true,
             modify_pipelining: ModifyPipelining::None,
             requires_post_only: false,
@@ -529,9 +545,70 @@ pub fn venue_capabilities_for_instrument(instrument: &InstrumentId) -> VenueCapa
     venue_capabilities(venue)
 }
 
+/// Set for an instrument whose modify names the order's new total quantity,
+/// so a fill that lands while the modify is in flight leaves less to rest.
+/// `None` where the new order rests at the size the modify asks for, such as
+/// Binance Spot, whose modify cancels and places a separate order.
+///
+/// - Kalshi: see the `KALSHI` entry of [`venue_capabilities`].
+/// - OKX: a total at or below the filled quantity turns the order `filled`
+///   (`newSz`, okx.com/docs-v5).
+/// - Binance USD-M and Based: a total at or below `executedQty` cancels the
+///   order (docs/venues/order-entry/binance.md, docs.based.trade/differences).
+pub fn modify_total_rule(instrument: &InstrumentId) -> Option<FilledTotal> {
+    let (venue, _) = instrument.as_str().split_once('.')?;
+    match venue {
+        "KALSHI" => Some(FilledTotal::CompletesIfExact),
+        "OKX" => Some(FilledTotal::Completes),
+        "BASED" => Some(FilledTotal::Cancels),
+        "BINANCE" if is_perp_instrument(instrument.as_str()) => Some(FilledTotal::Cancels),
+        _ => None,
+    }
+}
+
+/// Whether a cancel sent for the new order of an unanswered modify ends the
+/// old order when the venue refuses the modify. QFEX's adapter sends that
+/// cancel by the client order ID both orders share, so it reaches whichever
+/// rests. OKX's adapter holds it back until the modify is answered.
+pub fn child_cancel_reaches_parent(instrument: &InstrumentId) -> bool {
+    instrument.as_str().starts_with("QFEX.")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_qfex_child_cancels_reach_the_parent() {
+        for (instrument, reaches) in [
+            ("QFEX.AAPLUSDP", true),
+            ("OKX.BTCUSDTP", false),
+            ("KALSHI.TEST", false),
+            ("BASED.BTCUSDP", false),
+        ] {
+            assert_eq!(
+                child_cancel_reaches_parent(&instrument.into()),
+                reaches,
+                "{instrument}"
+            );
+        }
+    }
+
+    #[test]
+    fn modifies_that_name_a_total_quantity() {
+        for (instrument, rule) in [
+            ("KALSHI.TEST", Some(FilledTotal::CompletesIfExact)),
+            ("OKX.BTCUSDT", Some(FilledTotal::Completes)),
+            ("OKX.BTCUSDTP", Some(FilledTotal::Completes)),
+            ("BASED.BTCUSDP", Some(FilledTotal::Cancels)),
+            ("BINANCE.BTCUSDTP", Some(FilledTotal::Cancels)),
+            ("BINANCE.BTCUSDT", None),
+            ("HYPERLIQUID.BTCUSDCP", None),
+            ("KURU2.MONUSDC", None),
+        ] {
+            assert_eq!(modify_total_rule(&instrument.into()), rule, "{instrument}");
+        }
+    }
 
     /// Pins every venue with an order adapter.
     #[test]
@@ -770,7 +847,7 @@ mod tests {
             (
                 "QFEX",
                 true,
-                ModifySupport::Supported,
+                ModifySupport::UnfilledOnly,
                 true,
                 ModifyPipelining::None,
                 false,
@@ -831,6 +908,7 @@ mod tests {
     fn modify_and_pipelining_follow_the_venue() {
         assert!(!venue_capabilities("KURU2").allows_modify(false));
         assert!(venue_capabilities("KURU2").allows_modify(true));
+        assert!(venue_capabilities("QFEX").allows_modify(false));
         assert!(!venue_capabilities("HELLOTRADE").allows_modify(true));
         assert!(!venue_capabilities("LIGHTER").allows_modify(true));
         assert!(venue_capabilities("LIGHTER").cancels_before_ack());

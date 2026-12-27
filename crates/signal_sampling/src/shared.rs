@@ -1,12 +1,11 @@
 use super::*;
-use crate::CSV_WRITE_BUFFER_BYTES;
-use crate::cli::{OutputBatch, create_output_parent};
+use crate::cli::OutputBatch;
+use crate::sample_output::{OutputFormat, SampleOutput};
 use anyhow::{Context, ensure};
 use monte_engine::{ClockTick, EventLoopHandler, MarketDataPacket};
-use std::io::BufWriter;
 
 /// One replay and clock schedule, with independent engines, samplers and writers.
-struct Handlers<'a>(Vec<SampleTableCsvHandler<'a, 'a>>);
+struct Handlers<'a>(Vec<SampleTableHandler<'a, 'a>>);
 
 impl EventLoopHandler for Handlers<'_> {
     type Error = anyhow::Error;
@@ -48,6 +47,7 @@ pub(crate) fn write_shared(
     first: SignalSamplingConfig,
     output: PathBuf,
     others: Vec<(PathBuf, PathBuf)>,
+    format: Option<String>,
     root: Option<PathBuf>,
     registry: &SignalRegistry,
 ) -> Result<()> {
@@ -56,7 +56,10 @@ pub(crate) fn write_shared(
     for (path, dest) in others {
         let json = std::fs::read_to_string(&path)
             .with_context(|| format!("failed to read {}", path.display()))?;
-        let config = SignalSamplingConfig::from_json_with_registry(&json, &validation)?;
+        let mut config = SignalSamplingConfig::from_json_with_registry(&json, &validation)?;
+        if format.is_some() {
+            config.output_format.clone_from(&format);
+        }
         compatible(&configs[0].0, &config).with_context(|| path.display().to_string())?;
         configs.push((config, dest));
     }
@@ -64,8 +67,9 @@ pub(crate) fn write_shared(
     let mut runs = Vec::new();
     let mut outputs = Vec::new();
     for (config, path) in configs {
-        create_output_parent(&path)?;
-        let (file, guard) = match batch.create(&path) {
+        let format = OutputFormat::from_config(&config)?;
+        SampleOutput::create_directory(&path, format)?;
+        let output = match SampleOutput::create(&path, format, &batch) {
             Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
                 bail!(
                     "duplicate sampling destination or existing temporary file for {}",
@@ -81,11 +85,7 @@ pub(crate) fn write_shared(
             root.clone(),
             registry,
         )?);
-        outputs.push((
-            BufWriter::with_capacity(CSV_WRITE_BUFFER_BYTES, file),
-            guard,
-            path,
-        ));
+        outputs.push(output);
     }
     {
         let (first, others) = runs.split_first_mut().expect("at least one spec");
@@ -101,10 +101,10 @@ pub(crate) fn write_shared(
             cases
                 .zip(&mut outputs)
                 .map(
-                    |((market_data, signal_sampling), (writer, _, _))| SampleTableCsvHandler {
+                    |((market_data, signal_sampling), output)| SampleTableHandler {
                         market_data,
                         signal_sampling,
-                        writer: Some(writer),
+                        writer: Some(output.sink()),
                     },
                 )
                 .collect(),
@@ -132,26 +132,23 @@ pub(crate) fn write_shared(
         }
         stream.take_error()?;
     }
-    for (run, (writer, _, path)) in runs.iter_mut().zip(&mut outputs) {
+    for (run, output) in runs.iter_mut().zip(&mut outputs) {
         run.signal_sampling.sample_end(&mut run.market_data);
         run.signal_sampling
             .fulfill_remaining_time_lookaheads(&run.market_data);
-        run.signal_sampling.write_ready_csv(writer, true)?;
-        writer
-            .flush()
-            .with_context(|| format!("failed to write {}", path.display()))?;
+        run.signal_sampling.write_ready(output.sink(), true)?;
+        output.finish()?;
         #[cfg(feature = "profiling")]
         if let Some(summary) = run.profiling_summary() {
             eprintln!(
                 "sampling output {} (shared replay timed on first output):\n{summary}",
-                path.display()
+                output.path().display()
             );
         }
     }
     runs[0].replay.write_provenance_if_configured()?;
-    for (writer, guard, path) in outputs {
-        drop(writer);
-        guard.persist(&path)?;
+    for output in outputs {
+        output.persist()?;
     }
     Ok(())
 }

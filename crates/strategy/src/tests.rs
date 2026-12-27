@@ -1,6 +1,7 @@
 use super::*;
 #[path = "hold_tests.rs"]
 mod hold_tests;
+use crate::pnl_mark::DefaultPnlMarkError;
 use crate::feed_indices::FeedIndices;
 use monte_actors::{
     Actor, ActorContext, ActorOrderEvent, ActorOrderEventKind, ActorOrderStatus, ActorParams,
@@ -3200,7 +3201,7 @@ fn market_data_engine_processes_each_update_in_a_packet() {
 
 #[test]
 fn market_data_engine_cleans_supported_feed_books_on_trade_with_synthetic_book_cycle() {
-    let instrument = InstrumentId::from("BINANCE.MONUSDTP");
+    let instrument = InstrumentId::from("BYBIT.MONUSDTP");
     let signal_id = SignalId::from("BookField:ask_quantity");
     let configs = [SignalConfig {
         id: Some(signal_id.clone()),
@@ -3979,6 +3980,66 @@ fn position_correction_requires_a_finite_quantity_but_not_a_mark() {
 }
 
 #[test]
+fn inventory_adjustment_preserves_a_fill_in_either_order() {
+    let instrument = InstrumentId::from("KURU1.MONUSDC");
+    let config = starting_position_config(&[quoter_config_json("Quoter:kuru", "KURU1.MONUSDC")]);
+    let options = RuntimeBuildOptions::new(0.01).with_starting_position(instrument.clone(), 100.0);
+    for adjust_first in [true, false] {
+        let mut runtime = StrategyRuntime::from_config(&config, &options).unwrap();
+        let mut expected = runtime.state.clone();
+        let fill = Fill::new(Side::Buy, 20.0, 10.0, 0.5);
+        expected.apply_fill(fill);
+        if adjust_first {
+            assert!(runtime.adjust_position_for_instrument(&instrument, 5.0));
+        }
+        runtime.apply_fill(&instrument, fill);
+        if !adjust_first {
+            assert!(runtime.adjust_position_for_instrument(&instrument, 5.0));
+        }
+        assert_eq!(runtime.position_for_instrument(&instrument), 115.0);
+        assert_eq!(
+            runtime.starting_positions_by_instrument()[&instrument],
+            100.0
+        );
+        assert_eq!(runtime.state, expected);
+    }
+}
+
+#[test]
+fn zero_inventory_adjustment_does_not_require_a_new_mark() {
+    let mut runtime = StrategyRuntime::new(flat_state(DrawdownParams::new(500.0, 1500.0)));
+    let instrument = InstrumentId::from("KURU1.MONUSDC");
+    let other = InstrumentId::from("CRYSTAL.MONUSDC");
+    assert!(runtime.set_position_for_instrument(&instrument, 2.0));
+    let marks = BTreeMap::from([(instrument, 20.0)]);
+    let traded = runtime.traded_instruments();
+
+    for delta in [0.0, -0.0] {
+        assert!(runtime.adjust_position_for_instrument(&other, delta));
+        assert_eq!(runtime.traded_instruments(), traded);
+        assert_eq!(runtime.position_value(&marks), Some(40.0));
+    }
+}
+
+#[test]
+fn inventory_adjustments_accumulate_and_reject_non_finite_results() {
+    let mut runtime = StrategyRuntime::new(flat_state(DrawdownParams::new(500.0, 1500.0)));
+    let instrument = InstrumentId::from("KURU1.MONUSDC");
+    let other = InstrumentId::from("CRYSTAL.MONUSDC");
+    for expected in [-2.0, -4.0] {
+        assert!(runtime.adjust_position_for_instrument(&other, -2.0));
+        assert_eq!(runtime.position_for_instrument(&other), expected);
+    }
+    assert!(runtime.adjust_position_for_instrument(&instrument, f64::MAX));
+    let positions = runtime.positions_by_instrument().clone();
+    for invalid in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, f64::MAX] {
+        assert!(!runtime.adjust_position_for_instrument(&instrument, invalid));
+        assert_eq!(runtime.positions_by_instrument(), &positions);
+    }
+    assert_eq!(runtime.position_for_instrument(&other), -4.0);
+}
+
+#[test]
 fn a_non_finite_starting_position_is_rejected() {
     let config = starting_position_config(&[quoter_config_json("Quoter:kuru", "KURU1.MONUSDC")]);
     let options = RuntimeBuildOptions::new(0.01).with_starting_position("KURU1.MONUSDC", f64::NAN);
@@ -3994,6 +4055,24 @@ fn a_non_finite_starting_position_is_rejected() {
             ..
         }
     ));
+}
+
+/// OKX's AAVE swap takes 0.1 contracts of 0.1 AAVE, which floating point
+/// multiplies to a hair above 0.01.
+#[test]
+fn the_venues_own_minimum_quantity_is_accepted() {
+    let quoter = quoter_config_json("Quoter:kuru", "KURU1.MONUSDC")
+        .replace("\"quantity\": 1000", "\"quantity\": 0.01");
+    let minimum = 0.1 * 0.1;
+    let options = RuntimeBuildOptions::new(0.01).with_order_rules(
+        "KURU1.MONUSDC",
+        monte_actors::OrderSizeRules {
+            size_units: Some(1.0 / minimum),
+            min_notional: 0.0,
+            min_quantity: minimum,
+        },
+    );
+    StrategyRuntime::from_config(&starting_position_config(&[quoter]), &options).unwrap();
 }
 
 /// A configured order size is sent as it is, never rounded, so one off the
@@ -4717,6 +4796,80 @@ fn engine_uses_strategy_pnl_mark_signal() {
     );
 }
 
+/// With no `pnl_mark_signal`, a Quoter priced off a reference still marks its
+/// position to the book it trades.
+#[test]
+fn an_unset_pnl_mark_reads_the_traded_book_not_the_valuation() {
+    let mut config = quoter_with_reference_feed_config("");
+    config.pnl_mark_signal = None;
+    let build = |config: &StrategyConfig| {
+        StrategyEngine::from_config(
+            config,
+            &RuntimeBuildOptions::new(0.01),
+            &SignalRegistry::with_builtins(),
+        )
+    };
+    let traded = InstrumentId::from("KURU1.MONUSDC");
+    let mut engine = build(&config).unwrap();
+    for (instrument, bid, ask) in [("REF.MONUSDC", 199.0, 201.0), ("KURU1.MONUSDC", 99.0, 101.0)] {
+        engine
+            .on_market_data_packet(MarketDataPacket::new(vec![MarketDataUpdate::book_snapshot(
+                BookSnapshot::new(
+                    1,
+                    instrument,
+                    [FeedBookLevel::aggregate(bid, 10.0)],
+                    [FeedBookLevel::aggregate(ask, 10.0)],
+                ),
+            )]))
+            .unwrap();
+    }
+    assert_eq!(
+        engine.pnl_mark_values(),
+        Some(BTreeMap::from([(traded.clone(), 100.0)]))
+    );
+
+    // Without a book it can count on, that mark would leave the strategy
+    // paused, so the build is refused.
+    let refused = Some(StrategyEngineBuildError::DefaultPnlMark(
+        DefaultPnlMarkError::NeedsBook(traded.clone()),
+    ));
+    let mut no_feed = config.clone();
+    no_feed
+        .feeds
+        .retain(|feed| feed.params["instrument"] != "KURU1.MONUSDC");
+    assert_eq!(build(&no_feed).err(), refused);
+    let mut book_not_needed = config;
+    book_not_needed.feed_settings.insert(
+        traded,
+        FeedSettings {
+            requires_book: false,
+            ..FeedSettings::default()
+        },
+    );
+    assert_eq!(build(&book_not_needed).err(), refused);
+}
+
+/// A feed still named by a renamed venue's old prefix is the traded book.
+#[test]
+fn an_unset_pnl_mark_accepts_a_feed_under_its_old_venue_name() {
+    let mut config = quoter_on_with_reference_feed_config("KURU.MONUSDC", "");
+    config.pnl_mark_signal = None;
+    assert_eq!(config.feeds[0].params["instrument"], "KURU.MONUSDC");
+    let engine = StrategyEngine::from_config(
+        &config,
+        &RuntimeBuildOptions::new(0.01),
+        &SignalRegistry::with_builtins(),
+    )
+    .unwrap();
+    assert_eq!(
+        engine.pnl_mark_signals,
+        BTreeMap::from([(
+            InstrumentId::from("KURU1.MONUSDC"),
+            SignalId::from("Microprice:pnl_mark_KURU1_MONUSDC"),
+        )])
+    );
+}
+
 #[test]
 fn engine_accepts_instrument_pnl_mark_signal_map() {
     let config = StrategyConfig::from_json(
@@ -4824,6 +4977,7 @@ fn quoter_config(actor_id: &str) -> StrategyConfig {
         }],
         "signals": [{"id": "Midpoint:fair", "type": "Midpoint", "instrument": "REF.MONUSDC"}],
         "feeds": [{"instrument": "KURU1.MONUSDC"}, {"instrument": "REF.MONUSDC"}],
+        "pnl_mark_signal": "Midpoint:fair",
         "pnl_monitor_params": {
             "drawdown_reduce": 500,
             "drawdown_shutdown": 1500,
@@ -5721,6 +5875,7 @@ fn seeded_packet_probe() -> (StrategyEngine, SignalId) {
             InstrumentId::from("KURU1.MONUSDC"),
             fair_signal.clone(),
         )]),
+        redemption_prices: BTreeMap::new(),
         resting_order_sync: crate::RestingOrderSync::Full,
         own_resting_order_instruments: Vec::new(),
         own_resting_orders_dirty: true,
@@ -6893,6 +7048,42 @@ fn a_stale_or_gapped_feed_holds_the_strategy_though_its_book_is_not_needed() {
     }
 }
 
+/// Every feed goes silent, so no cycle runs during the hold. The first update
+/// back moves neither a best price nor a Signal, and still restores the quotes
+/// the hold canceled.
+#[test]
+fn an_update_that_moves_nothing_restores_quotes_after_every_feed_was_held() {
+    let (mut runner, quotes) = runner_with_two_resting_quotes(true);
+    let feeds = ["KURU1.MONUSDC", "REF.MONUSDC"].map(InstrumentId::from);
+    for feed in &feeds {
+        assert!(runner.engine.market_data.set_feed_stale(feed, true));
+    }
+    let held = runner
+        .cancel_all_for_invalid_feed(7, ActionTriggerType::StaleFeed)
+        .unwrap();
+    assert_eq!(held.order_requests.len(), 2);
+    for id in &quotes {
+        runner.venue.push_event(OrderEvent::CancelAccepted {
+            timestamp: 8,
+            internal_order_id: id.clone(),
+            transaction_hash: None,
+        });
+    }
+    runner.poll_venue().unwrap();
+    assert!(!runner.engine.order_manager.has_open_orders());
+
+    for feed in &feeds {
+        assert!(runner.engine.market_data.set_feed_stale(feed, false));
+    }
+    let back = runner
+        .on_book_update(
+            "REF.MONUSDC",
+            BookUpdate::new(9, Side::Buy, 90.0, 0.0, 10_000.0),
+        )
+        .unwrap();
+    assert_eq!(submits(&back.order_requests), 2);
+}
+
 /// A fill still reaches its Actor while a book the strategy does not need
 /// (`requires_book: false`) has been emptied, so the Actor requotes; were
 /// the book needed, emptying it would cancel every order, and the fill
@@ -7427,6 +7618,7 @@ fn quoter_on_with_reference_feed_config(instrument: &str, quoter_fields: &str) -
               "instrument": "REF.MONUSDC"
             }}
           ],
+          "pnl_mark_signal": "Midpoint:fair",
           "pnl_monitor_params": {{
             "drawdown_reduce": 500,
             "drawdown_shutdown": 1500,
@@ -8197,6 +8389,10 @@ fn pnl_mark_values_from_rejects_non_finite_marks() {
               "instrument": "CRYSTAL.MONUSDC"
             }
           ],
+          "pnl_mark_signal": {
+            "KURU1.MONUSDC": "Midpoint:kuru",
+            "CRYSTAL.MONUSDC": "Midpoint:crystal"
+          },
           "pnl_monitor_params": {
             "drawdown_reduce": 500,
             "drawdown_shutdown": 1500,

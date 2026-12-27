@@ -21,7 +21,7 @@ use monte_core::{
     InstrumentId, InternalOrderId, OrderType, Side, TimeInForce, Timestamp,
 };
 use monte_execution::{
-    CancelOrderRequest, ExecutionError, OrderEvent, RejectReason,
+    CancelOrderRequest, ExecutionError, FundingPayment, OrderEvent, RejectReason,
     SubmitOrderRequest,
 };
 use serde_json::{Value, json};
@@ -121,6 +121,8 @@ pub(crate) struct BybitOrders {
     /// - linear: `+qty` on Buy, `-qty` on Sell
     /// - spot: `+(qty - base_fee)` on Buy, `-qty` on Sell (when Buy fee is in base coin)
     pub(super) position_delta: f64,
+    /// Funding settled and not yet reported to the strategy.
+    pub(super) funding: Vec<FundingPayment>,
 }
 
 impl BybitOrders {
@@ -146,6 +148,7 @@ impl BybitOrders {
             seen_exec_ring: VecDeque::new(),
             initial_position: 0.0,
             position_delta: 0.0,
+            funding: Vec::new(),
         }
     }
 
@@ -159,6 +162,10 @@ impl BybitOrders {
 
     pub(crate) fn expected_position(&self) -> f64 {
         self.initial_position + self.position_delta
+    }
+
+    pub(crate) fn take_funding(&mut self) -> Vec<FundingPayment> {
+        std::mem::take(&mut self.funding)
     }
 
     pub(crate) fn has_open_orders(&self) -> bool {
@@ -908,10 +915,18 @@ impl BybitOrders {
         order.live.cancel_refused();
         order.retry_cancel_on_ack = false;
         order.covered_by_cancel_all = false;
+        // An accepted order the venue no longer has usually just filled. Wait
+        // for the private stream to say how it ended.
+        let reason = match classify_cancel_code(code, msg) {
+            RejectReason::OrderNotLive(_) if order.live.accepted() => {
+                RejectReason::OrderAlreadyFilled
+            }
+            reason => reason,
+        };
         events.push(stamp.event(OrderEvent::CancelRejected {
             timestamp: stamp.timestamp(),
             internal_order_id: internal_order_id.clone(),
-            reason: classify_cancel_code(code, msg),
+            reason,
             transaction_hash: None,
         }));
     }

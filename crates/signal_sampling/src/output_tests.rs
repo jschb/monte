@@ -35,7 +35,7 @@ fn clock_callbacks_write_and_release_rows_during_sampling() {
     let (mut sampling, mut engine) = sampling(json!([]));
     let mut output = Vec::new();
     for second in 1..10 {
-        SampleTableCsvHandler {
+        SampleTableHandler {
             market_data: &mut engine,
             signal_sampling: &mut sampling,
             writer: Some(&mut output),
@@ -52,7 +52,7 @@ fn clock_callbacks_write_and_release_rows_during_sampling() {
             second as usize + 1
         );
     }
-    sampling.write_ready_csv(&mut output, true).unwrap();
+    sampling.write_ready(&mut output, true).unwrap();
     assert_eq!(output.iter().filter(|byte| **byte == b'\n').count(), 10);
 }
 
@@ -81,7 +81,7 @@ fn time_lookaheads_survive_draining_and_out_of_range_cells_do_not_block() {
         sampling.sampler_fired_buf[0] = true;
         sampling.append_row(second * SECOND, &engine);
         sampling.fulfill_time_lookaheads_at(second * SECOND, &engine);
-        sampling.write_ready_csv(&mut output, false).unwrap();
+        sampling.write_ready(&mut output, false).unwrap();
         assert_eq!(sampling.rows.len(), if second == 9 { 0 } else { 1 });
     }
     let csv = String::from_utf8(output).unwrap();
@@ -102,12 +102,12 @@ fn unresolved_event_lookaheads_remain_blank_at_end() {
     for second in 1..4 {
         sampling.sampler_fired_buf[0] = true;
         sampling.append_row(second * SECOND, &engine);
-        sampling.write_ready_csv(&mut output, false).unwrap();
+        sampling.write_ready(&mut output, false).unwrap();
     }
     assert_eq!(sampling.rows.len(), 3);
     assert_eq!(output.iter().filter(|byte| **byte == b'\n').count(), 1);
     let expected = sampling.to_csv();
-    sampling.write_ready_csv(&mut output, true).unwrap();
+    sampling.write_ready(&mut output, true).unwrap();
     assert_eq!(String::from_utf8(output).unwrap(), expected);
     assert!(sampling.rows.is_empty());
 }
@@ -115,12 +115,12 @@ fn unresolved_event_lookaheads_remain_blank_at_end() {
 #[test]
 fn failed_write_propagates_without_releasing_the_row() {
     let (mut sampling, engine) = sampling(json!([]));
-    sampling.write_ready_csv(&mut Vec::new(), false).unwrap();
+    sampling.write_ready(&mut Vec::new(), false).unwrap();
     sampling.sampler_fired_buf[0] = true;
     sampling.append_row(SECOND, &engine);
     let mut full_writer = &mut [0_u8; 0][..];
     let error = sampling
-        .write_ready_csv(&mut full_writer, false)
+        .write_ready(&mut full_writer, false)
         .unwrap_err();
     assert_eq!(error.kind(), io::ErrorKind::WriteZero);
     assert_eq!(sampling.rows.len(), 1);
@@ -131,7 +131,7 @@ fn failed_write_propagates_without_releasing_the_row() {
 fn clock_callback_propagates_output_errors() {
     let (mut sampling, mut engine) = sampling(json!([]));
     let mut full_writer = &mut [0_u8; 0][..];
-    let error = SampleTableCsvHandler {
+    let error = SampleTableHandler {
         market_data: &mut engine,
         signal_sampling: &mut sampling,
         writer: Some(&mut full_writer),
@@ -154,8 +154,8 @@ fn empty_sampling_writes_exactly_one_header() {
     let (mut sampling, _) = sampling(json!([]));
     let expected = sampling.to_csv();
     let mut output = Vec::new();
-    sampling.write_ready_csv(&mut output, false).unwrap();
-    sampling.write_ready_csv(&mut output, true).unwrap();
+    sampling.write_ready(&mut output, false).unwrap();
+    sampling.write_ready(&mut output, true).unwrap();
     assert_eq!(String::from_utf8(output).unwrap(), expected);
     assert_eq!(expected.lines().count(), 1);
 }
@@ -170,7 +170,7 @@ fn csv_header_escapes_special_characters() {
         "col\ninjected".to_owned(),
     ];
     let mut output = Vec::new();
-    sampling.write_csv_header_to(&mut output).unwrap();
+    output.write_header(&sampling.columns, &sampling.column_types).unwrap();
     assert_eq!(
         String::from_utf8(output).unwrap(),
         "timestamp,\"col,with,comma\",\"col\"\"quote\"\"\",\"col\ninjected\"\n"
@@ -179,14 +179,13 @@ fn csv_header_escapes_special_characters() {
 
 #[test]
 fn lookahead_cells_write_in_column_order_across_empty_and_quoted_cells() {
-    let row = SampleRow {
+    let cells = CsvCells {
         csv_buffer: "100,1,42\"a,b\"300".into(),
         prefix_len: 8,
         lookahead_values: vec![13..16, 0..0, 8..13],
-        pending_lookaheads: 0,
     };
     let mut line = Vec::new();
-    row.write_csv_line_to(&mut line).unwrap();
+    cells.write_line_to(&mut line).unwrap();
     assert_eq!(line, b"100,1,42,300,,\"a,b\"\n");
 }
 
@@ -198,11 +197,11 @@ fn recycled_rows_clear_fulfilled_cells_before_an_unresolved_lookahead() {
     let mut output = Vec::new();
     sampling.append_row(SECOND, &engine);
     sampling.fulfill_time_lookaheads_at(2 * SECOND, &engine);
-    sampling.write_ready_csv(&mut output, false).unwrap();
+    sampling.write_ready(&mut output, false).unwrap();
     assert_eq!(sampling.spare_rows.len(), 1);
     sampling.append_row(3 * SECOND, &engine);
     assert!(sampling.spare_rows.is_empty());
-    sampling.write_ready_csv(&mut output, true).unwrap();
+    sampling.write_ready(&mut output, true).unwrap();
     let csv = String::from_utf8(output).unwrap();
     assert_eq!(
         csv.lines().skip(1).collect::<Vec<_>>(),

@@ -7,9 +7,9 @@
 - **A trade at its price takes the quantity ahead first;** only the part past
   it fills the order.
 - **A drop no trade explains is a cancel,** split between ahead of and behind
-  our order according to `level_queue_model` (default `"power"` with share
-  ahead `(ahead / level) ^ level_cancel_ahead_exponent`, default exponent 2;
-  or `"risk_averse"`). A drop the size of an order that joined behind ours is
+  our order according to `level_queue_model`: `PowerQueue` (default), whose
+  share ahead is `(ahead / level) ^ cancel_ahead_exponent`, or
+  `RiskAverseQueue`. A drop the size of an order that joined behind ours is
   that order leaving again, from behind.
 - **A book message showing the other side through a resting order of ours
   fills it,** at its own price, from only what those levels hold. A crossed
@@ -35,6 +35,7 @@ trade-through rules. Each venue's measurements:
 - [Book messages that cross our orders](#book-messages-that-cross-our-orders)
 - [Crossing and post-only](#crossing-and-post-only)
 - [Trades and the levels they took](#trades-and-the-levels-they-took)
+- [Off-book trades](#off-book-trades)
 - [Books That Lead Their Trades](#books-that-lead-their-trades)
 - [Pendle LOB (APY-Keyed Levels)](#pendle-lob-apy-keyed-levels)
 
@@ -93,6 +94,9 @@ How they move:
   [Trade-throughs](README.md#trade-throughs)). It also leaves nothing ahead of
   them: the taker took what rested at those prices on the way, whether or not
   it had quantity left to fill ours.
+- **Trade the visible book never showed:** changes neither number and fills
+  nothing, except for orders priced better than a Retail Price Improvement
+  (RPI) trade; see [Off-book trades](#off-book-trades).
 - **Book message, level dropped:** the part trades since the last message do
   not explain was canceled; see [Cancels](#cancels).
 - **Book message, level rose:** orders joined behind ours.
@@ -102,17 +106,26 @@ How they move:
 ## Cancels
 
 The share of an unexplained cancel allocated ahead of our order is selected by
-`level_queue_model` (default `"power"`):
+`level_queue_model`:
 
-- **`"power"` (default):** `(ahead / level) ^ k`, with `k` the simulator's
-  `level_cancel_ahead_exponent` (default 2). Above 1, cancels come more from
+```python
+SimulatorConfig(
+    "BYBIT.BTCUSDTP",
+    latency_model,
+    level_queue_model=PowerQueue(cancel_ahead_exponent=1.5),
+)
+```
+
+- **`PowerQueue` (default; `"power"` in JSON):** `(ahead / level) ^ k`, with
+  `k` its `cancel_ahead_exponent` (default 2). Above 1, cancels come more from
   the back, because front-of-queue orders hold valuable fill priority and are
   canceled less often than newer orders near the back. With the default, a
   tenth of the level ahead takes a hundredth of a cancel, and half of it a
   quarter. `k = 1` spreads cancels evenly.
-- **`"risk_averse"`:** conservative allocation (`share = 0`). Cancels come
-  strictly from behind first; `ahead` shrinks only when the remaining displayed
-  quantity drops below `ahead`. Does not accept `level_cancel_ahead_exponent`.
+- **`RiskAverseQueue` (`"risk_averse"` in JSON):** conservative allocation
+  (`share = 0`). Cancels come strictly from behind first; `ahead` shrinks only
+  when the remaining displayed quantity drops below `ahead`. It has no
+  parameters.
 - **Bounded by the queue:** for every model, the quantity canceled ahead is
   clamped to `[max(0, canceled - behind), min(canceled, ahead)]`: no more than
   was ahead, and at least whatever exceeded the quantity behind. A cancel with
@@ -186,6 +199,10 @@ prints for it, since the venue had no order of ours to trade with.
     makers moving their quotes onto ours as the book slid, while our cancels
     were on their way.
 
+- **On PENDLELOB, nothing fills this way.** Pendle's contract never matches
+  two makers. Their orders can rest crossed until a taker comes, and only its
+  print fills one.
+
 ## Crossing and post-only
 
 - **An order crossing the levels** takes the best levels first, at their
@@ -195,6 +212,10 @@ prints for it, since the venue had no order of ours to trade with.
   back only as far as a level grows past it.
 - **A post-only order** crossing only liquidity ours already took is rejected
   with `post_only_would_cross_simulated_liquidity`.
+- **On PENDLELOB, a limit order takes nothing,** post-only or not. Posting only
+  signs an offer, so an order that crosses the book is accepted and rests until
+  a taker's print fills it. Only an IOC, which stands for a call to the router,
+  takes the levels.
 
 ## Trades and the levels they took
 
@@ -209,6 +230,31 @@ a venue that sends changes, the next change to that level.
   1 s, the simulator assumes the book had already shown it and restores the
   level to its last shown quantity. Changes follow their trades within 150 ms
   on Bybit, OKX, and Lighter, 4 ms on Kraken spot, and 600 ms on Coinbase.
+
+## Off-book trades
+
+Some trades fill orders the recorded book never showed. When the venue flags
+them, the simulator leaves the visible levels alone. Whether such a trade can
+fill our order, or move it up its queue, depends on its kind:
+
+- **Retail Price Improvement (RPI) trades on Bybit and OKX** fill our orders
+  priced better than the trade, at our own prices, best price first and up to
+  the trade's quantity. An RPI order is a market maker's quote that mainly
+  retail traders can take. That taker could have taken our order too, and the
+  venue would have matched our better price first. The trade also leaves
+  nothing ahead of those orders, as any trade priced through them does.
+- **An RPI trade at exactly our price** does not fill us or move our queue. Venues such as
+  [OKX](https://www.okx.com/help/okx-retail-price-improvement-program-rpi) put
+  ordinary orders ahead of RPI orders at the same price, so this can miss fills.
+- **Block trades on Bybit and Kalshi** fill nothing and move no queue. Two parties negotiated
+  them away from the book, so our order could not have taken part.
+
+For example, the best bid is 99 and we bid 100. A retail trader sells 3 units to
+an RPI bid at 99.5. With our bid in the real market, those units would have
+come to us at 100, so the simulator fills up to 3 units of it.
+
+Recordings made before the venue's flag was archived treat these trades as
+ordinary ones.
 
 ## Books That Lead Their Trades
 
@@ -344,12 +390,17 @@ to the shared level-image queue engine:
 - **Quantization and cached pricing clock:** implied APY is computed from
   `(price, expiry_ns - pricing_ts)` using `apy = price^(-YEAR / T) - 1` (using
   `1 - price` on `YT`) and rounded to `1e-5` (`0.001%` = `0.1 bp` APY, matching
-  `precision_decimal = 3`). While Socket.IO repeats cached prices unchanged
-  between clock refreshes, `pricing_ts` stays anchored at the start of the
-  cached image so unchanged levels never drift across bucket boundaries and
-  replenish consumed liquidity; once prices shift on a refresh, `pricing_ts`
-  advances to the new snapshot timestamp.
-- **Trade pricing and priority:** Replay schedules trades on receive time. The simulator uses the recorded block time to recover trade APY, falling back to receive time for older rows. Within a bucket, it projects resting limits to the trade clock for prints and to the current pricing clock for crossing snapshots. Only marketable orders fill, best price first and FIFO at equal prices.
+  `precision_decimal = 3`), the way Pendle does: down for makers who buy `YT`,
+  up for makers who sell it.
+- **Pricing clock:** Socket.IO does not send the time at which it priced an
+  image. Most makers post a round APY, so the simulator looks for the whole
+  second at which the prices land on round APYs, on each side of the book. If
+  none stands out, it keeps the receive time and allows for a clock up to
+  200 s older. The clock holds while the prices repeat, and a level Pendle
+  reprices alone gets its own clock. With 6 decimals, a small level is rounded
+  by more than a refresh moves it, so only larger levels or equal prices show
+  that an image repeats.
+- **Trade pricing and priority:** Replay schedules trades on receive time. The simulator uses the recorded block time to recover trade APY, falling back to receive time for older rows. Within a bucket, it projects resting limits to the trade clock. A print belongs to the level nearest its price once both are at the same time, allowing for the contract's rounding to a token unit on small trades. A level smaller than the print gets no wider margin than the print itself. Only marketable orders fill, best price first and FIFO at equal prices.
 - **Queue depth and refreshes:** Each snapshot replaces the full book, including
   omitted levels beyond the deepest displayed price. Orders join behind public
   quantity at their exact price. A print clears better depth and consumes up to
@@ -364,12 +415,13 @@ to the shared level-image queue engine:
 - **Exact-price depth and marketability:** the `Feed`, strategy orders, PnL
   marks, and fill reports stay in `accountingAsset` prices. Within each APY
   bucket, executable quantity is preserved per exact `accountingAsset` price
-  slice. Post-only admission, aggressive execution, and passive crossing fills
-  all apply the same exact-price marketability check (so a bid strictly below
-  an ask in the same APY bucket never fills on an unchanged ask, and an IOC
-  never consumes worse-priced slices at a better price). Resting passive orders
-  execute at their exact submitted `order.price`; crossing GTC and IOC orders
-  fill slice by slice at each slice's exact `accountingAsset` price.
+  slice. An IOC takes only the slices its exact price reaches, even within one
+  APY bucket, and never consumes worse-priced slices at a better price. A resting
+  order fixes an implied rate, so it fills at the price of that rate at the trade's
+  block time, not at the submitted `order.price`. As maturity nears, that carries
+  a `PT` bid and a `YT` ask past their submitted price, and the order manager
+  accepts it. A `PT` ask and a `YT` bid never fill past theirs. Its price must be strictly between 0 and 1, also in a replacement.
+  An IOC fills slice by slice, at each slice's exact `accountingAsset` price.
 - **Expiry:** as soon as simulated time reaches or passes `expiry_ns` (`T <= 0`,
   parsed from the instrument ID), snapshots, trades, and pending submissions or
   replacements invalidate the book and clear simulated liquidity even without a

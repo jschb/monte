@@ -1,5 +1,6 @@
 use crate::ValuationBatch;
 use crate::feed_indices::FeedIndices;
+use crate::pnl_mark::{DefaultPnlMarkError, with_default_pnl_mark_signals};
 #[cfg(feature = "profiling")]
 use crate::profile::{StrategyEngineProfile, profile_start, record_profile_counter};
 use crate::{
@@ -11,6 +12,7 @@ use monte_actors::{ActorOrderEvent, ActorOrderEventKind, OrderIntent, StrategyMo
 use monte_config::{PnlMarkSignalConfig, StrategyConfig};
 use monte_core::venue_capabilities::venue_capabilities_for_instrument;
 use monte_core::{ActorId, BookEvent, InstrumentId, SignalId, Timestamp};
+use monte_engine::BookReachError;
 use monte_execution::{
     LiveOrder, OrderEvent, OrderManager, OrderManagerError, OrderRequest, actor_order_status,
 };
@@ -193,6 +195,9 @@ pub struct StrategyEngine {
     pub order_manager: OrderManager,
     pub prod_strategy_id: u64,
     pub pnl_mark_signals: BTreeMap<InstrumentId, SignalId>,
+    /// What a matured instrument redeems for, in quote. It replaces the PnL
+    /// mark signal, whose book is gone. Only simulations fill it in.
+    pub redemption_prices: BTreeMap<InstrumentId, f64>,
     pub(crate) resting_order_sync: RestingOrderSync,
     /// Set while an unseeded feed holds the strategy back, so the cycle that
     /// releases it evaluates every Actor.
@@ -312,8 +317,10 @@ impl<'a> CycleNotifications<'a> {
 pub enum StrategyEngineBuildError {
     Strategy(StrategyBuildError),
     SignalGraph(SignalGraphBuildError),
+    BookReach(BookReachError),
     MissingPnlMarkSignal,
     MissingPnlMarkSignalForInstrument(InstrumentId),
+    DefaultPnlMark(DefaultPnlMarkError),
     UnknownPnlMarkSignal(SignalId),
 }
 
@@ -322,10 +329,12 @@ impl fmt::Display for StrategyEngineBuildError {
         match self {
             Self::Strategy(error) => error.fmt(f),
             Self::SignalGraph(error) => error.fmt(f),
+            Self::BookReach(error) => error.fmt(f),
             Self::MissingPnlMarkSignal => write!(
                 f,
-                "missing PnL mark: set strategy.pnl_mark_signal or configure at least one Actor valuation"
+                "missing PnL mark: set strategy.pnl_mark_signal or configure at least one Actor"
             ),
+            Self::DefaultPnlMark(error) => error.fmt(f),
             Self::MissingPnlMarkSignalForInstrument(instrument) => {
                 write!(f, "missing PnL mark for instrument {instrument}")
             }
@@ -356,12 +365,17 @@ impl StrategyEngine {
         options: &RuntimeBuildOptions,
         signal_registry: &SignalRegistry,
     ) -> Result<Self, StrategyEngineBuildError> {
+        let config = &with_default_pnl_mark_signals(config, options.starting_positions.keys())
+            .map_err(StrategyEngineBuildError::DefaultPnlMark)?;
         let mut market_data = MarketDataEngine::from_signal_configs_and_feeds(
             &config.signals,
             &config.feeds,
             signal_registry,
         )?;
         market_data.apply_feed_settings(&config.feed_settings);
+        market_data
+            .check_book_reach()
+            .map_err(StrategyEngineBuildError::BookReach)?;
         let strategy = StrategyRuntime::from_config(config, options)?;
         for instrument in strategy.traded_instruments() {
             market_data.set_feed_seed_on_scalar(&instrument, false);
@@ -392,6 +406,7 @@ impl StrategyEngine {
             order_manager: order_manager_from_options(options),
             prod_strategy_id: options.prod_strategy_id,
             pnl_mark_signals,
+            redemption_prices: BTreeMap::new(),
             resting_order_sync: RestingOrderSync::Full,
             held_for_unseeded_feeds: false,
             feed_indices,
@@ -480,12 +495,17 @@ impl StrategyEngine {
     /// operator sees when a strategy has not started. Each is listed while
     /// it holds the strategy, as `feeds_valid` judges it.
     pub fn unseeded_feeds(&self) -> Vec<&InstrumentId> {
-        self.unseeded_feeds_in(&self.market_data)
+        self.feed_indices
+            .needs_unmet(&self.market_data, &self.market_data)
     }
 
-    /// The same, against a market data engine shared with other strategies.
-    pub fn unseeded_feeds_in(&self, shared: &MarketDataEngine) -> Vec<&InstrumentId> {
-        self.feed_indices.needs_unmet(&self.market_data, shared)
+    /// The feeds whose book the strategy needs and `market_data`, its own
+    /// engine or one shared with other strategies, does not have. Unlike
+    /// [`Self::unseeded_feeds`], a feed that has gone silent since it seeded is
+    /// not one.
+    pub fn feeds_without_book_in(&self, market_data: &MarketDataEngine) -> Vec<&InstrumentId> {
+        self.feed_indices
+            .needed_books_missing(&self.market_data, market_data)
     }
 
     #[cfg(feature = "profiling")]
@@ -836,13 +856,31 @@ impl StrategyEngine {
     /// The hold also counts as the feed going invalid for order events, which
     /// otherwise learn it only from the next market data cycle: a silent feed
     /// brings none, and a fill racing these cancels would wake the Actors.
+    /// Likewise the first valid cycle evaluates every Actor, even if no cycle
+    /// ran during the hold and the update that ends it moves nothing.
     pub fn cancel_all_for_invalid_feed(
         &mut self,
         timestamp: Timestamp,
         trigger: ActionTriggerType,
     ) -> Result<StrategyEngineCycle, OrderManagerError> {
         self.feed_invalid_since_seen_valid = self.feeds_seen_valid;
+        self.held_for_unseeded_feeds = true;
         self.cancel_all_open_orders(timestamp, trigger)
+    }
+
+    /// [`Self::cancel_all_for_invalid_feed`] for a strategy in a batch run,
+    /// against the signals and books it shares with the others.
+    pub fn cancel_all_for_invalid_feed_with_context(
+        &mut self,
+        timestamp: Timestamp,
+        trigger: ActionTriggerType,
+        fair_values: &BTreeMap<SignalId, SignalSnapshot>,
+        books: &BTreeMap<InstrumentId, BookEvent>,
+    ) -> Result<StrategyEngineCycle, OrderManagerError> {
+        self.feed_invalid_since_seen_valid = self.feeds_seen_valid;
+        self.held_for_unseeded_feeds = true;
+        let with_empty = self.with_empty_books(books).into_owned();
+        self.cancel_all_open_orders_from(timestamp, trigger, fair_values, &with_empty)
     }
 
     fn cancel_all_open_orders(
@@ -852,13 +890,23 @@ impl StrategyEngine {
     ) -> Result<StrategyEngineCycle, OrderManagerError> {
         let fair_values = self.signal_snapshots();
         let books = self.aggregate_books();
-        let pnl_mark_values = self.pnl_mark_values_from(&fair_values);
+        self.cancel_all_open_orders_from(timestamp, trigger_type, &fair_values, &books)
+    }
+
+    fn cancel_all_open_orders_from(
+        &mut self,
+        timestamp: Timestamp,
+        trigger_type: ActionTriggerType,
+        fair_values: &BTreeMap<SignalId, SignalSnapshot>,
+        books: &BTreeMap<InstrumentId, BookEvent>,
+    ) -> Result<StrategyEngineCycle, OrderManagerError> {
+        let pnl_mark_values = self.pnl_mark_values_from(fair_values);
         let metrics = self.mark_to_pnl_mark_values(pnl_mark_values.as_ref(), timestamp);
         let CycleActions {
             order_intents,
             order_requests,
             action_records,
-        } = self.cancel_all_open_orders_with(timestamp, trigger_type, &fair_values, &books)?;
+        } = self.cancel_all_open_orders_with(timestamp, trigger_type, fair_values, books)?;
 
         Ok(StrategyEngineCycle {
             signal_notifications: Vec::new(),
@@ -1819,6 +1867,10 @@ impl StrategyEngine {
     ) -> Option<BTreeMap<InstrumentId, f64>> {
         let mut valuations = BTreeMap::new();
         for (instrument, signal_id) in &self.pnl_mark_signals {
+            if let Some(price) = self.redemption_prices.get(instrument) {
+                valuations.insert(instrument.clone(), *price);
+                continue;
+            }
             let snapshot = fair_values.get(signal_id)?;
             if !snapshot.is_valid {
                 return None;
@@ -2252,20 +2304,12 @@ fn pnl_mark_signals_for_config(
     config: &StrategyConfig,
     options: &RuntimeBuildOptions,
 ) -> Result<BTreeMap<InstrumentId, SignalId>, StrategyEngineBuildError> {
-    if let Some(pnl_mark_signal) = &config.pnl_mark_signal {
-        return normalize_pnl_mark_signal(pnl_mark_signal, config, options);
-    }
-
-    let mut valuations = BTreeMap::new();
-    for actor in &config.actors {
-        valuations
-            .entry(actor.instrument().clone())
-            .or_insert_with(|| actor.valuation().clone());
-    }
-    if valuations.is_empty() {
-        return Err(StrategyEngineBuildError::MissingPnlMarkSignal);
-    }
-    Ok(valuations)
+    // `with_default_pnl_mark_signals` has filled in an unset one.
+    let pnl_mark_signal = config
+        .pnl_mark_signal
+        .as_ref()
+        .ok_or(StrategyEngineBuildError::MissingPnlMarkSignal)?;
+    normalize_pnl_mark_signal(pnl_mark_signal, config, options)
 }
 
 fn normalize_pnl_mark_signal(
@@ -2328,7 +2372,7 @@ fn actor_order_event_from_execution(event: &OrderEvent, order: &LiveOrder) -> Ac
 
 fn order_manager_from_options(options: &RuntimeBuildOptions) -> OrderManager {
     let mut manager = OrderManager::new(options.strategy_id.clone())
-        .with_kalshi_count_fixed_at_intent(options.kalshi_count_fixed_at_intent)
+        .with_modify_total_fixed_at_intent(options.modify_total_fixed_at_intent)
         .with_cancel_identifier(options.default_cancel_identifier);
     for (instrument, cancel_identifier) in &options.cancel_identifiers {
         manager =

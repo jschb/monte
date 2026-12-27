@@ -11,9 +11,19 @@ import tarfile
 from tempfile import TemporaryDirectory
 import threading
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
-from monte.signal_sampling import BookSampler, SignalSamplingSpec
+from monte.fitting import read_sample_table
+from monte.signal_sampling import (
+    BookSampler,
+    ClockSampler,
+    EndSampler,
+    SignalSampling,
+    SignalSamplingSpec,
+    TimeLookahead,
+    TradeSampler,
+    load_npy_samples,
+)
 from monte.signal_sampling.historical_research import (
     HistoricalResearchClient,
     HistoricalResearchConfig,
@@ -23,7 +33,8 @@ from monte.signal_sampling.historical_research import (
     _run_checked,
     partitions_for_range,
 )
-from monte.signals import Midpoint
+from monte.signal_sampling.sampling import _sampling_command_and_binary, _sampling_env
+from monte.signals import BlockchainAttr, BookField, Midpoint, Now
 from monte.strategy import (
     Quoter,
     SimulationCase,
@@ -34,6 +45,7 @@ from monte.strategy import (
     StrategySimulation,
     StrategySimulationBatch,
 )
+from tests.simulator_latency import receive_latency
 
 
 def _as_service_user(command: str, user: str = "monte") -> str:
@@ -312,20 +324,19 @@ class HistoricalResearchTests(unittest.TestCase):
             )
             self.assertIsNotNone(uploaded_spec)
             assert uploaded_spec is not None
-            self.assertEqual(
-                uploaded_spec["output_path"],
-                "/data/historical_outputs/coinbase_demo/samples.csv",
-            )
+            remote_dir, _, table = str(uploaded_spec["output_path"]).rpartition("/")
+            self.assertRegex(remote_dir, r"^/data/historical_outputs/coinbase_demo_[0-9a-f]{32}$")
+            self.assertEqual(table, "samples.csv")
 
             raw_ssh_commands = [command[-1] for command in commands if command[0] == "ssh"]
             self.assertTrue(
                 any(command.startswith("mkdir -m 0700 /tmp/monte-research-") for command in raw_ssh_commands)
             )
             install_cmd = next(
-                command for command in raw_ssh_commands if "mkdir -p /data/historical_outputs/coinbase_demo" in command
+                command for command in raw_ssh_commands if f"mkdir -p {remote_dir}" in command
             )
-            self.assertIn("sudo -u monte -H sh -c 'mkdir -p /data/historical_outputs/coinbase_demo'", install_cmd)
-            self.assertIn("sudo -u monte -H sh -c 'cat > /data/historical_outputs/coinbase_demo/spec.json'", install_cmd)
+            self.assertIn(f"sudo -u monte -H sh -c 'mkdir -p {remote_dir}'", install_cmd)
+            self.assertIn(f"sudo -u monte -H sh -c 'cat > {remote_dir}/spec.json'", install_cmd)
             self.assertIn("rm -rf /tmp/monte-research-", install_cmd)
             # scp uploads go only to the private staging dir, never directly into /data/historical_outputs.
             scp_uploads = [command[-1] for command in commands if command[0] == "scp" and str(command[-1]).startswith("monte@")]
@@ -355,9 +366,65 @@ class HistoricalResearchTests(unittest.TestCase):
             remote_run = next(command for command in ssh_commands if "target/release/signal_sampling" in command)
             self.assertNotIn("scripts/signal_sampling/historical_research.py prefetch", remote_run)
             self.assertIn(
-                "MARKET_DATA_ROOT=/data/market_data/tok target/release/signal_sampling --spec /data/historical_outputs/coinbase_demo/spec.json",
+                f"MARKET_DATA_ROOT=/data/market_data/tok target/release/signal_sampling --spec {remote_dir}/spec.json",
                 remote_run,
             )
+            # The folder is removed only once the samples are copied back.
+            self.assertEqual(commands[-2][0], "scp")
+            self.assertEqual(_as_service_user(commands[-1][-1]), f"rm -rf -- {remote_dir}")
+
+    def test_each_sampling_gets_its_own_remote_folder(self) -> None:
+        mid = Midpoint("COINBASE.MONUSD")
+        client = RemoteHistoricalResearchClient(RemoteHistoricalResearchConfig(host="research", colo="fal"))
+
+        def folder(name: str | None) -> str:
+            spec = SignalSamplingSpec(
+                name=name,
+                signals=[mid],
+                output_signals=[mid],
+                samplers=[BookSampler("COINBASE.MONUSD")],
+                start_ts=0,
+                end_ts=100,
+            )
+            with patch.object(client, "_upload_remote_files", side_effect=StopIteration) as upload:
+                with self.assertRaises(StopIteration):
+                    client.sample_signals(spec, output_path="samples.csv")
+            remote_dir = upload.call_args.args[1][0]
+            parent, _, job_id = remote_dir.rpartition("/")
+            self.assertEqual(parent, "/data/historical_outputs")
+            return job_id
+
+        for name in ("baseline", None, "...", "n" * 300, "\u00e9" * 300):
+            with self.subTest(name=name):
+                first, second = folder(name), folder(name)
+                self.assertNotEqual(first, second)
+                self.assertLessEqual(len(first.encode()), 255)
+
+    def test_failed_remote_sampling_keeps_its_folder(self) -> None:
+        mid = Midpoint("COINBASE.MONUSD")
+        spec = SignalSamplingSpec(
+            name="baseline",
+            signals=[mid],
+            output_signals=[mid],
+            samplers=[BookSampler("COINBASE.MONUSD")],
+            start_ts=0,
+            end_ts=100,
+        )
+        client = RemoteHistoricalResearchClient(RemoteHistoricalResearchConfig(host="research", colo="fal"))
+        commands: list[list[str]] = []
+
+        def failing_copy(argv: list[str]) -> subprocess.CompletedProcess[str]:
+            commands.append(argv)
+            if argv[0] == "scp" and str(argv[-1]).endswith("samples.csv"):
+                raise RuntimeError("copy failed")
+            return subprocess.CompletedProcess(argv, 0, "", "")
+
+        with TemporaryDirectory() as tmp, contextlib.redirect_stdout(io.StringIO()):
+            with self.assertRaisesRegex(RuntimeError, "copy failed"):
+                client.sample_signals(
+                    spec, output_path=Path(tmp) / "samples.csv", prefetch=False, runner=failing_copy
+                )
+        self.assertFalse(any("rm -rf -- " in command[-1] for command in commands))
 
     def test_remote_sampling_can_skip_prefetch(self) -> None:
         with TemporaryDirectory() as tmp:
@@ -416,10 +483,106 @@ class HistoricalResearchTests(unittest.TestCase):
                 "no prefetch runs on the host",
             )
             remote_run = next(command for command in ssh_commands if "target/release/signal_sampling" in command)
-            self.assertIn(
-                "MARKET_DATA_ROOT=/data/market_data/fal target/release/signal_sampling --spec /data/historical_outputs/coinbase_demo/spec.json",
+            self.assertRegex(
                 remote_run,
+                "MARKET_DATA_ROOT=/data/market_data/fal target/release/signal_sampling "
+                "--spec /data/historical_outputs/coinbase_demo_[0-9a-f]{32}/spec.json",
             )
+
+    def test_remote_npy_sampling_matches_a_local_run(self) -> None:
+        """Runs every remote command on this machine, with the real binary."""
+        repo = Path(__file__).resolve().parents[1]
+        instrument = "KURU1.MONUSDC"
+        price = BookField(instrument, "bid", "price", 0)
+        outputs = [Now(), BlockchainAttr(instrument, "TransactionHash"), price, BlockchainAttr(instrument, "BlockNumber")]
+        spec = SignalSamplingSpec(
+            name="typed",
+            signals=outputs,
+            output_signals=outputs,
+            samplers=[ClockSampler(1000), TradeSampler(instrument)],
+            lookaheads=[TimeLookahead(price, 5)],
+            init_ts="2026-06-29T01:00:00Z",
+            start_ts="2026-06-29T01:00:10Z",
+            end_ts="2026-06-29T01:01:00Z",
+            output_format="npy",
+        )
+
+        def run_locally(argv: list[str]) -> subprocess.CompletedProcess[str]:
+            if argv[0] == "ssh":
+                command = ["sh", "-c", argv[-1].replace("sudo -u monte -H ", "")]
+            else:
+                paths = [path.removeprefix("local:") for path in argv[-2:]]
+                command = ["cp", *(["-r"] if "-r" in argv else []), *paths]
+            return subprocess.run(command, check=True, capture_output=True, text=True)
+
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            market_data = repo / "tests/fixtures/market_data"
+            env = {"MARKET_DATA_ROOT": market_data, "SIGNAL_SAMPLING_ROOT": root / "local"}
+            (local_path,) = SignalSampling.run(spec, env=env).output_paths
+            (binary,), _ = _sampling_command_and_binary(None, _sampling_env(None))
+            client = RemoteHistoricalResearchClient(
+                RemoteHistoricalResearchConfig(
+                    host="local",
+                    colo="fal",
+                    repo_path=repo,
+                    market_data_root=market_data,
+                    remote_output_root=root / "remote",
+                    signal_sampling_command=binary,
+                )
+            )
+            remote_path, sharded_path = root / "copied" / "remote", root / "copied" / "sharded"
+            with contextlib.redirect_stdout(io.StringIO()):
+                client.sample_signals(spec, output_path=remote_path, prefetch=False, runner=run_locally)
+                client.sample_signals_sharded(
+                    spec,
+                    output_path=sharded_path,
+                    shard_duration_seconds=7,
+                    lookahead_padding_seconds=6,
+                    init_lookback_seconds=60,
+                    prefetch=False,
+                    runner=run_locally,
+                )
+
+            self.assertEqual(list((root / "remote").iterdir()), [])
+            files = {path.name: path.read_bytes() for path in local_path.iterdir()}
+            self.assertEqual(len(files), 7)
+            self.assertEqual({path.name: path.read_bytes() for path in remote_path.iterdir()}, files)
+            # A string that spans shards is stored once in each, so compare values.
+            local, sharded = load_npy_samples(local_path), load_npy_samples(sharded_path)
+            self.assertGreater(len(local.ts), 50)
+            self.assertEqual(sharded.ts.tolist(), local.ts.tolist())
+            self.assertEqual(sharded.schema, local.schema)
+            self.assertEqual(sharded.values.tobytes(), local.values.tobytes())
+            for ours, theirs in zip(sharded.arrays(), local.arrays(), strict=True):
+                self.assertEqual(repr(ours.tolist()), repr(theirs.tolist()))
+            self.assertTrue(read_sample_table(sharded_path).equals(read_sample_table(local_path)))
+            self.assertEqual({path.name for path in remote_path.parent.iterdir()}, {"remote", "sharded"})
+
+            # A remote copy can replace a local managed table without touching
+            # its metadata. The next local run must restore the original window.
+            shorter = {**spec.to_dict(), "end_ts": "2026-06-29T01:00:30Z"}
+            with contextlib.redirect_stdout(io.StringIO()):
+                client.sample_signals(shorter, output_path=local_path, prefetch=False, runner=run_locally)
+            self.assertLess(len(load_npy_samples(local_path).ts), len(local.ts))
+            with contextlib.redirect_stderr(io.StringIO()):
+                self.assertNotIn("reused sampling", SignalSampling.run(spec, env=env).stdout)
+            self.assertEqual(load_npy_samples(local_path).ts.tolist(), local.ts.tolist())
+
+            taken = root / "samples.csv"
+            taken.touch()
+            with self.assertRaisesRegex(ValueError, "npy output needs a directory"):
+                client.sample_signals(spec, output_path=taken, runner=self.fail)
+
+            csv_spec = spec.to_dict()
+            del csv_spec["output_format"]
+            with self.assertRaisesRegex(ValueError, "CSV output needs a file"):
+                client.sample_signals(csv_spec, output_path=remote_path, runner=self.fail)
+            csv_spec["output_format"] = "csv"
+            with self.assertRaisesRegex(ValueError, "CSV output needs a file"):
+                client.sample_signals_sharded(
+                    csv_spec, output_path=remote_path, shard_duration_seconds=7, runner=self.fail
+                )
 
     def test_remote_sampling_sharded_trims_overlaps_and_concatenates_csv(self) -> None:
         with TemporaryDirectory() as tmp:
@@ -511,6 +674,45 @@ class HistoricalResearchTests(unittest.TestCase):
                     ),
                 ],
             )
+
+    def test_remote_sampling_sharded_rejects_end_sampler(self) -> None:
+        instrument = "COINBASE.MONUSD"
+        mid = Midpoint(instrument)
+        client = RemoteHistoricalResearchClient(
+            RemoteHistoricalResearchConfig(
+                host="hetzner",
+                user="monte",
+                repo_path="/srv/monte",
+                colo="fal",
+                remote_output_root="/data/historical_outputs",
+            )
+        )
+        runner = Mock()
+        with TemporaryDirectory() as tmp:
+            output_path = Path(tmp) / "samples.csv"
+            for samplers in (
+                [EndSampler()],
+                [BookSampler(instrument, bbo_price_only=True), EndSampler()],
+            ):
+                spec = SignalSamplingSpec(
+                    signals=[mid],
+                    output_signals=[mid],
+                    samplers=samplers,
+                    start_ts=0,
+                    end_ts=10_000_000_000,
+                )
+                with self.subTest(samplers=samplers), self.assertRaisesRegex(
+                    ValueError, "EndSampler"
+                ):
+                    client.sample_signals_sharded(
+                        spec,
+                        output_path=output_path,
+                        shard_duration_seconds=4,
+                        prefetch=False,
+                        runner=runner,
+                    )
+            self.assertFalse(output_path.exists())
+        runner.assert_not_called()
 
     def test_remote_sampling_sharded_parallel_prefetches_once_runs_concurrently_and_preserves_order(
         self,
@@ -749,7 +951,7 @@ class HistoricalResearchTests(unittest.TestCase):
                 start_ns=1782018000000000000,
                 end_ns=1782018300000000000,
                 output=output,
-                simulator=SimulatorConfig("KURU1.MONUSDC", 0, 0),
+                simulator=SimulatorConfig("KURU1.MONUSDC", receive_latency(0)),
                 instruments=["KURU1.MONUSDC", "COINBASE.MONUSD"],
                 tick_sizes={"KURU1.MONUSDC": 0.000001},
             )
@@ -808,14 +1010,22 @@ class HistoricalResearchTests(unittest.TestCase):
                     uploaded_files[local_path.name] = json.loads(
                         local_path.read_text(encoding="utf-8")
                     )
-                return subprocess.CompletedProcess(argv, 0, "", "")
+                stderr = ""
+                if "summary.json" in argv[-1] and argv[0] == "ssh":
+                    stderr = "Compiling monte\nMONTE_SIM_WARNING: no recorded tick\n"
+                return subprocess.CompletedProcess(argv, 0, "", stderr)
 
             stdout = io.StringIO()
             # CSVs an earlier run left that this one does not ask for.
             for name in ("actions.csv", "responses.csv"):
                 (root / name).write_text("stale\n", encoding="utf-8")
-            with contextlib.redirect_stdout(stdout):
+            with (
+                contextlib.redirect_stdout(stdout),
+                self.assertWarnsRegex(UserWarning, "^no recorded tick$") as warned,
+            ):
                 result = client.run_simulation(simulation, runner=fake_runner)
+            self.assertEqual(warned.filename, __file__)
+            self.assertIn("MONTE_SIM_WARNING: no recorded tick", result.stderr)
 
             self.assertEqual(
                 result.summary["instr_stats"]["KURU1.MONUSDC"]["num_submit_attempts"],
@@ -989,9 +1199,9 @@ class HistoricalResearchTests(unittest.TestCase):
         )
         end_ns = 1782018300000000000
         for simulators, lookahead_ms in (
-            ({"simulator": {"fill_delta_vs_md_ms": -50}}, 50),
-            ({"simulators": [{"fill_delta_vs_md_ms": -20}, {"fill_delta_vs_md_ms": -50}, {}]}, 50),
-            ({"simulator": {"fill_delta_vs_md_ms": 20}}, 0),
+            ({"simulator": {"latency_model": {"fill_delta_vs_md_ms": -50}}}, 50),
+            ({"simulators": [{"latency_model": {"fill_delta_vs_md_ms": -20}}, {"latency_model": {"fill_delta_vs_md_ms": -50}}, {}]}, 50),
+            ({"simulator": {"latency_model": {"fill_delta_vs_md_ms": 20}}}, 0),
         ):
             with self.subTest(simulators=simulators):
                 commands: list[list[str]] = []
@@ -1049,7 +1259,7 @@ class HistoricalResearchTests(unittest.TestCase):
                 market_data_root=Path("/local/market_data"),
                 start_ns=1782018000000000000,
                 end_ns=1782018300000000000,
-                simulator=SimulatorConfig("KURU1.MONUSDC", 0, 0),
+                simulator=SimulatorConfig("KURU1.MONUSDC", receive_latency(0)),
                 instruments=["KURU1.MONUSDC", "COINBASE.MONUSD"],
                 tick_sizes={"KURU1.MONUSDC": 0.000001},
                 config_json=root / "simulation.json",
@@ -1139,15 +1349,23 @@ class HistoricalResearchTests(unittest.TestCase):
                     uploaded_files[local_path.name] = json.loads(
                         local_path.read_text(encoding="utf-8")
                     )
-                return subprocess.CompletedProcess(argv, 0, "", "")
+                stderr = ""
+                if "summary.json" in argv[-1] and argv[0] == "ssh":
+                    stderr = "Compiling monte\nMONTE_SIM_WARNING: no recorded tick\n"
+                return subprocess.CompletedProcess(argv, 0, "", stderr)
 
             # CSVs an earlier run of edge_2 left, which this one does not ask for.
             (root / "edge_2").mkdir()
             for name in ("actions.csv", "responses.csv", "fills.csv", "states.csv"):
                 (root / "edge_2" / name).write_text("stale\n", encoding="utf-8")
             stdout = io.StringIO()
-            with contextlib.redirect_stdout(stdout):
+            with (
+                contextlib.redirect_stdout(stdout),
+                self.assertWarnsRegex(UserWarning, "^no recorded tick$") as warned,
+            ):
                 result = client.run_simulation_batch(batch, runner=fake_runner)
+            self.assertEqual(warned.filename, __file__)
+            self.assertIn("MONTE_SIM_WARNING: no recorded tick", result.stderr)
 
             self.assertEqual(result.summary, summary)
             self.assertEqual(

@@ -28,8 +28,8 @@ than deeper prices. See `QueueModel::for_instrument` in
 | Travix | Changes | Unmeasured | none (provisional) |
 | Upbit | Top 30 images every ~100 ms | Mixed | 60 ms |
 | HelloTrade | Image of visible levels, every message | Trades first | none |
-| Binance (spot, perpetual) | Changes every 100 ms (image of 20 levels before 2026-10-28) | Trades first | none |
-| Bitget (spot, perpetual) | Changes every 20 ms | Trades first | none |
+| Binance (spot, perpetual) | Real-time BBO and 100 ms changes (image of 20 levels before 2026-10-28) | Book usually first | 10 ms |
+| Bitget (spot, perpetual) | Real-time BBO and 20 ms changes | Mixed | 10 ms |
 | Bybit (spot, perpetual) | Changes every 20 ms | Trades first | none |
 | Coinbase | Changes | Book usually first | 100 ms |
 | Extended (spot, perpetual) | Changes (100 ms full + 10 ms BBO) | Mixed (7/9 trades first, 2/9 book first up to 3.2 ms) | 5 ms |
@@ -39,7 +39,7 @@ than deeper prices. See `QueueModel::for_instrument` in
 | [Kalshi](../../venues/market-data/kalshi.md) (Event, Perp) | Changes | Unmeasured | 5 ms provisional |
 | Kraken (spot) | Changes | Trades first | none |
 | Kraken Futures | Changes | Mixed, book leads by up to 52.314 ms | 53 ms |
-| Lighter | Changes | Trades first | none |
+| Lighter | Changes (50 ms full + per-nonce BBO) | Book usually first | 15 ms |
 | OKX (spot, swap) | Changes every 100 ms | Trades first | none |
 | Pendle LOB | Full APY-keyed limit-order images (~5 s) | Unmeasured | none (provisional) |
 | Polymarket (prediction market) | Changes (`price_change`) + post-match `book` | Book first (90–95% of trades, p50 21.6 ms, p90 39.5 ms) | 50 ms |
@@ -242,6 +242,11 @@ cancel risk came from the busiest hour, 14:00 UTC.
 
 ### Binance (spot and perpetual)
 
+- **Book first since 2026-12-13,** when the recorder began merging
+  `@bookTicker`. In one to four minutes of each of BTC, DOGE and LINK on
+  2026-12-26, 1,445 of 1,629 matched perpetual trades and 88 of 120 spot trades
+  came after the drop of their level, 99 in 100 of them within 4.3 ms.
+  The figures below predate it, when trades came first.
 - **Perpetual diff-depth: trades first.** A diff carries the exchange's
   transaction time, as trades do. In 7.8 hours of ETHUSDT perp on 2026-11-19
   from 13:30 UTC, no diff stamped after a trade arrived before it, out of
@@ -271,8 +276,12 @@ cancel risk came from the busiest hour, 14:00 UTC.
 
 ### Bitget (spot and perpetual)
 
-- **Trades first.** Measured on live `BTCUSDT` spot and USDT-settled linear
-  perpetual streams on 2026-12-07: `publicTrade` publishes with ~1 ms median
+- **Mixed since 2026-12-13,** when the recorder began merging `books1`. In one
+  minute of each of BTC, DOGE and LINK on 2026-12-26, 41 of 98 matched
+  perpetual trades and 55 of 96 spot trades came after the drop of their level,
+  by up to 7.5 ms.
+- **Trades first before that.** Measured on live `BTCUSDT` spot and USDT-settled
+  linear perpetual streams on 2026-12-07: `publicTrade` publishes with ~1 ms median
   venue lag (`outer_ts - T` p50 1 ms, p99 2–5 ms), while `books50` pushes
   incremental updates on a 20 ms cadence. Across 238 spot trades and 1,771
   perpetual trades over 25 s each, 100.0% arrived with `T >= last_book_ts`
@@ -281,7 +290,7 @@ cancel risk came from the busiest hour, 14:00 UTC.
   leaving depth; zero [locked (`best_bid == best_ask`) or crossed](../../trading-primer.md#7-quant-jargon-cheat-sheet)
   books across 3,155 spot packets and 3,875 perpetual packets in the 65 s
   validation recordings.
-- **Book lead:** none (`0`).
+- **Book lead:** 10 ms.
 
 ### Bybit (spot and perpetual)
 
@@ -303,8 +312,11 @@ cancel risk came from the busiest hour, 14:00 UTC.
 
 ### Lighter
 
-- **Trades first.** 2,589 of 2,592 matched BTC trades came first, their
-  changes within 143 ms.
+- **Book first since 2026-12-13,** when the recorder began merging `ticker`.
+  In two to four minutes of each of seven perpetuals on 2026-12-26, 1,164 of
+  1,390 trades came after the drop of their level, by up to 13.7 ms.
+- **Trades first before that.** 2,589 of 2,592 matched BTC trades came first,
+  their changes within 143 ms.
 
 ### Extended
 

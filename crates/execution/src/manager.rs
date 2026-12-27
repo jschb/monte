@@ -1,6 +1,6 @@
 use crate::transitions::{
-    apply_accepted, apply_cancel_accepted, apply_cancel_rejected, apply_expired, apply_fill,
-    apply_left_book, apply_rejected, validate_positive_finite,
+    add_better_price_shares, apply_accepted, apply_cancel_accepted, apply_cancel_rejected,
+    apply_expired, apply_fill, apply_left_book, apply_rejected, validate_positive_finite,
 };
 use crate::{
     CancelOrderIdentifier, CancelOrderRequest, LiveOrder, OrderEvent, OrderManagerError,
@@ -8,7 +8,7 @@ use crate::{
 };
 use monte_actors::{ActorOrderStatus, InFlightIoc, OrderIntent, RestingOrder};
 use monte_core::OrderIdBuffer;
-use monte_core::venue_capabilities::venue_capabilities_for_instrument;
+use monte_core::venue_capabilities::{modify_total_rule, venue_capabilities_for_instrument};
 use monte_core::{
     ActorId, InstrumentId, InternalOrderId, OrderType, Side, StrategyId, TimeInForce, Timestamp,
 };
@@ -36,7 +36,7 @@ pub struct OrderManager {
     next_nonce: u64,
     id_buffers: [OrderIdBuffer; 2],
     undo_scratch: Vec<OrderUndo>,
-    kalshi_count_fixed_at_intent: bool,
+    modify_total_fixed_at_intent: bool,
     default_cancel_identifier: CancelOrderIdentifier,
     cancel_identifiers_by_instrument: BTreeMap<InstrumentId, CancelOrderIdentifier>,
     orders: OrderStore,
@@ -76,7 +76,7 @@ impl OrderManager {
             next_nonce: 1,
             id_buffers: Default::default(),
             undo_scratch: Vec::new(),
-            kalshi_count_fixed_at_intent: false,
+            modify_total_fixed_at_intent: false,
             default_cancel_identifier: CancelOrderIdentifier::default(),
             cancel_identifiers_by_instrument: BTreeMap::new(),
             orders: OrderStore::default(),
@@ -87,10 +87,11 @@ impl OrderManager {
         }
     }
 
-    /// In simulation the intent fixes the Kalshi amend count immediately.
-    /// Live, the worker computes it later using its own fill state.
-    pub fn with_kalshi_count_fixed_at_intent(mut self, enabled: bool) -> Self {
-        self.kalshi_count_fixed_at_intent = enabled;
+    /// In simulation the intent fixes a modify's total quantity immediately
+    /// ([`modify_total_rule`]). Live, the worker computes it later using its
+    /// own fill state.
+    pub fn with_modify_total_fixed_at_intent(mut self, enabled: bool) -> Self {
+        self.modify_total_fixed_at_intent = enabled;
         self
     }
 
@@ -568,10 +569,19 @@ impl OrderManager {
                     left_book,
                     ..
                 } => {
+                    let simulated = self.modify_total_fixed_at_intent;
+                    let before = (order.quantity, order.remaining_quantity);
+                    if !simulated && !order.fill_ids.contains(fill_id) {
+                        add_better_price_shares(order, *price, *quantity);
+                    }
                     let filled = apply_fill(
                         order, *timestamp, fill_id, *liquidity, *side, *price, *quantity,
                         *fee_quote,
-                    )?;
+                    )
+                    .inspect_err(|_| {
+                        // A refused fill brings no shares.
+                        (order.quantity, order.remaining_quantity) = before;
+                    })?;
                     if filled && *left_book {
                         apply_left_book(order, *timestamp);
                     }
@@ -599,7 +609,7 @@ impl OrderManager {
         let changed = index_update.changed;
         self.apply_resting_index_update(index_update);
         if changed && let OrderEvent::Filled { quantity, .. } = &event {
-            self.adjust_kalshi_amend_quantity(&internal_order_id, *quantity);
+            self.adjust_modify_total(&internal_order_id, *quantity);
             self.orders.archive_fill(&internal_order_id);
         }
         Ok(changed.then_some(event))
@@ -701,15 +711,22 @@ impl OrderManager {
         }))
     }
 
-    /// Kalshi amends specify a cumulative maximum. A late fill on a replaced
-    /// order consumes capacity on successors whose count is fixed. The fill itself
+    /// Some venues' modifies name a total quantity. A late fill on a replaced
+    /// order consumes capacity on successors whose total is fixed. The fill itself
     /// belongs only to the original order, including its fee and execution price.
-    fn adjust_kalshi_amend_quantity(&mut self, id: &InternalOrderId, quantity: f64) {
+    /// Live, only Kalshi orders are adjusted.
+    fn adjust_modify_total(&mut self, id: &InternalOrderId, quantity: f64) {
         let original = &self.orders[id];
-        if original.replaced_by.is_none()
-            || (!self.kalshi_count_fixed_at_intent && original.status != OrderStatus::Canceled)
-            || !original.instrument.as_str().starts_with("KALSHI.")
-        {
+        if original.replaced_by.is_none() {
+            return;
+        }
+        let adjusts = if self.modify_total_fixed_at_intent {
+            modify_total_rule(&original.instrument).is_some()
+        } else {
+            original.status == OrderStatus::Canceled
+                && original.instrument.as_str().starts_with("KALSHI.")
+        };
+        if !adjusts {
             return;
         }
         let mut next = original.replaced_by.clone();
@@ -717,8 +734,8 @@ impl OrderManager {
             let Some(child) = self.orders.get_mut(&child_id) else {
                 break;
             };
-            // Only simulation fixes the count before the worker sees the fill.
-            if !self.kalshi_count_fixed_at_intent && child.venue_order_id.is_none() {
+            // Only simulation fixes the total before the worker sees the fill.
+            if !self.modify_total_fixed_at_intent && child.venue_order_id.is_none() {
                 break;
             }
             if child.is_open() {

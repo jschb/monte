@@ -21,7 +21,7 @@ use monte_core::{InstrumentId, SignalId};
 use monte_feed::{FeedBookUpdate, FeedMultiLevelBookUpdate, FeedTradeUpdate};
 
 use crate::{
-    BuildError, MutableSignalState, Signal, SignalContext, SignalUpdate, SignalValue, required_id,
+    BuildError, MutableSignalState, Signal, SignalContext, SignalUpdate, SignalValue, ValueType, required_id,
     required_string_param,
 };
 
@@ -87,6 +87,10 @@ impl Signal for MarketDataCounterSignal {
     fn on_after_packet(&mut self, _ctx: &SignalContext) -> SignalUpdate {
         self.counted_current_packet = false;
         SignalUpdate::none()
+    }
+
+    fn value_type(&self, _ctx: &SignalContext) -> ValueType {
+        ValueType::Integer
     }
 
     fn value(&self) -> SignalValue {

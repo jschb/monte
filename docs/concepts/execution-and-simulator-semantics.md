@@ -12,9 +12,9 @@ in for the venue, replaying recorded market data and answering with the same
 - **Fills come only from recorded market data:** passive orders fill from
   recorded trades once their queue ahead clears; crossing orders fill against
   visible liquidity.
-- **Venue rules and rejects match live:** pre-ack cancels, native modifies,
-  post-only rejects, and submit-reject escalation follow the same venue
-  capability table as live trading.
+- **Venue rules and rejects match live:** [venue rules](#venue-rules-in-simulation)
+  determine when a Strategy can cancel or modify an order and what happens
+  if a replacement is rejected.
 - **Fees and gas:** simulated fills charge each venue's default fee tier
   (override with `fees_bps`), and gas only where `gas` lists the instrument.
 - **Isolated batch cases:** `StrategySimulationBatch` replays data and Signals
@@ -31,6 +31,14 @@ Order IDs, states, and modifies: [Order Management](order-management.md).
 - [Latency Parameters](#latency-parameters)
 - [Venue Time](#venue-time)
 - [Submit, Cancel, Modify, And Fill Behavior](#submit-cancel-modify-and-fill-behavior)
+- [Venue Rules In Simulation](#venue-rules-in-simulation)
+  - [Post-only quotes](#must-a-quote-be-post-only)
+  - [Early cancels](#can-a-cancel-precede-the-submit-acknowledgment)
+  - [Modify support](#can-a-quoter-reprice-with-one-modify)
+  - [Rejected modifies](#does-a-rejected-post-only-modify-leave-the-parent-resting)
+  - [Fills in flight](#do-fills-in-flight-reduce-the-replacement-size)
+  - [Pipelined modifies](#can-another-modify-target-a-pending-replacement)
+- [Fills And Queue Priority](#fills-and-queue-priority)
 - [Batch And Multi-Instrument Simulation](#batch-and-multi-instrument-simulation)
 - [Outputs](#outputs)
 
@@ -87,64 +95,66 @@ timestamps of historical market-data packets and scheduled `TimeClock` ticks.
 
 ## Latency Parameters
 
-Each simulator config has one executable instrument and these timing fields:
+A request takes time to reach the venue, and its response takes time to come
+back. While a cancel is on its way, for example, a trade can still fill the
+order. Each simulated instrument's `latency_model` says how long these trips
+take, so a simulation shows fills like that one.
 
-Choose exactly one form per instrument. Both require `cancel_latency_ms`.
-Use `submit_latency_ms` alone for shared timing, or set both
-`alo_submit_latency_ms` and `non_alo_submit_latency_ms` for explicit totals.
-Monte rejects mixed or incomplete submit settings.
+```python
+from monte.strategy import ConstantReceive, SimulatorConfig
 
-A modify takes the longer of the replacement’s submit delay and the cancel
-delay, after applying any venue speed bumps. There is no separate modify setting.
+SimulatorConfig(
+    "KURU2.MONUSDC",
+    ConstantReceive(alo_submit_ms=400, non_alo_submit_ms=400, cancel_ms=400),
+)
+```
 
-| Field | Default | Meaning |
+There are three latency models. Each also sets the clock the simulator matches
+orders on, so the choice affects fills as well as delays:
+
+| Model | JSON `type` | Matches on | A request's latency runs to |
+| --- | --- | --- | --- |
+| `ConstantReceive` | `"constant_receive"` | The time the recorder received each update | The market data showing its effect |
+| `ConstantVenue` | `"constant_venue"` | The [venue's own time](#venue-time), where the recording has it | The venue stamping it |
+| `RecordedVenue` | `"recorded_venue"` | The venue's own time | The venue stamping it, from [recorded samples](#recorded-latency) that vary over the run |
+
+Start with `ConstantReceive`, which works on every simulated venue. Use
+`ConstantVenue` when the recording has reliable venue timestamps and the delay
+from the venue to the recorder varies. [Venue Time](#venue-time) explains what
+to check first.
+
+Use `RecordedVenue` instead of `ConstantVenue` when you have
+[recorded latency](#recorded-latency) for the run.
+
+Measure each request latency from the Strategy sending the request. Use integer
+milliseconds. In the two constant models, every field but `fill_delta_vs_md_ms`
+is required, so use `0` explicitly for no latency.
+
+| Field | Model | Meaning |
 | --- | --- | --- |
-| `submit_latency_ms` | shared form only | Base delay for both submit classes. Monte adds the applicable Lighter speed bump. |
-| `alo_submit_latency_ms` | explicit form only | Total delay for ALO (Add Liquidity Only, `post_only: true`) submits. |
-| `non_alo_submit_latency_ms` | explicit form only | Total delay for IOC and non-ALO GTC submits, including any speed bump. |
-| `cancel_latency_ms` | required | Delay for a cancel. With shared timing only, Lighter adds its tier’s cancel speed bump. |
-| `fill_delta_vs_md_ms` | `0` | Shift of the fill response timestamp relative to the market-data event that caused the fill. May be negative. |
-| `level_queue_model` | `"power"` | On a level venue, how unexplained cancellations are split between ahead and behind a simulated order: `"power"` (default) or `"risk_averse"`. See [Cancels](simulator-fill-model/level-venues.md#cancels). |
-| `level_cancel_ahead_exponent` | `2` | On a level venue, the exponent `k` used by `"power"` (`(ahead / level) ^ k`). Cannot be set with `"risk_averse"`. See [fills](#submit-cancel-modify-and-fill-behavior). |
-| `clock` | `"receive"` | The clock the simulator matches on: `"receive"`, the recorder's receive time, or `"venue"`, the venue's own time. See [Venue Time](#venue-time). |
-| `response_latency_ms` | `0` | Venue time only: delay from the venue stamping a response (an ack, reject, cancel response, or fill) to the Strategy receiving it. |
-| `account_type` | `"premium"` (Lighter only) | Sets the default fee tier and automatic speed bumps. Explicit ALO and non-ALO timings already include speed bumps. |
-| `order_entry_mode` | `"single_key"` | Use `"split_maker_taker"` on Lighter Premium to simulate separate API keys. |
+| `alo_submit_ms` | both constant models | An ALO (Add Liquidity Only, `post_only: true`) submit. |
+| `non_alo_submit_ms` | both constant models | Any other submit: an IOC (immediate-or-cancel), or a non-ALO GTC (good-til-canceled) even if it rests. |
+| `cancel_ms` | both constant models | A cancel. |
+| `fill_delta_vs_md_ms` | `ConstantReceive` | From the market data that causes a fill to the Strategy receiving the fill. Defaults to `0`, and may be negative. |
+| `response_ms` | `ConstantVenue` | From the venue stamping a response (an ack, reject, cancel response, or fill) to the Strategy receiving it. |
 
-Measure each delay from the Strategy sending the request. On receive time,
-measure to the market data showing its effect. On venue time, measure to
-the venue stamping it. Use integer milliseconds, including explicit zeroes.
+**Include speed bumps.** Some venues hold certain requests back before matching
+them, to protect resting orders. Monte does not add these speed bumps, so
+include them in each latency. For example, with `ConstantVenue` and 50 ms to
+reach the venue:
 
-**Shared base.** Set `submit_latency_ms` and `cancel_latency_ms` to let Monte
-derive the submit delays. With both set to 12 ms, most venues use 12 ms for
-all three requests. Lighter Premium uses 12 ms for ALO, 152 ms for non-ALO
-and 12 ms for cancels. Standard and Plus use 12, 312 and 312 ms respectively.
+| Venue | `alo_submit_ms` | `non_alo_submit_ms` | `cancel_ms` |
+| --- | --- | --- | --- |
+| Lighter Premium (+140 ms on non-ALO) | 50 | 190 | 50 |
+| Lighter Standard or Plus (+300 ms on non-ALO and cancels) | 50 | 350 | 350 |
+| QFEX (+500 ms on non-ALO) | 50 | 550 | 50 |
 
-**Explicit totals.** Set both submit classes and `cancel_latency_ms` to specify
-all three totals, including any speed bumps. For example, with 5 ms ALO,
-50 ms non-ALO and 10 ms cancel, an ALO modify takes 10 ms and a non-ALO
-modify takes 50 ms. A pipelined modify also waits for its parent.
+`ConstantReceive` latencies run on to the market data, so they also include the
+delay from the venue to the recorder. If that delay is 100 ms, add 100 ms to
+every number above: Lighter Premium becomes 150, 290 and 150.
 
-For example, with 50 ms of transport latency and a 500 ms speed bump on
-QFEX non-ALO orders, use `alo_submit_latency_ms: 50`,
-`non_alo_submit_latency_ms: 550` and `cancel_latency_ms: 50`. The simulator
-does not add another delay. A non-ALO GTC pays the same delay as an IOC
-even when it rests.
-
-**Compatibility.** `submit_latency_to_md_ms` and `cancel_latency_to_md_ms`
-remain aliases for `submit_latency_ms` and `cancel_latency_ms`. Use one
-spelling per field. Remove `modify_latency_to_md_ms` from older configs.
-Python arguments after the instrument and the two legacy latencies must
-be passed by keyword.
-
-Lighter enforces FIFO ordering per key with either configuration. In
-`split_maker_taker` mode ALO orders and their cancels can pass an earlier
-IOC. Cancels of non-ALO orders still queue behind them.
-Default fees also follow the tier (`0.4 bps maker / 2.8 bps taker`
-for `"premium"`, `0 / 0 bps` for `"standard"`, `1.5 / 1.5 bps` for `"plus"`)
-unless `fees_bps` overrides them.
-
-`fill_delta_vs_md_ms`:
+**Fill delta.** On receive time nothing says when the venue filled an order, so
+`fill_delta_vs_md_ms` times the fill from the market data that shows it:
 
 - `0`: the fill is visible at the timestamp of the market-data event that
   caused it.
@@ -156,12 +166,32 @@ unless `fees_bps` overrides them.
   `t - fill_delta_vs_md_ms` and releases responses timestamped `<= t`.
   - The Strategy still evaluates Signals and books only at the public replay
     cursor; lookahead packets do not reach it early.
-  - Submit and cancel latency must each be `>= -fill_delta_vs_md_ms`,
+  - Each request latency must be `>= -fill_delta_vs_md_ms`,
     or the simulator rejects the config. This keeps requests sent at public
     time `t` from changing exchange state inside the already-processed
     lookahead window.
   - Fill timestamps are clamped to the order's acceptance timestamp: fills can
     precede public market data, not the order's acceptance.
+
+**A modify** takes the longer of the replacement's submit latency and the cancel
+latency. With 5 ms ALO, 50 ms non-ALO and 10 ms cancel, an ALO modify takes
+10 ms and a non-ALO modify takes 50 ms. A pipelined modify also waits for its
+parent. There is no separate modify setting.
+
+The other simulator settings are:
+
+| Field | Default | Meaning |
+| --- | --- | --- |
+| `level_queue_model` | `PowerQueue()` | On a level venue, how unexplained cancellations are split between ahead and behind a simulated order: `PowerQueue` or `RiskAverseQueue`. See [Cancels](simulator-fill-model/level-venues.md#cancels). |
+| `account_type` | `"premium"` (Lighter only) | Sets the default fee tier. It does not change latency. |
+| `order_entry_mode` | `"single_key"` | Use `"split_maker_taker"` on Lighter Premium to simulate separate API keys. |
+
+Lighter handles each API key's requests in the order they were sent. In
+`split_maker_taker` mode ALO orders and their cancels can pass an earlier
+IOC. Cancels of non-ALO orders still queue behind them.
+Default fees also follow the tier (`0.4 bps maker / 2.8 bps taker`
+for `"premium"`, `0 / 0 bps` for `"standard"`, `1.5 / 1.5 bps` for `"plus"`)
+unless `fees_bps` overrides them.
 
 Choosing values:
 
@@ -170,13 +200,119 @@ Choosing values:
   (arriving later and joining further back in line) and cancellation risk
   (getting filled while a cancel is in flight) on the replay timeline.
 
+### Moving Older Configs
+
+Simulator configs written before `latency_model` are refused. Move each old
+setting as follows:
+
+| Old setting | New setting |
+| --- | --- |
+| `clock: "receive"`, or no `clock` | `ConstantReceive` |
+| `clock: "venue"` | `ConstantVenue` |
+| `submit_latency_ms` or `submit_latency_to_md_ms` | Both `alo_submit_ms` and `non_alo_submit_ms`, plus any Lighter speed bump |
+| `alo_submit_latency_ms`, `non_alo_submit_latency_ms` | `alo_submit_ms`, `non_alo_submit_ms`, with the same values |
+| `cancel_latency_ms` or `cancel_latency_to_md_ms` | `cancel_ms`, plus any Lighter speed bump if the config used a shared submit latency |
+| `fill_delta_vs_md_ms` | The same name, inside `ConstantReceive` |
+| `response_latency_ms` | `response_ms`, inside `ConstantVenue` |
+
+**On Lighter, a shared submit latency used to add the speed bumps for you.**
+Copying the old number across makes simulated orders arrive too early, with no
+error. To keep the same timing on a Premium account, add its 140 ms to non-ALO
+submits:
+
+```python
+# Before: Monte added 140 ms to non-ALO submits.
+SimulatorConfig("LIGHTER.BTCUSDCP", submit_latency_ms=50, cancel_latency_ms=50)
+
+# After: include it yourself.
+SimulatorConfig(
+    "LIGHTER.BTCUSDCP",
+    ConstantReceive(alo_submit_ms=50, non_alo_submit_ms=190, cancel_ms=50),
+)
+```
+
+On Standard and Plus, add 300 ms to both non-ALO submits and cancels.
+
+`--live-sim` does not use `latency_model`, but its `--sim-config` files need
+[a similar change](../operations/live-strategies.md#moving-older-sim-config-files).
+
+Configs that set a queue model as a string are refused too. Each model is now
+an object with its own parameters:
+
+| Old Python setting | New Python setting | New JSON setting |
+| --- | --- | --- |
+| `level_queue_model="power"`, `level_cancel_ahead_exponent=3` | `level_queue_model=PowerQueue(cancel_ahead_exponent=3)` | `"level_queue_model": {"type": "power", "cancel_ahead_exponent": 3}` |
+| `level_queue_model="risk_averse"` | `level_queue_model=RiskAverseQueue()` | `"level_queue_model": {"type": "risk_averse"}` |
+
+The JSON form is the same in `--sim-config` files. A config that sets neither
+needs no change.
+
+### Recorded Latency
+
+A fixed latency treats every moment alike, but real latency often spikes when
+a market gets busy. That is also when a resting order is most likely to be
+filled at a price the Strategy was trying to leave. Suppose a Quoter sends a
+cancel and a trade reaches its price 50 ms later. At a fixed 20 ms the cancel
+wins. If the cancel took 80 ms at that moment, the order fills.
+
+`RecordedVenue` replays latency that varies over the run. It takes samples for
+any of four legs:
+
+| Leg | Sample time | Latency |
+| --- | --- | --- |
+| `alo_submit` | The Strategy sends a post-only submit | Until the venue stamps it |
+| `non_alo_submit` | The Strategy sends an IOC or other submit | Until the venue stamps it |
+| `cancel` | The Strategy sends a cancel | Until the venue stamps it |
+| `response` | The venue stamps an ack, reject, cancel response, or fill | Until the Strategy receives it |
+
+```python
+from pathlib import Path
+
+from monte.strategy import RecordedVenue, SimulatorConfig
+
+SimulatorConfig(
+    "BYBIT.BTCUSDTP",
+    RecordedVenue.from_csv(
+        Path("latency.csv"),
+        # This Strategy sends only post-only orders, so has no samples of others.
+        fallback_non_alo_submit_ms=45,
+    ),
+)
+```
+
+The CSV has one row per sample, with times and latencies in nanoseconds:
+
+```text
+leg,departure_ns,latency_ns
+alo_submit,1792981820000000000,45000000
+cancel,1792981820000000000,45000000
+cancel,1792981821000000000,80000000
+response,1792981820045000000,5000000
+```
+
+- **A leg without samples needs a fallback:** `fallback_alo_submit_ms`,
+  `fallback_non_alo_submit_ms`, `fallback_cancel_ms` or `fallback_response_ms`,
+  a fixed latency in milliseconds. A leg with samples ignores its fallback.
+- **Between samples, latency is interpolated.** Before the first sample and
+  after the last, the nearest one holds. A long gap between a fast and a slow
+  sample therefore replays as a gradual slowdown that may not have happened.
+- **A message never overtakes an earlier one of its leg.** If latency falls
+  from 100 ms to 5 ms within 10 ms, the later message arrives with the earlier
+  one. Messages that would arrive after that keep their own latency. Different
+  legs can pass each other, as with fixed latencies.
+- **Include speed bumps** in samples and fallbacks, as in every latency model.
+- **Each sampled leg needs a sample between `start_ns` and `end_ns`,** so
+  samples of another session are refused.
+- **Samples run to and from the venue's stamps.** Any offset between the host's
+  clock and the venue's is part of the latency, as for fixed values.
+
 ## Venue Time
 
 Most venues stamp each event when their matching engine handles it, then
 publish it, and the recorder receives it some time later. On receive time
-(the default), a request's latency runs to the market data that shows its
-effect, so it carries the noise of the market data path too. On venue time,
-the simulator matches as the venue did:
+(`ConstantReceive`), a request's latency runs to the market data that shows its
+effect, so it carries the noise of the market data path too. On venue time
+(`ConstantVenue` or `RecordedVenue`), the simulator matches as the venue did:
 
 - **The simulator matches on the venue's time.** Before the Strategy handles
   anything at time `t`, the simulator has applied every update the venue
@@ -188,13 +324,14 @@ the simulator matches as the venue did:
   updates the venue stamped either side of it. The same goes for cancels and
   modifies. Our clock is taken to agree with the venue's, so any steady
   offset between them is part of the latency.
-- **Every response reaches the Strategy `response_latency_ms` after the venue
+- **Every response reaches the Strategy `response_ms` (or its
+  [recorded latency](#recorded-latency)) after the venue
   stamps it.** A fill is stamped when the venue's trade was, so with a
   response latency shorter than the market data's delay the Strategy hears
   of its fill before the public trade, and can requote on a book that does
   not yet show it, as live.
-- **`fill_delta_vs_md_ms` must be 0**, since `response_latency_ms` times
-  every response; a response latency on receive time is refused.
+- **There is no fill delta**, since `response_ms` times fills like every other
+  response.
 
 What "venue time" is depends on the venue. Replay reads it from each
 archived row's `timestampNs` (see the
@@ -244,8 +381,8 @@ Rows without a venue time keep the clock moving rather than jumping it:
   of how trades are ordered against the book messages that show them were
   made in that order.
 
-You can set `clock: "venue"` for any instrument with a simulator fill model
-whose replay can supply `venue_timestamp_ns` on at least one stream
+You can use `ConstantVenue` or `RecordedVenue` for any instrument with a
+simulator fill model whose replay can supply `venue_timestamp_ns` on at least one stream
 (`monte_simulator::supports_venue_time`). This check applies to the feed,
 so even a recording with no timed updates can pass it. On-chain replay and
 HelloTrade supply no separate venue timestamps.
@@ -325,97 +462,167 @@ burst. A fill or reject in that window is not simulated.
 
 ## Submit, Cancel, Modify, And Fill Behavior
 
-Submits ([GTC](../trading-primer.md#7-quant-jargon-cheat-sheet) — Good-Til-Canceled
-resting limit — and IOC):
+To understand why a quote stayed on the book, first check when the request
+[became visible](#latency-parameters). Then check the venue rules below.
+For example, a rejected replacement can leave the old order available to
+fill on OKX but remove it on Binance.
 
-- Scheduled at `request.timestamp` plus the applicable submit latency.
-- Duplicate local order IDs are rejected.
-- Post-only orders (maker-only limits) that would cross (immediately match
-  against) real resting liquidity are rejected. These rejects feed the same
-  submit-reject policy as live trading, so repeated rejects can block a side or
-  stop the Strategy mid-replay; see
-  [Submit Rejects](../architecture/prod-strategy-architecture.md#submit-rejects).
-- Otherwise `Accepted` is emitted at visibility time, and the order is attached
-  behind the last real order known at its price level.
-- A crossing order matches real resting liquidity immediately at visibility
-  time. An IOC then emits `Expired` for any unfilled remainder.
+### How requests change the book
 
-Cancels:
+- **Submit.** A good-til-canceled (GTC) limit order can rest until it fills
+  or is canceled. An immediate-or-cancel (IOC) order takes what it can at
+  its limit price or better and expires any remainder. The simulator rejects
+  duplicate local order IDs. At visibility it emits `Accepted` for a valid
+  order, matches any crossing quantity against visible liquidity and queues
+  any resting remainder behind existing orders at that price.
+- **Cancel.** A cancel of a resting or pending order takes effect after the
+  cancel delay. An unknown order gets `CancelRejected` immediately. If the
+  order disappears in transit, the rejection comes at visibility. A fully
+  filled order gets `ORDER_ALREADY_FILLED_REASON` so the order manager can
+  wait in `PendingFill` for the fill report. Other missing orders get
+  `unknown_simulated_order`.
+- **Modify.** One request replaces the old order (the parent) with a new
+  order (the child). On success the simulator emits `CancelAccepted` for the
+  parent and `Accepted` for the child. The child gets a new internal order ID,
+  keeps the simulated exchange order ID and loses the parent's queue priority.
+  It can match immediately. If the parent has already left the book, the
+  simulator rejects only the child with `replaced order already left the book`.
 
-- For an order that is resting or pending submission, scheduled at
-  `request.timestamp + cancel_latency_ms`.
-- Arriving before a pending submit is visible: the submit is removed and
-  `CancelAccepted` is emitted.
-  The simulator takes such a cancel on any instrument. Strategy simulation
-  never sends one on a Kuru, KURU2, or Coinbase instrument, because its
-  runtime options give each simulated instrument its live venue's cancel rule
-  (see [Order Management](order-management.md#one-cancel-in-flight)). Another
-  harness gets the same rule only when it sets it.
-- Unknown order at request time: `CancelRejected` immediately.
-- Order gone before the cancel arrives: `CancelRejected` at cancel visibility
-  time.
-- An order that has fully filled is refused with the already-filled reason
-  (`ORDER_ALREADY_FILLED_REASON`), as a live venue refuses it, so the order
-  manager waits in `PendingFill` for the fill. Any other order that is not
-  resting is refused as `unknown_simulated_order`.
+## Venue Rules In Simulation
 
-Modifies (a new order with its own internal order ID and the old order's
-exchange order ID) follow the instrument's venue, from the venue capability
-table (`monte_core::venue_capabilities`):
+Strategy validation, the order manager and the exchange simulator use
+`monte_core::venue_capabilities` to answer different questions. The sections
+below name each rule so you can look up another venue in the same table.
+[Order Management](order-management.md) explains how the Strategy tracks
+orders while it waits for responses.
 
-- At visibility time the old order leaves the book (`CancelAccepted`) and the
-  new one rests at the back of its price level (`Accepted`). A crossing
-  replacement can match immediately.
-- A post-only replacement that would cross is rejected. Where the venue does
-  both or neither (Crystal, Kalshi, OKX, and venues without an order adapter)
-  the old order stays resting: `CancelRejected` with the batch rollback reason,
-  then `Rejected`. On KURU2, Hyperliquid, and Binance the old order is
-  canceled anyway: `CancelAccepted`, then `Rejected`.
-- If the old order is already gone (e.g. fully filled), only the new order is
-  rejected, with `replaced order already left the book`.
-- On Kalshi, the simulator adds fills known at send time to the requested
-  resting size to set the cumulative fill limit. If a modify requests 5 and
-  a fill for 3 arrives while it is in flight, only 2 can rest. If the sender
-  already knew about the 3, all 5 can rest. When fills reach the limit
-  exactly, the simulator accepts and immediately expires the replacement.
-  When fills exceed the limit, the modify is rejected and the old order
-  keeps its remaining size.
-- On a venue that pipelines modifies (Hyperliquid), a modify can name the new
-  order of a modify not yet visible; it applies once that one has. Elsewhere
-  the old order must be resting when the modify is sent.
-- A cancel of the new order that arrives before the modify cancels both, and
-  on Hyperliquid every order of a chain of pending modifies.
+### Must a quote be post-only?
 
-Fills are driven by market data:
+A post-only order may add liquidity but cannot immediately trade against a
+resting order. A Quoter, the Actor that maintains resting quotes, defaults to
+`post_only: false`. On Crystal, UNIV3 and UNIV4, `requires_post_only` makes
+`post_only: true` mandatory for a Quoter.
+
+Even where the setting is optional, a post-only submit that would cross
+when it reaches the book is rejected. Repeated rejects can block a side or
+stop the Strategy mid-replay under the same
+[submit-reject policy](../architecture/prod-strategy-architecture.md#submit-rejects)
+as live trading.
+
+### Can a cancel precede the submit acknowledgment?
+
+On venues with `client_order_ids`, such as Binance and Hyperliquid, Monte
+can name the order as soon as it sends it. If a cancel reaches the simulator
+before the submit, the simulator removes the pending submit and emits
+`CancelAccepted`. The order never rests.
+
+On venues such as Kuru, KURU2, Coinbase and Kalshi, the Strategy must first
+receive the venue order ID in the acknowledgment. The order can fill while
+the Strategy waits. The [order manager](order-management.md#one-cancel-in-flight)
+enforces this restriction. A harness calling the simulator directly can send
+an early cancel on any instrument.
+
+### Can a Quoter reprice with one modify?
+
+The `modify` capability controls whether a Quoter can use
+`price_change_mode: modify`. Config validation checks this before replay.
+
+| Support | Examples | Quoter setting |
+| --- | --- | --- |
+| Supported | Binance, Hyperliquid, OKX, Kalshi, Based perpetuals | `modify` is available |
+| Post-only only | KURU2 | `modify` requires `post_only: true` |
+| Unfilled orders only | QFEX | `modify` is available, but a partially filled order cannot be modified |
+| Unsupported | Kuru, Coinbase, Lighter, Based Spot | Use `cancel_then_submit`, `cancel_and_submit` or `submit_then_cancel` |
+
+If a modify reaches QFEX after its order has partially filled, the simulator
+rejects it as an unexpected reject and the parent keeps resting. Repeated
+rejects can block a side under the
+[submit-reject policy](../architecture/prod-strategy-architecture.md#submit-rejects).
+If the fill is already known, the live adapter refuses the modify before
+sending it. The simulator refuses it one modify latency later.
+
+If the Strategy cancels the child before it learns of the refusal, the cancel
+ends the parent when it arrives, because the two share a client order ID. The
+parent then ends as `Expired`, since the Strategy never canceled it directly.
+
+Based has an additional instrument check that rules out Spot. For venues
+without an order adapter the capability table defaults to allowing modifies.
+The instrument still needs a supported simulation model.
+
+### Does a rejected post-only modify leave the parent resting?
+
+If the child would cross at visibility, `rejected_modify_keeps_parent`
+determines whether the parent can still fill. This rule assumes the parent
+is still resting and the child has quantity left to place.
+
+| Parent outcome | Examples | Events in order |
+| --- | --- | --- |
+| Keeps resting | Crystal, Kalshi, OKX, Based perpetuals, venues without an order adapter | `CancelRejected` with the batch rollback reason, then `Rejected` |
+| Canceled | KURU2, Hyperliquid, Binance, Extended | `CancelAccepted`, then `Rejected` |
+
+### Do fills in flight reduce the replacement size?
+
+Suppose a Quoter asks to rest 5 units and the parent fills 3 before the
+modify arrives. On Kalshi, OKX, Binance USD-M and Based perpetuals,
+`modify_total_rule` makes the request specify a total including fills.
+The simulator adds fills already known at send time to the requested size.
+If the 3 units were unknown at send time, only 2 rest. If the Quoter already
+knew about them, all 5 rest. Binance Spot cancels and places a separate
+order, so it requests 5 in either case.
+
+If the parent is still resting but its cumulative fills have reached the
+new total, the venue determines how the modify ends.
+
+| Venue | Fills equal the total | Fills exceed the total |
+| --- | --- | --- |
+| Kalshi | Child accepted, then expired | Child rejected, parent keeps its remaining size |
+| OKX | Child accepted, then expired | Child accepted, then expired |
+| Binance USD-M, Based perpetuals | Parent canceled, child rejected | Parent canceled, child rejected |
+
+### Can another modify target a pending replacement?
+
+Hyperliquid allows [pipelined modifies](order-management.md#pipelined-modifies)
+through `modify_pipelining`. The Strategy can send a second modify naming the
+first child before the first modify is acknowledged. The simulator applies
+the second modify only after the first becomes visible. Elsewhere the
+Strategy waits for the replacement to rest before modifying it again.
+
+A cancel targeting the child that arrives before the modify cancels both
+parent and child. On Hyperliquid it cancels the entire pending chain.
+
+## Fills And Queue Priority
+
+Market data determines which resting orders fill. The
+[Simulator Fill Model](simulator-fill-model/README.md) describes the
+supported instruments and how the simulator estimates the quantity ahead
+of each order.
 
 - [Trades through](simulator-fill-model/README.md#trade-throughs) a simulated
   limit price fill eligible simulated orders.
 - Trades at the order's price fill it once its queue attachment is no longer
   ahead of it.
-- Order-by-order venues (Kuru, KURU2, Crystal): the simulated
+- On order-by-order venues such as Kuru, KURU2 and Crystal, the simulated
   order queues behind the venue's named orders.
-- Level venues (Binance, Bitget, Bybit, Coinbase, Gate, HelloTrade, Hyperliquid,
-  Kraken, Lighter, OKX) send levels, as images of every level or as changes to
-  the levels that moved. A simulated order keeps an estimate of the real
-  quantity ahead of it:
+- Level venues such as Binance and OKX send snapshots or changes to the
+  quantity at each price. A simulated order keeps an estimate of the real
+  quantity ahead of it.
   - Trades at its price take from that first.
   - A level drop that trades do not explain is a cancel, split by
-    `level_queue_model` (default `"power"` with `level_cancel_ahead_exponent`);
-    a rise joins behind.
-  - On Coinbase, Gate, and Hyperliquid, whose book can show a trade before the
-    trade arrives, a trade that follows the drop it explains takes the front of
-    the queue instead.
+    `level_queue_model` (default `PowerQueue()`); a rise joins behind.
+  - On feeds where the book can update before the trade arrives, the
+    simulator can match a later trade to the earlier drop and take that
+    quantity from the front of the queue.
   - A level an image stops reaching is out of view, not empty: it holds what it
     last showed, and an order on it keeps its queue place. A trade priced
     through it fills it only up to the trade's quantity.
   - Full rules and each venue's measurements:
     [Simulator Fill Model](simulator-fill-model/level-venues.md).
-- Strategy simulation rejects a simulator on any other venue, including
-  Databento.
+- Strategy simulation rejects instruments without a supported model, including
+  Databento instruments.
 - A fully filled order is removed from the simulator, along with its pending
   cancels.
 - A passive fill pays the instrument's maker fee and any other fill its taker
-  fee, in bps of the fill's notional (quote value, `price × quantity`).
+  fee, in basis points of the fill's notional (quote value, `price × quantity`).
 
 ## Batch And Multi-Instrument Simulation
 

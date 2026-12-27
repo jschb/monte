@@ -87,6 +87,23 @@ pub(crate) fn recorder_env() -> EnvGuard {
     env_guard(RECORDER_DEFAULTS)
 }
 
+/// Segments are cut on the wall clock, so a recorder running across a cut
+/// writes two files where its test expects one. [`with_recorder_env`] and the
+/// tests' own configs use [`ONE_SEGMENT`], which leaves only UTC midnight: when
+/// it is a few seconds away, start after it.
+fn wait_out_midnight() {
+    const LONGEST_RUN_NS: i64 = 15_000_000_000;
+    let now = crate::recorder_common::now_timestamp_ns().unwrap();
+    let left = crate::avro_files::next_utc_day_start(now) - now;
+    if left < LONGEST_RUN_NS {
+        std::thread::sleep(std::time::Duration::from_nanos(left as u64));
+    }
+}
+
+/// The segment duration for a test that reads back a single segment.
+pub(crate) const ONE_SEGMENT: Option<std::time::Duration> =
+    Some(std::time::Duration::from_secs(86_400));
+
 /// [`with_env`] for a test that awaits: `vars` stay set until the guard drops.
 pub(crate) struct EnvGuard {
     saved: Vec<(String, Option<String>)>,
@@ -95,6 +112,7 @@ pub(crate) struct EnvGuard {
 
 pub(crate) fn env_guard(vars: &[(&str, Option<&str>)]) -> EnvGuard {
     let _lock = LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+    wait_out_midnight();
     let mut saved = Vec::new();
     for (key, value) in vars {
         saved.push((key.to_string(), env::var(key).ok()));
@@ -356,7 +374,7 @@ pub(crate) enum Hangup {
 }
 
 /// When a [`reconnecting_socket`] connection sends and hangs up: at once,
-/// after [`IDLE`], or hanging up only once notified (or after a second).
+/// after [`IDLE`], or hanging up only once notified (or after 5 s).
 #[derive(Clone)]
 pub(crate) enum Pace {
     Now,
@@ -407,9 +425,9 @@ pub(crate) async fn reconnecting_socket(
                     let _ = socket.send(message).await;
                 }
                 if let Pace::Hold(hold) = pace {
-                    let _ = tokio::time::timeout(Duration::from_secs(1), hold.notified()).await;
+                    let _ = tokio::time::timeout(Duration::from_secs(5), hold.notified()).await;
                     // Let the recorder take in what `hold` announced.
-                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    tokio::time::sleep(Duration::from_millis(300)).await;
                 }
                 let close = match hangup {
                     Hangup::Away => Some((CloseCode::Away, "".into())),
@@ -627,6 +645,25 @@ pub(crate) fn replay_recent(
     )
 }
 
+/// The best bid, as price and size, of an Engine with default settings after
+/// [`replay_recent`].
+pub(crate) fn replayed_best_bid(market_data_root: &Path, instrument: &str) -> (f64, f64) {
+    let id = monte_core::InstrumentId::from(instrument);
+    let mut engine = monte_engine::MarketDataEngine::from_signal_configs(
+        &[],
+        vec![id.clone()],
+        &monte_signals::SignalRegistry::new(),
+    )
+    .unwrap();
+    for packet in replay_recent(market_data_root, instrument).unwrap() {
+        for update in packet.into_updates() {
+            engine.on_update(update);
+        }
+    }
+    let bid = engine.feeds[&id].best_bid().unwrap();
+    (bid.price, bid.quantity)
+}
+
 /// Run `body` over a scratch root `name`, unregistered, with `entries` as the
 /// recorded instruments (see [`write_recorded_instruments`]) and the
 /// recorder variables reset, then `vars` set (a later entry wins). Removes
@@ -653,7 +690,8 @@ pub(crate) fn with_recorder_env<T: serde::Serialize>(
         ("WS_URL", None),
         ("RUN_SECONDS", None),
         ("CAPTURE_SECONDS", None),
-        ("SEGMENT_SECONDS", None),
+        // The longest window, so a run stays in one segment (see `env_guard`).
+        ("SEGMENT_SECONDS", Some("86400")),
         ("AVRO_CODEC", Some("null")),
         ("AVRO_ZSTD_LEVEL", None),
         // Scripted frames can wait for the environment lock and earlier

@@ -6,7 +6,7 @@ use super::Category;
 use crate::worker::WorkerVenue;
 use monte_core::{ActorId, InstrumentId, InternalOrderId, OrderType, Side, TimeInForce};
 use monte_execution::{
-    CancelOrderRequest, ExecutionVenue, FillLiquidity, OrderEvent, RejectReason,
+    CancelOrderRequest, ExecutionVenue, FillLiquidity, FundingPayment, OrderEvent, RejectReason,
     ReplaceOrderRequest, SubmitOrderRequest,
 };
 use futures_util::{SinkExt, StreamExt};
@@ -43,10 +43,17 @@ struct FakeBybitState {
     /// Recorded calls.
     cancel_all_calls: usize,
     set_leverage_calls: Vec<String>,
+    balance_calls: usize,
     /// Scripted order history by `orderLinkId` for recovery.
     rest_orders: HashMap<String, Value>,
     /// Scripted executions for recovery `/v5/execution/list`.
     rest_executions: Vec<Value>,
+    /// `startTime` of the last `/v5/execution/list` call.
+    executions_start_ms: Option<u64>,
+    /// Fail the next `/v5/execution/list` call.
+    fail_next_executions: bool,
+    /// Exchange time at startup, before which recovery reads nothing.
+    server_time_ms: Option<u64>,
     /// Scripted Trade WS next error code for `order.create` or `order.cancel`.
     next_create_error: Option<(i64, String)>,
     next_cancel_error: Option<(i64, String)>,
@@ -85,8 +92,12 @@ impl FakeBybitState {
             set_leverage_code: 0,
             cancel_all_calls: 0,
             set_leverage_calls: Vec::new(),
+            balance_calls: 0,
             rest_orders: HashMap::new(),
             rest_executions: Vec::new(),
+            executions_start_ms: None,
+            fail_next_executions: false,
+            server_time_ms: None,
             next_create_error: None,
             next_cancel_error: None,
             auto_accept: true,
@@ -243,7 +254,8 @@ async fn handle_rest_conn(mut stream: tokio::net::TcpStream, state: Arc<Mutex<Fa
             ("GET", "/v5/user/query-api") => json!({
                 "retCode": 0,
                 "retMsg": "OK",
-                "result": { "userID": 424242 }
+                "result": { "userID": 424242 },
+                "time": st.server_time_ms
             }),
             ("GET", "/v5/market/instruments-info") => {
                 let item = match st.category {
@@ -320,7 +332,13 @@ async fn handle_rest_conn(mut stream: tokio::net::TcpStream, state: Arc<Mutex<Fa
                 json!({ "retCode": 0, "retMsg": "OK", "result": { "list": list } })
             }
             ("GET", "/v5/execution/list") => {
-                json!({ "retCode": 0, "retMsg": "OK", "result": { "list": st.rest_executions } })
+                st.executions_start_ms =
+                    query_param(query, "startTime").and_then(|start| start.parse().ok());
+                if std::mem::take(&mut st.fail_next_executions) {
+                    json!({ "retCode": 10016, "retMsg": "Internal error" })
+                } else {
+                    json!({ "retCode": 0, "retMsg": "OK", "result": { "list": st.rest_executions } })
+                }
             }
             ("POST", "/v5/order/cancel-all") => {
                 st.cancel_all_calls += 1;
@@ -378,6 +396,7 @@ async fn handle_rest_conn(mut stream: tokio::net::TcpStream, state: Arc<Mutex<Fa
                 })
             }
             ("GET", "/v5/account/wallet-balance") => {
+                st.balance_calls += 1;
                 json!({
                     "retCode": 0,
                     "retMsg": "OK",
@@ -964,6 +983,44 @@ fn spot_buy_base_fee_and_reconnect_recovery_reconciles_balance() {
 }
 
 #[test]
+fn reconnect_recovery_accepts_a_large_spot_balance() {
+    let mut state = FakeBybitState::spot();
+    state.spot_base_balance = "100000000".to_owned();
+    let server = FakeBybitServer::start(state);
+    let (mut venue, _) = spawn_live_venue_with(server.config(), fast_limits()).unwrap();
+    let balance_calls = || server.state.lock().unwrap().balance_calls;
+    let at_startup = balance_calls();
+
+    server.push_trade(json!({ "retCode": 10019, "retMsg": "ws trade restarting" }));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while balance_calls() == at_startup
+        && venue.check_health().is_ok()
+        && Instant::now() < deadline
+    {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    venue.check_health().expect("recovery should succeed");
+    assert!(balance_calls() > at_startup, "recovery never read the balance");
+
+    // Orders are rejected until recovery has finished.
+    let accepted = (0..).take_while(|_| Instant::now() < deadline).any(|n| {
+        std::thread::sleep(Duration::from_millis(10));
+        venue.check_health().expect("recovery should succeed");
+        let _ = venue.submit(submit_req(
+            "BYBIT.BTCUSDT",
+            &format!("after-{n}"),
+            Side::Buy,
+            80_000.0,
+            0.01,
+            TimeInForce::Gtc,
+            true,
+        ));
+        matches!(wait_events(&mut venue, 1).as_slice(), [OrderEvent::Accepted { .. }])
+    });
+    assert!(accepted, "recovery should succeed");
+}
+
+#[test]
 fn unknown_fill_is_fatal_and_sweeps_open_orders() {
     let server = FakeBybitServer::start(FakeBybitState::linear());
     let (mut venue, _) = spawn_live_venue_with(server.config(), fast_limits()).unwrap();
@@ -1324,6 +1381,59 @@ fn cancel_all_retry_not_found_waits_for_private_cancel_report() {
     }
 }
 
+/// Fills arrive on another socket, so the refusal can come first. The order
+/// must wait for its fill: three `OrderNotLive` stop the strategy.
+#[test]
+fn a_cancel_refused_after_a_fill_waits_for_the_fill() {
+    use super::orders::TradeReplyOutcome;
+    let mut orders = linear_orders();
+    let instrument = "BYBIT.BTCUSDTP";
+    let submit = submit_req(
+        instrument,
+        "c1",
+        Side::Buy,
+        80_000.0,
+        0.001,
+        TimeInForce::Gtc,
+        true,
+    );
+    assert!(orders.queue_submit(submit, 10).is_empty());
+    orders.next_outbound_frame(1_795_000_000_000).unwrap();
+    let (_, link, _) = orders.open_order_link_ids().into_iter().next().unwrap();
+    let mut events = Vec::new();
+    let update = json!({
+        "category": "linear", "symbol": "BTCUSDT", "orderId": "oid-1", "orderLinkId": link,
+        "orderStatus": "New", "rejectReason": "EC_NoError", "cumExecQty": "0",
+        "updatedTime": "1795000000001"
+    });
+    orders.apply_order_update(&update, 11, &mut events).unwrap();
+    assert!(
+        orders
+            .queue_cancel(cancel_req(instrument, "c1", Side::Buy), 12)
+            .is_empty()
+    );
+    let sent = orders.next_outbound_frame(1_795_000_000_002).unwrap();
+    let sent: Value = serde_json::from_str(&sent.text).unwrap();
+    let missing = json!({
+        "reqId": sent["reqId"], "op": "order.cancel",
+        "retCode": 110001, "retMsg": "order not exists or too late to cancel"
+    });
+    let TradeReplyOutcome::Events(events) = orders.on_trade_message(&missing, 13).unwrap() else {
+        panic!("expected a refused cancel");
+    };
+    assert!(
+        matches!(
+            &events[0].event,
+            OrderEvent::CancelRejected {
+                reason: RejectReason::OrderAlreadyFilled,
+                ..
+            }
+        ),
+        "{:?}",
+        events[0].event
+    );
+}
+
 #[test]
 fn shutdown_does_not_acknowledge_cancels_for_iocs() {
     let mut orders = linear_orders();
@@ -1669,38 +1779,96 @@ fn startup_refuses_hedge_mode_and_cross_category_resting_orders() {
     assert!(err.message().contains("spot"), "{}", err.message());
 }
 
+/// A linear funding execution. A positive `fee` is funding we pay.
+fn funding(exec_id: &str, fee: &str) -> Value {
+    json!({
+        "category": "linear",
+        "symbol": "BTCUSDT",
+        "execId": exec_id,
+        "orderId": "",
+        "orderLinkId": "",
+        "side": "Buy",
+        "execPrice": "80000.0",
+        "execQty": "0.001",
+        "execFee": fee,
+        "feeCurrency": "USDT",
+        "isMaker": false,
+        "execType": "Funding",
+        "execTime": "1795000000300"
+    })
+}
+
+fn wait_funding(venue: &mut WorkerVenue) -> FundingPayment {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        venue.check_health().unwrap();
+        let mut payments = venue.poll_funding();
+        if let Some(payment) = payments.pop() {
+            assert!(payments.is_empty(), "counted twice: {payments:?}");
+            return payment;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    panic!("no funding reported");
+}
+
+/// With no order open, recovery still reads the funding settled since the
+/// last message of the lost stream, and repeats a read that fails.
 #[test]
-fn liquidation_is_fatal_and_funding_execution_is_ignored() {
+fn recovery_counts_funding_settled_while_disconnected() {
+    let server = FakeBybitServer::start(FakeBybitState {
+        server_time_ms: Some(1),
+        ..FakeBybitState::linear()
+    });
+    let limits = RecoveryLimits {
+        settle: Duration::from_secs(5),
+        ..fast_limits()
+    };
+    let (mut venue, _) = spawn_live_venue_with(server.config(), limits).unwrap();
+    server.push_private(json!({
+        "topic": "execution.linear",
+        "data": [funding("funding-1", "0.01")]
+    }));
+    assert_eq!(wait_funding(&mut venue).quote, -0.01);
+
+    std::thread::sleep(Duration::from_millis(20));
+    let connected_ms = super::signing::now_unix_ms();
+    {
+        let mut state = server.state.lock().unwrap();
+        state.rest_executions = vec![funding("funding-2", "-0.02"), funding("funding-1", "0.01")];
+        state.fail_next_executions = true;
+    }
+    server.drop_trade_ws();
+
+    assert_eq!(wait_funding(&mut venue).quote, 0.02);
+    let start_ms = server.state.lock().unwrap().executions_start_ms.unwrap();
+    assert!(start_ms + 5_000 <= connected_ms, "{start_ms} {connected_ms}");
+}
+
+#[test]
+fn liquidation_is_fatal_and_funding_is_counted_once() {
     let server = FakeBybitServer::start(FakeBybitState::linear());
     let (mut venue, _) = spawn_live_venue_with(server.config(), fast_limits()).unwrap();
 
-    // Funding execution is ignored cleanly.
+    // Bybit repeats an execution; one without an amount is not counted.
     server.push_private(json!({
         "topic": "execution.linear",
-        "data": [{
-            "category": "linear",
-            "symbol": "BTCUSDT",
-            "execId": "funding-1",
-            "orderId": "",
-            "orderLinkId": "",
-            "side": "Buy",
-            "execPrice": "80000.0",
-            "execQty": "0.001",
-            "execFee": "0.01",
-            "feeCurrency": "USDT",
-            "isMaker": false,
-            "execType": "Funding",
-            "execTime": "1795000000300"
-        }]
+        "data": [funding("funding-0", ""), funding("funding-1", "0.01"), funding("funding-1", "0.01")]
     }));
-    std::thread::sleep(Duration::from_millis(100));
-    venue.check_health().expect("Funding execution must be ignored");
+    assert_eq!(
+        wait_funding(&mut venue),
+        FundingPayment {
+            instrument: InstrumentId::from("BYBIT.BTCUSDTP"),
+            quote: -0.01,
+            timestamp: 1_795_000_000_300_000_000,
+        }
+    );
     assert!(venue.poll().is_empty());
 
-    // BustTrade / liquidation is fatal.
+    // BustTrade / liquidation is fatal, but funding beside it is counted.
     server.push_private(json!({
         "topic": "execution.linear",
-        "data": [{
+        "data": [funding("funding-2", "0.03"), {
             "category": "linear",
             "symbol": "BTCUSDT",
             "execId": "liq-1",
@@ -1724,6 +1892,8 @@ fn liquidation_is_fatal_and_funding_execution_is_ignored() {
         venue.check_health().is_err(),
         "BustTrade liquidation must be fatal"
     );
+    let payments = venue.poll_funding();
+    assert_eq!(payments.iter().map(|payment| payment.quote).collect::<Vec<_>>(), [-0.03]);
 }
 
 #[test]

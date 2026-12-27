@@ -177,7 +177,8 @@ class DeploymentServicesTests(unittest.TestCase):
             )
             self.assertIn("scripts/market_data/metadata_db.py export-manifests", manifest_script)
             self.assertIn("scripts/market_data/sync.py upload-manifests", manifest_script)
-            self.assertIn("MONTE_MANIFEST_DATE", manifest_script)
+            self.assertIn("DAYS=(--updated-days 7)", manifest_script)
+            self.assertIn('DAYS=(--date "$MONTE_MANIFEST_DATE")', manifest_script)
             self.assertEqual(manifest_script.count("--colo fal"), 2)
             self.assertNotIn("prefix", manifest_script)
             manifest_timer = (
@@ -629,19 +630,36 @@ class DeploymentServicesTests(unittest.TestCase):
                 {"instruments": [{"coin": "xyz:ANT"}, {"coin": "@107"}]},
             )
 
-    def test_aster_stream_limit(self) -> None:
-        def validate(count):
+    def test_two_stream_venues_limit_markets_per_connection(self) -> None:
+        def validate(venue, count):
             config = DeploymentConfig.from_dict({
                 "repo_path": "/srv/monte", "colo": "fal",
                 "recorders": [{
-                    "name": "aster", "binary": "aster_recorder",
-                    "instruments": [{"symbol": f"TEST{i}USDT"} for i in range(count)],
+                    "name": venue, "binary": f"{venue}_recorder",
+                    "instruments": [{"symbol": f"TEST{i}"} for i in range(count)],
                 }],
             })
             return validate_deployment(config, repo_root=".")
 
-        self.assertEqual(validate(100), [])
-        self.assertIn("100 markets", " ".join(validate(101)))
+        for venue, limit in (("aster", 100), ("bullet", 500), ("gum", 100)):
+            with self.subTest(venue=venue):
+                self.assertEqual(validate(venue, limit), [])
+                self.assertIn(f"{limit} markets", " ".join(validate(venue, limit + 1)))
+
+    def test_gum_markets_must_share_one_unit(self) -> None:
+        config = DeploymentConfig.from_dict({
+            "repo_path": "/srv/monte", "colo": "fal",
+            "recorders": [
+                {"name": f"gum-{symbol.lower()}", "binary": "gum_recorder",
+                 "instruments": [{"symbol": symbol}]}
+                for symbol in ("BTC", "ETH")
+            ],
+        })
+        errors = validate_deployment(config, repo_root=".")
+        self.assertEqual(
+            errors,
+            ["gum-btc and gum-eth both record GUM. Combine their instruments in one unit."],
+        )
 
     def test_resolving_recorders_take_their_venues_native_ids(self) -> None:
         for binary, valid, invalid in (
@@ -655,6 +673,8 @@ class DeploymentServicesTests(unittest.TestCase):
             ("extended_recorder", {"market": "BTC-USD"}, {"market": ""}),
             ("ondo_recorder", {"market": "BTC-USD.P"}, {"market": ""}),
             ("aster_recorder", {"symbol": "BTCUSDT"}, {"symbol": ""}),
+            ("bullet_recorder", {"symbol": "BTC-USD"}, {"symbol": ""}),
+            ("gum_recorder", {"symbol": "BTC"}, {"symbol": ""}),
             ("qfex_recorder", {"symbol": "AAPL-USD"}, {"symbol": ""}),
             ("phoenix_recorder", {"symbol": "SOL"}, {"symbol": ""}),
             ("kalshi_recorder", {"category": "event", "ticker": "KXBTC-26DEC31-T100000"}, {"category": "event", "ticker": ""}),
