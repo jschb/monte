@@ -138,8 +138,8 @@ async fn main() -> Result<()> {
     if !aster_ids.is_empty() {
         monte_market_data::archive_lock::claim(&market_data_root.join("aster"))?;
         let exchange_info = fetch_aster_exchange_info().await?;
-        let definitions =
-            aster::resolve_markets(&aster_ids, &exchange_info).map_err(anyhow::Error::msg)?;
+        let definitions = aster::resolve_historical_markets(&aster_ids, &exchange_info)
+            .map_err(anyhow::Error::msg)?;
         for definition in &definitions {
             let summary = backfill_aster_market(&mut client, definition, &config).await?;
             eprintln!(

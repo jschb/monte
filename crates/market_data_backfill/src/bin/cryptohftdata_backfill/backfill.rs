@@ -224,6 +224,9 @@ impl AsterMarketState {
         if current_is_snapshot && current_received_ns == self.write_start_ns {
             return Ok(());
         }
+        if !self.book.is_seeded() && self.active_outage_start_ns.is_none() {
+            self.active_outage_start_ns = Some(self.write_start_ns);
+        }
         // Emit the current book image at `write_start_ns` if seeded, or an
         // empty `Snapshot` if no valid book exists at the start of the range
         // (so replay never carries an earlier segment's book across a gap).
@@ -500,6 +503,27 @@ async fn open_hour_orderbook(
     }
 }
 
+/// Peek at only the first orderbook message of `hour` (used past the end of the
+/// requested range to detect an outage crossing the final hour boundary) without
+/// writing anything or counting the file in `MarketBackfillSummary`.
+async fn peek_hour_first_orderbook(
+    client: &mut CryptoHftDataClient,
+    exchange: &str,
+    hour: DateTime<Utc>,
+    symbol: &str,
+) -> Result<Option<OrderbookMessage>> {
+    match client
+        .fetch_parquet(exchange, hour, symbol, "orderbook")
+        .await?
+    {
+        Some(path) => {
+            let mut reader = OrderbookMessageReader::open(&path, symbol)?;
+            reader.next_message()
+        }
+        None => Ok(None),
+    }
+}
+
 /// Run CryptoHFTData backfill for one resolved Aster USD-M perpetual market.
 pub(crate) async fn backfill_aster_market(
     client: &mut CryptoHftDataClient,
@@ -607,6 +631,18 @@ pub(crate) async fn backfill_aster_market(
                             state.begin_outage_at(last_good_ns, is_break)?;
                         }
                         prefetched_ob = Some(pre);
+                    } else {
+                        let next_hour = hour + chrono::Duration::hours(1);
+                        let peek_msg = peek_hour_first_orderbook(
+                            client,
+                            exchange,
+                            next_hour,
+                            &definition.symbol,
+                        )
+                        .await?;
+                        if let Some(is_break) = state.next_ob_breaks_chain(peek_msg.as_ref()) {
+                            state.begin_outage_at(last_good_ns, is_break)?;
+                        }
                     }
                 }
             } else {

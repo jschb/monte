@@ -503,6 +503,10 @@ async fn normal_hour_imports_and_replays_through_aster_reader() {
         &src.join("aster_futures/2026-12-20/10/TESTUSDT_orderbook.parquet"),
         &ob,
     );
+    write_orderbook_parquet(
+        &src.join("aster_futures/2026-12-20/11/TESTUSDT_orderbook.parquet"),
+        &snap_rows(h0 + NS_PER_HOUR, 1004, &[("100.0", "2.5")], &[("100.8", "1.2")]),
+    );
 
     let trades = vec![
         SyntheticTradeRow {
@@ -694,6 +698,10 @@ async fn chain_break_invalidates_book_until_next_snapshot() {
     write_orderbook_parquet(
         &src.join("aster_futures/2026-12-20/12/TESTUSDT_orderbook.parquet"),
         &ob,
+    );
+    write_orderbook_parquet(
+        &src.join("aster_futures/2026-12-20/13/TESTUSDT_orderbook.parquet"),
+        &snap_rows(h0 + NS_PER_HOUR, 112, &[("10.1", "5.5")], &[("10.9", "6.0")]),
     );
 
     let summary = run_local(&src, &out, h0, h0 + 10 * NS_PER_SEC)
@@ -941,6 +949,10 @@ async fn book_message_split_over_many_rows_groups_correctly() {
     write_orderbook_parquet(
         &src.join("aster_futures/2026-12-20/19/TESTUSDT_orderbook.parquet"),
         &ob,
+    );
+    write_orderbook_parquet(
+        &src.join("aster_futures/2026-12-20/20/TESTUSDT_orderbook.parquet"),
+        &snap_rows(h0 + NS_PER_HOUR, 1005, &[("100.0", "1.0")], &[("200.0", "1.0")]),
     );
 
     let summary = run_local(&src, &out, h0, h0 + 30 * NS_PER_SEC)
@@ -1223,6 +1235,10 @@ async fn outage_emits_invalidation_after_last_good_update_with_no_stale_minute_i
         &src.join("aster_futures/2026-12-20/22/TESTUSDT_orderbook.parquet"),
         &ob,
     );
+    write_orderbook_parquet(
+        &src.join("aster_futures/2026-12-20/23/TESTUSDT_orderbook.parquet"),
+        &snap_rows(h0 + NS_PER_HOUR, 2002, &[("100.5", "3.500")], &[("101.5", "3.000")]),
+    );
 
     let summary = run_local(&src, &out, h0, h0 + 130 * NS_PER_SEC)
         .await
@@ -1328,6 +1344,10 @@ async fn post_snapshot_update_with_earlier_received_time_is_clamped_to_snapshot(
         &src.join("aster_futures/2026-12-20/23/TESTUSDT_orderbook.parquet"),
         &ob,
     );
+    write_orderbook_parquet(
+        &src.join("aster_futures/2026-12-21/00/TESTUSDT_orderbook.parquet"),
+        &snap_rows(h0 + NS_PER_HOUR, 504, &[("250.0", "3.0")], &[("251.0", "1.0")]),
+    );
 
     let summary = run_local(&src, &out, h0, h0 + 60 * NS_PER_SEC)
         .await
@@ -1405,6 +1425,10 @@ async fn historical_snapshot_depth_limits_ignore_outside_and_invalidate_on_exhau
         &src.join("aster_futures/2026-12-20/10/TESTUSDT_orderbook.parquet"),
         &ob,
     );
+    write_orderbook_parquet(
+        &src.join("aster_futures/2026-12-20/11/TESTUSDT_orderbook.parquet"),
+        &snap_rows(h0 + NS_PER_HOUR, 1004, &[("100.0", "2.5")], &[("100.8", "1.2")]),
+    );
 
     let summary = run_local(&src, &out, h0, h0 + 10 * NS_PER_SEC)
         .await
@@ -1440,6 +1464,10 @@ async fn two_separate_imports_with_missing_hour_emit_opening_empty_snapshot() {
     write_orderbook_parquet(
         &src.join("aster_futures/2026-12-20/12/TESTUSDT_orderbook.parquet"),
         &ob2,
+    );
+    write_orderbook_parquet(
+        &src.join("aster_futures/2026-12-20/13/TESTUSDT_orderbook.parquet"),
+        &snap_rows(h2 + NS_PER_HOUR, 50, &[("105.0", "2.0")], &[("106.0", "2.0")]),
     );
 
     // Import 1: [h0, h1)
@@ -1639,6 +1667,10 @@ async fn first_hour_missing_second_hour_present_emits_opening_empty_snapshot_the
         &src.join("aster_futures/2026-12-20/15/TESTUSDT_orderbook.parquet"),
         &ob1,
     );
+    write_orderbook_parquet(
+        &src.join("aster_futures/2026-12-20/16/TESTUSDT_orderbook.parquet"),
+        &snap_rows(h1 + NS_PER_HOUR, 200, &[("100.0", "1.5")], &[("101.0", "1.5")]),
+    );
 
     let summary = run_local(&src, &out, h0, h1 + 60 * NS_PER_SEC)
         .await
@@ -1673,4 +1705,123 @@ async fn first_hour_missing_second_hour_present_emits_opening_empty_snapshot_the
         }),
         "expected real Snapshot at h1"
     );
+}
+
+#[tokio::test]
+async fn final_hour_boundary_peeks_next_hour_for_missing_broken_and_clean() {
+    let h0 = hour_ns(2026, 12, 20, 13);
+    let h1 = h0 + NS_PER_HOUR;
+    let last_good = h1 - 90 * NS_PER_SEC; // 13:58:30
+
+    let make_h0 = || {
+        let mut ob = snap_rows(h0, 100, &[("100.0", "1.0")], &[("101.0", "1.0")]);
+        ob.extend(upd_rows(
+            last_good,
+            101,
+            105,
+            100,
+            &[("100.0", "2.0")],
+            &[],
+        ));
+        ob
+    };
+
+    // 1. Missing next hour (14:00 absent) -> empties book at 13:58:30, counts 90s outage,
+    //    does NOT count hour 14 in orderbook_files_loaded or missing_orderbook_files.
+    {
+        let tmp = TempDir::new("final_hour_missing");
+        let src = tmp.path().join("src");
+        let out = tmp.path().join("archive");
+        write_orderbook_parquet(
+            &src.join("aster_futures/2026-12-20/13/TESTUSDT_orderbook.parquet"),
+            &make_h0(),
+        );
+        let summary = run_local(&src, &out, h0, h1).await.unwrap();
+        assert_eq!(summary.orderbook_files_loaded, 1);
+        assert!(summary.missing_orderbook_files.is_empty());
+        assert_eq!(summary.outages, 1);
+        assert_eq!(summary.total_outage_ns, 90 * NS_PER_SEC);
+        assert_eq!(summary.minute_images_written, 58); // 13:01..13:58, NOT 13:59
+    }
+
+    // 2. Broken chain in next hour (14:00 opens with reconnect snapshot id=999 != 105) ->
+    //    empties book at 13:58:30, counts 90s outage, writes nothing from hour 14, files=1.
+    {
+        let tmp = TempDir::new("final_hour_broken");
+        let src = tmp.path().join("src");
+        let out = tmp.path().join("archive");
+        write_orderbook_parquet(
+            &src.join("aster_futures/2026-12-20/13/TESTUSDT_orderbook.parquet"),
+            &make_h0(),
+        );
+        let ob1 = snap_rows(h1, 999, &[("100.0", "5.0")], &[("101.0", "5.0")]);
+        write_orderbook_parquet(
+            &src.join("aster_futures/2026-12-20/14/TESTUSDT_orderbook.parquet"),
+            &ob1,
+        );
+        let summary = run_local(&src, &out, h0, h1).await.unwrap();
+        assert_eq!(summary.orderbook_files_loaded, 1);
+        assert!(summary.missing_orderbook_files.is_empty());
+        assert_eq!(summary.chain_breaks, 1);
+        assert_eq!(summary.outages, 1);
+        assert_eq!(summary.total_outage_ns, 90 * NS_PER_SEC);
+        assert_eq!(summary.minute_images_written, 58);
+    }
+
+    // 3. Clean continuation in next hour (14:00 opens with snapshot id=105 == last_update_id) ->
+    //    no outage, keeps book valid through 13:59, writes nothing from hour 14, files=1.
+    {
+        let tmp = TempDir::new("final_hour_clean");
+        let src = tmp.path().join("src");
+        let out = tmp.path().join("archive");
+        write_orderbook_parquet(
+            &src.join("aster_futures/2026-12-20/13/TESTUSDT_orderbook.parquet"),
+            &make_h0(),
+        );
+        let ob1 = snap_rows(h1, 105, &[("100.0", "2.0")], &[("101.0", "1.0")]);
+        write_orderbook_parquet(
+            &src.join("aster_futures/2026-12-20/14/TESTUSDT_orderbook.parquet"),
+            &ob1,
+        );
+        let summary = run_local(&src, &out, h0, h1).await.unwrap();
+        assert_eq!(summary.orderbook_files_loaded, 1);
+        assert!(summary.missing_orderbook_files.is_empty());
+        assert_eq!(summary.chain_breaks, 0);
+        assert_eq!(summary.outages, 0);
+        assert_eq!(summary.total_outage_ns, 0);
+        assert_eq!(summary.minute_images_written, 59); // 13:01..13:59
+    }
+}
+
+#[tokio::test]
+async fn opening_late_snapshot_counts_outage_and_empty_import_writes_no_file() {
+    let tmp = TempDir::new("opening_late_snap");
+    let src = tmp.path().join("src");
+    let out = tmp.path().join("archive");
+    let h0 = hour_ns(2026, 12, 20, 15);
+    let h1 = h0 + NS_PER_HOUR;
+
+    // First snapshot arrives 10 seconds after write_start_ns; next hour continues cleanly.
+    let ob0 = snap_rows(
+        h0 + 10 * NS_PER_SEC,
+        200,
+        &[("100.0", "1.5")],
+        &[("101.0", "1.5")],
+    );
+    write_orderbook_parquet(
+        &src.join("aster_futures/2026-12-20/15/TESTUSDT_orderbook.parquet"),
+        &ob0,
+    );
+    let ob1 = snap_rows(h1, 200, &[("100.0", "1.5")], &[("101.0", "1.5")]);
+    write_orderbook_parquet(
+        &src.join("aster_futures/2026-12-20/16/TESTUSDT_orderbook.parquet"),
+        &ob1,
+    );
+
+    let summary = run_local(&src, &out, h0, h0 + 60 * NS_PER_SEC)
+        .await
+        .unwrap();
+    assert_eq!(summary.outages, 1);
+    assert_eq!(summary.total_outage_ns, 10 * NS_PER_SEC);
+    assert_eq!(summary.snapshots_written, 2); // opening empty at h0 + real at h0+10s
 }
