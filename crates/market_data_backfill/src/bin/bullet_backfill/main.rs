@@ -134,7 +134,7 @@ async fn main() -> Result<()> {
 
     let summary = run_backfill(&mut client, &cfg).await?;
     eprintln!(
-        "bullet_backfill complete: markets={} segments={} snapshots={} l2_updates={} trades={} holes={} hole_seconds={:.1} hourly_snaps_checked={} hourly_snap_mismatches={} hourly_snap_top100_mismatches={}",
+        "bullet_backfill complete: markets={} segments={} snapshots={} l2_updates={} trades={} holes={} hole_seconds={:.1} trailing_holes={} hourly_snaps_checked={} hourly_snap_mismatches={} hourly_snap_top100_mismatches={}",
         summary.markets_written,
         summary.segments_written,
         summary.snapshots_written,
@@ -142,6 +142,7 @@ async fn main() -> Result<()> {
         summary.trades_written,
         summary.holes,
         summary.hole_total_ns as f64 / 1e9,
+        summary.trailing_holes,
         summary.hourly_snapshots_checked,
         summary.hourly_snapshot_mismatches,
         summary.hourly_snapshot_top100_mismatches,

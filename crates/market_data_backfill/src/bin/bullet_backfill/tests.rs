@@ -650,3 +650,358 @@ async fn rejects_wrong_symbol_in_trades_and_enforces_http_caps() {
 
     fs::remove_dir_all(dir).unwrap();
 }
+
+#[tokio::test]
+async fn range_ending_inside_hole_marks_invalidation_via_next_day_lookahead_and_trailing_threshold() {
+    // Part A: hole crosses midnight into next day's v1/l2 file (mid-hour snapshot at 00:05:00 Dec 21).
+    let dir = temp_dir("end_inside_hole_next_day");
+    let archive = dir.join("archive");
+    write_markets_and_manifest(
+        &archive,
+        &["2026-12-20", "2026-12-21"],
+        &["2026-12-20", "2026-12-21"],
+    );
+    let d1_end = DAY_BASE_US + 24 * US_PER_HOUR;
+    let start_us = d1_end - 900 * US_PER_SEC; // 23:45:00 Dec 20
+    let last_good_us = d1_end - 300 * US_PER_SEC; // 23:55:00 Dec 20
+    write_l2_parquet(
+        &archive.join("v1/l2/symbol=BTC-USD/date=2026-12-20.parquet"),
+        &[
+            (start_us, "ep1", 1, "snapshot", "bid", 100.0, 2.0),
+            (start_us, "ep1", 1, "snapshot", "ask", 101.0, 2.0),
+            (last_good_us, "ep1", 2, "delta", "bid", 100.0, 3.0),
+        ],
+    );
+    write_trades_parquet(
+        &archive.join("v1/trades/symbol=BTC-USD/date=2026-12-20.parquet"),
+        &[(d1_end - 60 * US_PER_SEC, 10, "BTC-USD", 100.5, 0.5, true)],
+    );
+    // Next day's first row is a mid-hour recovery snapshot at 00:05:00 Dec 21 (> 1s after hour).
+    write_l2_parquet(
+        &archive.join("v1/l2/symbol=BTC-USD/date=2026-12-21.parquet"),
+        &[
+            (
+                d1_end + 300 * US_PER_SEC,
+                "ep1",
+                10,
+                "snapshot",
+                "bid",
+                102.0,
+                1.0,
+            ),
+            (
+                d1_end + 300 * US_PER_SEC,
+                "ep1",
+                10,
+                "snapshot",
+                "ask",
+                103.0,
+                1.0,
+            ),
+        ],
+    );
+
+    let out_a = dir.join("out_a");
+    let mut client =
+        BulletArchiveClient::new(BulletArchiveOrigin::LocalDir(archive.clone())).unwrap();
+    let cfg_a = BackfillConfig {
+        market_data_root: out_a.clone(),
+        symbols: vec!["BTC-USD".to_owned()],
+        write_start_ns: start_us * 1_000,
+        write_end_ns: d1_end * 1_000,
+        segment_duration: Duration::from_secs(900),
+        codec: Codec::Null,
+        synthetic_delay_ms: 100,
+        overwrite: false,
+    };
+    let sum_a = run_backfill(&mut client, &cfg_a).await.unwrap();
+    assert_eq!(sum_a.holes, 1);
+    assert_eq!(sum_a.hole_total_ns, 300 * 1_000_000_000);
+    assert_eq!(sum_a.trailing_holes, 0);
+    assert_eq!(sum_a.trades_written, 1);
+
+    let reader_a = HistoricalMarketDataReader::new(Some(out_a)).unwrap();
+    let pkts_a = reader_a
+        .load_packets(
+            &InstrumentId::from("BULLET.BTCUSDCP"),
+            (start_us * 1_000) as u64,
+            (d1_end * 1_000) as u64,
+        )
+        .unwrap();
+    let empty_snaps: Vec<i64> = pkts_a
+        .iter()
+        .flat_map(|p| p.updates())
+        .filter(|u| {
+            u.as_book_snapshot()
+                .is_some_and(|s| s.bids.is_empty() && s.asks.is_empty())
+        })
+        .map(|u| u.timestamp() as i64)
+        .collect();
+    assert_eq!(empty_snaps.len(), 1);
+    // Replayed timestamp is receivedTimestampNs: bucket end (+100ms) + synthetic delay (+100ms) + 1ns.
+    assert_eq!(empty_snaps[0], last_good_us * 1_000 + 200_000_001);
+    let valid_snaps_after = pkts_a
+        .iter()
+        .flat_map(|p| p.updates())
+        .filter(|u| {
+            u.timestamp() as i64 > empty_snaps[0]
+                && u.as_book_snapshot()
+                    .is_some_and(|s| !s.bids.is_empty() || !s.asks.is_empty())
+        })
+        .count();
+    assert_eq!(valid_snaps_after, 0);
+
+    // Part B: no later row at all and last row is > 30 s before write_end_ns -> trailing hole assumed.
+    fs::remove_file(archive.join("v1/l2/symbol=BTC-USD/date=2026-12-21.parquet")).unwrap();
+    let out_b = dir.join("out_b");
+    let cfg_b = BackfillConfig {
+        market_data_root: out_b,
+        ..cfg_a
+    };
+    let sum_b = run_backfill(&mut client, &cfg_b).await.unwrap();
+    assert_eq!(sum_b.holes, 1);
+    assert_eq!(sum_b.trailing_holes, 1);
+    assert_eq!(sum_b.hole_total_ns, 300 * 1_000_000_000);
+
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn range_entirely_inside_hole_has_no_valid_book() {
+    let dir = temp_dir("entirely_inside_hole");
+    let archive = dir.join("archive");
+    write_markets_and_manifest(&archive, &["2026-12-20"], &["2026-12-20"]);
+
+    let h0 = DAY_BASE_US;
+    let h1 = h0 + US_PER_HOUR;
+    // Valid book at 00:00:00 and 00:55:00, then hole until 01:40:00 (>1s after hour).
+    write_l2_parquet(
+        &archive.join("v1/l2/symbol=BTC-USD/date=2026-12-20.parquet"),
+        &[
+            (h0, "ep1", 1, "snapshot", "bid", 100.0, 2.0),
+            (h0, "ep1", 1, "snapshot", "ask", 101.0, 2.0),
+            (h1 - 300 * US_PER_SEC, "ep1", 2, "delta", "bid", 100.0, 4.0),
+            (
+                h1 + 2400 * US_PER_SEC,
+                "ep1",
+                10,
+                "snapshot",
+                "bid",
+                102.0,
+                1.0,
+            ),
+            (
+                h1 + 2400 * US_PER_SEC,
+                "ep1",
+                10,
+                "snapshot",
+                "ask",
+                103.0,
+                1.0,
+            ),
+        ],
+    );
+    write_trades_parquet(
+        &archive.join("v1/trades/symbol=BTC-USD/date=2026-12-20.parquet"),
+        &[(h1 + 600 * US_PER_SEC, 77, "BTC-USD", 101.5, 0.25, false)],
+    );
+
+    let out = dir.join("out");
+    let mut client = BulletArchiveClient::new(BulletArchiveOrigin::LocalDir(archive)).unwrap();
+    // Request [01:00, 01:30): completely inside the [00:55, 01:40) hole.
+    let cfg = BackfillConfig {
+        market_data_root: out.clone(),
+        symbols: vec!["BTC-USD".to_owned()],
+        write_start_ns: h1 * 1_000,
+        write_end_ns: (h1 + 1800 * US_PER_SEC) * 1_000,
+        segment_duration: Duration::from_secs(900),
+        codec: Codec::Null,
+        synthetic_delay_ms: 100,
+        overwrite: false,
+    };
+    let summary = run_backfill(&mut client, &cfg).await.unwrap();
+    assert_eq!(summary.holes, 1);
+    assert_eq!(summary.hole_total_ns, 1800 * 1_000_000_000);
+    assert_eq!(summary.trades_written, 1);
+    assert_eq!(summary.l2_updates_written, 0);
+
+    let reader = HistoricalMarketDataReader::new(Some(out)).unwrap();
+    let pkts = reader
+        .load_packets(
+            &InstrumentId::from("BULLET.BTCUSDCP"),
+            (h1 * 1_000) as u64,
+            ((h1 + 1800 * US_PER_SEC) * 1_000) as u64,
+        )
+        .unwrap();
+    let mut valid_book_events = 0usize;
+    let mut empty_snaps = 0usize;
+    let mut trades = 0usize;
+    for p in &pkts {
+        for u in p.updates() {
+            if let Some(s) = u.as_book_snapshot() {
+                if s.bids.is_empty() && s.asks.is_empty() {
+                    empty_snaps += 1;
+                } else {
+                    valid_book_events += 1;
+                }
+            } else if u.as_book_update().is_some() {
+                valid_book_events += 1;
+            } else if u.as_trade_update().is_some() {
+                trades += 1;
+            }
+        }
+    }
+    assert_eq!(valid_book_events, 0);
+    assert_eq!(empty_snaps, 1);
+    assert_eq!(trades, 1);
+
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn two_ranges_split_inside_hole_replay_same_as_single_range() {
+    let dir = temp_dir("split_inside_hole");
+    let archive = dir.join("archive");
+    write_markets_and_manifest(&archive, &["2026-12-20"], &["2026-12-20"]);
+
+    let h0 = DAY_BASE_US;
+    let a_us = h0 + 2700 * US_PER_SEC; // 00:45:00
+    let b_us = h0 + 4500 * US_PER_SEC; // 01:15:00 (inside the hole)
+    let c_us = h0 + 6300 * US_PER_SEC; // 01:45:00
+    let hole_start_us = h0 + 3590 * US_PER_SEC; // 00:59:50
+    let hole_end_us = h0 + 5400 * US_PER_SEC; // 01:30:00 (mid-hour recovery snapshot)
+
+    write_l2_parquet(
+        &archive.join("v1/l2/symbol=BTC-USD/date=2026-12-20.parquet"),
+        &[
+            (h0, "ep1", 1, "snapshot", "bid", 100.0, 1.0),
+            (h0, "ep1", 1, "snapshot", "ask", 101.0, 1.0),
+            (a_us + 10 * US_PER_SEC, "ep1", 2, "delta", "bid", 100.0, 2.0),
+            (hole_start_us, "ep1", 3, "delta", "ask", 101.0, 3.0),
+            (hole_end_us, "ep1", 10, "snapshot", "bid", 105.0, 4.0),
+            (hole_end_us, "ep1", 10, "snapshot", "ask", 106.0, 5.0),
+            (
+                hole_end_us + 20 * US_PER_SEC,
+                "ep1",
+                11,
+                "delta",
+                "bid",
+                105.0,
+                6.0,
+            ),
+        ],
+    );
+    write_trades_parquet(
+        &archive.join("v1/trades/symbol=BTC-USD/date=2026-12-20.parquet"),
+        &[
+            (a_us + 30 * US_PER_SEC, 1, "BTC-USD", 100.5, 0.1, true),
+            (b_us - 60 * US_PER_SEC, 2, "BTC-USD", 102.0, 0.2, false),
+            (b_us + 60 * US_PER_SEC, 3, "BTC-USD", 103.0, 0.3, true),
+            (
+                hole_end_us + 30 * US_PER_SEC,
+                4,
+                "BTC-USD",
+                105.5,
+                0.4,
+                false,
+            ),
+        ],
+    );
+
+    let out_single = dir.join("single");
+    let out_split = dir.join("split");
+    let mut client = BulletArchiveClient::new(BulletArchiveOrigin::LocalDir(archive)).unwrap();
+
+    run_backfill(
+        &mut client,
+        &BackfillConfig {
+            market_data_root: out_single.clone(),
+            symbols: vec!["BTC-USD".to_owned()],
+            write_start_ns: a_us * 1_000,
+            write_end_ns: c_us * 1_000,
+            segment_duration: Duration::from_secs(900),
+            codec: Codec::Null,
+            synthetic_delay_ms: 100,
+            overwrite: false,
+        },
+    )
+    .await
+    .unwrap();
+
+    // Split right inside the hole at b_us, without overwrite.
+    run_backfill(
+        &mut client,
+        &BackfillConfig {
+            market_data_root: out_split.clone(),
+            symbols: vec!["BTC-USD".to_owned()],
+            write_start_ns: a_us * 1_000,
+            write_end_ns: b_us * 1_000,
+            segment_duration: Duration::from_secs(900),
+            codec: Codec::Null,
+            synthetic_delay_ms: 100,
+            overwrite: false,
+        },
+    )
+    .await
+    .unwrap();
+    run_backfill(
+        &mut client,
+        &BackfillConfig {
+            market_data_root: out_split.clone(),
+            symbols: vec!["BTC-USD".to_owned()],
+            write_start_ns: b_us * 1_000,
+            write_end_ns: c_us * 1_000,
+            segment_duration: Duration::from_secs(900),
+            codec: Codec::Null,
+            synthetic_delay_ms: 100,
+            overwrite: false,
+        },
+    )
+    .await
+    .unwrap();
+
+    fn replay_trace(root: PathBuf, start_ns: u64, end_ns: u64) -> Vec<String> {
+        let reader = HistoricalMarketDataReader::new(Some(root)).unwrap();
+        let pkts = reader
+            .load_packets(&InstrumentId::from("BULLET.BTCUSDCP"), start_ns, end_ns)
+            .unwrap();
+        let mut out = Vec::new();
+        let mut currently_invalid = false;
+        for p in &pkts {
+            for u in p.updates() {
+                if let Some(s) = u.as_book_snapshot() {
+                    if s.bids.is_empty() && s.asks.is_empty() {
+                        if !currently_invalid {
+                            currently_invalid = true;
+                            out.push(format!("INVALID@{}", u.timestamp()));
+                        }
+                    } else {
+                        currently_invalid = false;
+                        out.push(format!(
+                            "SNAP@{}|{:?}|{:?}",
+                            u.timestamp(),
+                            s.bids,
+                            s.asks
+                        ));
+                    }
+                } else if let Some(d) = u.as_book_update() {
+                    out.push(format!("DELTA@{}|{:?}", u.timestamp(), d));
+                } else if let Some(t) = u.as_trade_update() {
+                    out.push(format!("TRADE@{}|{:?}", u.timestamp(), t));
+                }
+            }
+        }
+        out
+    }
+
+    let t_single = replay_trace(out_single, (a_us * 1_000) as u64, (c_us * 1_000) as u64);
+    let t_split = replay_trace(out_split, (a_us * 1_000) as u64, (c_us * 1_000) as u64);
+    assert_eq!(t_single, t_split);
+    assert!(t_single.iter().any(|s| s.starts_with("INVALID@")));
+    assert_eq!(
+        t_single.iter().filter(|s| s.starts_with("TRADE@")).count(),
+        4
+    );
+
+    fs::remove_dir_all(dir).unwrap();
+}

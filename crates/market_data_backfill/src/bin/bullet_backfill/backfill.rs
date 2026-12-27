@@ -18,7 +18,8 @@
 
 use crate::client::{ArchiveMarket, BulletArchiveClient};
 use crate::parquet_reader::{
-    BulletTradeRow, DECIMAL_SCALE, L2Group, read_trades_parquet, stream_l2_groups,
+    BulletTradeRow, DECIMAL_SCALE, L2Group, L2RowMeta, find_first_l2_meta_at_or_after,
+    read_trades_parquet, stream_l2_groups,
 };
 use anyhow::{Context, Result, bail, ensure};
 use apache_avro::types::{Record, Value as AvroValue};
@@ -40,6 +41,9 @@ const US_PER_HOUR: i64 = 3_600 * US_PER_SEC;
 const US_PER_BUCKET: i64 = 100_000; // 100 ms conflation schedule
 const SNAPSHOT_INTERVAL_NS: i64 = 8 * NS_PER_SEC;
 const QUIET_IMAGE_INTERVAL_NS: i64 = 60 * NS_PER_SEC;
+/// If no later `v1/l2` row exists after `write_end_ns` and the last row is more
+/// than 30 s before `write_end_ns`, treat the trailing gap as an archive hole.
+const TRAILING_HOLE_THRESHOLD_NS: i64 = 30 * NS_PER_SEC;
 /// Look back up to 1 hour before `write_start_ns` to find the seeding snapshot.
 const SEED_LOOKBACK_US: i64 = US_PER_HOUR;
 /// Maximum levels per side emitted, matching Bullet's `@depth100` feed.
@@ -70,6 +74,7 @@ pub(crate) struct BackfillSummary {
     pub trades_written: usize,
     pub holes: usize,
     pub hole_total_ns: i64,
+    pub trailing_holes: usize,
     pub missing_hours: usize,
     pub hourly_snapshots_checked: usize,
     pub hourly_snapshot_mismatches: usize,
@@ -546,6 +551,7 @@ struct MarketStreamProcessor<'a> {
 
     pub holes: usize,
     pub hole_total_ns: i64,
+    pub trailing_holes: usize,
     pub hourly_snapshots_checked: usize,
     pub hourly_snapshot_mismatches: usize,
     pub hourly_snapshot_top100_mismatches: usize,
@@ -583,6 +589,7 @@ impl<'a> MarketStreamProcessor<'a> {
             opening_handled: false,
             holes: 0,
             hole_total_ns: 0,
+            trailing_holes: 0,
             hourly_snapshots_checked: 0,
             hourly_snapshot_mismatches: 0,
             hourly_snapshot_top100_mismatches: 0,
@@ -889,6 +896,7 @@ impl<'a> MarketStreamProcessor<'a> {
 
     fn finish(
         mut self,
+        lookahead: Option<L2RowMeta>,
     ) -> Result<(
         usize,
         usize,
@@ -900,8 +908,44 @@ impl<'a> MarketStreamProcessor<'a> {
         usize,
         usize,
         usize,
+        usize,
     )> {
         self.flush_bucket()?;
+
+        match lookahead {
+            Some(next) => {
+                let is_mid_hour_snap =
+                    next.is_snapshot && next.ts_us.rem_euclid(US_PER_HOUR) > US_PER_SEC;
+                let epoch_changed = self
+                    .cur_epoch
+                    .as_deref()
+                    .is_some_and(|e| e != next.epoch.as_str());
+                if is_mid_hour_snap || epoch_changed {
+                    let next_ts_ns = next.ts_us * 1_000;
+                    let hole_start_ns = self.last_l2_ts_ns.unwrap_or(self.write_start_ns);
+                    if self.valid || self.last_l2_ts_ns.is_some() {
+                        self.emit_hole_invalidation(hole_start_ns, next_ts_ns)?;
+                    } else {
+                        let clamped_end = next_ts_ns.min(self.write_end_ns);
+                        if clamped_end > self.write_start_ns {
+                            self.holes += 1;
+                            self.hole_total_ns += clamped_end - self.write_start_ns;
+                        }
+                    }
+                }
+            }
+            None => {
+                if self.valid {
+                    if let Some(last_ts_ns) = self.last_l2_ts_ns {
+                        if self.write_end_ns - last_ts_ns > TRAILING_HOLE_THRESHOLD_NS {
+                            self.emit_hole_invalidation(last_ts_ns, self.write_end_ns)?;
+                            self.trailing_holes += 1;
+                        }
+                    }
+                }
+            }
+        }
+
         self.ensure_opening_handled(self.write_end_ns, self.write_end_ns)?;
         self.emit_quiet_images(self.write_end_ns)?;
         self.emit_trades_up_to(self.write_end_ns.saturating_sub(1))?;
@@ -914,6 +958,7 @@ impl<'a> MarketStreamProcessor<'a> {
             wrote_any,
             self.holes,
             self.hole_total_ns,
+            self.trailing_holes,
             self.hourly_snapshots_checked,
             self.hourly_snapshot_mismatches,
             self.hourly_snapshot_top100_mismatches,
@@ -999,6 +1044,21 @@ pub(crate) async fn run_backfill(
             stream_l2_groups(l2_path, l2_min_us, l2_max_us, |g| proc.on_group(g))?;
         }
 
+        // Look ahead to the next v1/l2 row at or after l2_max_us (including the next UTC day)
+        // so ranges ending inside an archive hole still invalidate the book at the hole start.
+        let mut lookahead: Option<L2RowMeta> = None;
+        if let Some((_, last_path)) = l2_paths.last() {
+            lookahead = find_first_l2_meta_at_or_after(last_path, l2_max_us)?;
+        }
+        if lookahead.is_none() {
+            if let Some(&last_date) = l2_dates.last() {
+                let next_date = last_date + ChronoDuration::days(1);
+                if let Some(next_path) = client.fetch_daily_parquet("l2", sym, next_date).await? {
+                    lookahead = find_first_l2_meta_at_or_after(&next_path, l2_max_us)?;
+                }
+            }
+        }
+
         let (
             segs,
             snaps,
@@ -1007,10 +1067,11 @@ pub(crate) async fn run_backfill(
             wrote_any,
             holes,
             hole_total_ns,
+            trailing_holes,
             checked,
             mismatches,
             top100_mismatches,
-        ) = proc.finish()?;
+        ) = proc.finish(lookahead)?;
 
         summary.segments_written += segs;
         summary.snapshots_written += snaps;
@@ -1018,6 +1079,7 @@ pub(crate) async fn run_backfill(
         summary.trades_written += trs;
         summary.holes += holes;
         summary.hole_total_ns += hole_total_ns;
+        summary.trailing_holes += trailing_holes;
         summary.hourly_snapshots_checked += checked;
         summary.hourly_snapshot_mismatches += mismatches;
         summary.hourly_snapshot_top100_mismatches += top100_mismatches;
