@@ -6,8 +6,8 @@ use monte_core::{InstrumentId, Timestamp};
 use monte_engine::SourceExchange;
 use monte_execution::FeeBps;
 use monte_market_data::replay::{
-    recorded_base_asset, recorded_kraken_futures_definition, recorded_size_rules,
-    recorded_tick_sizes, size_units_for_step,
+    HistoricalMarketDataReader, RecordedTicks, recorded_base_asset,
+    recorded_kraken_futures_definition, recorded_size_rules, size_units_for_step,
 };
 use monte_simulator::{
     KrakenFuturesRules, LatencyLeg, LatencyModel, LatencySample, LatencyTrace, LighterAccountType,
@@ -304,6 +304,8 @@ impl SimulationSpec {
     fn resolve_recorded_ticks(&mut self) -> Result<()> {
         let feed_sources =
             super::run::combined_feed_sources(&self.strategy_cases, &self.instruments)?;
+        let reader = HistoricalMarketDataReader::new(Some(self.market_data_root.clone()))?
+            .with_feed_sources(feed_sources);
         let simulated: Vec<InstrumentId> = self
             .simulators
             .iter()
@@ -313,20 +315,12 @@ impl SimulationSpec {
             if self.kraken_futures.contains_key(&instrument) {
                 continue;
             }
-            let is_external = feed_sources.get(&instrument).is_some_and(|source| {
-                source.source == monte_market_data::replay::HistoricalArchiveSource::External
-            });
-            let recorded = if is_external {
-                Vec::new()
-            } else {
-                recorded_tick_sizes(
-                    &self.market_data_root,
-                    instrument.as_str(),
-                    self.start_ns,
-                    self.end_ns,
-                )
-                .with_context(|| format!("failed to read {instrument}'s recorded tick size"))?
-            };
+            let RecordedTicks {
+                sizes: recorded,
+                partial,
+            } = reader
+                .recorded_ticks(&instrument, self.start_ns, self.end_ns)
+                .with_context(|| format!("failed to read {instrument}'s recorded tick size"))?;
             if recorded.is_empty() {
                 if !self.tick_sizes.contains_key(&instrument) {
                     eprintln!(
@@ -342,6 +336,13 @@ impl SimulationSpec {
                     check_tick_multiple(&instrument, configured, tick_size)?;
                 }
             } else if recorded.len() == 1 {
+                if partial {
+                    eprintln!(
+                        "MONTE_SIM_WARNING: {instrument} has a recorded tick size for only part \
+                         of the replay; using {} throughout (set tick_sizes.{instrument} to fix)",
+                        recorded[0]
+                    );
+                }
                 self.tick_sizes.insert(instrument, recorded[0]);
             } else {
                 let values = recorded

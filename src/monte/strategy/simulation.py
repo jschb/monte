@@ -423,7 +423,7 @@ class StrategySimulationBatch:
                 f"stdout:\n{completed.stdout}\n"
                 f"stderr:\n{completed.stderr}"
             )
-        _emit_simulation_warnings(completed.stderr)
+        emit_simulation_warnings(completed.stderr)
 
         return SimulationBatchResult(
             summary=json.loads(completed.stdout),
@@ -576,7 +576,7 @@ class StrategySimulation:
                 f"stdout:\n{completed.stdout}\n"
                 f"stderr:\n{completed.stderr}"
             )
-        _emit_simulation_warnings(completed.stderr)
+        emit_simulation_warnings(completed.stderr)
 
         return SimulationResult(
             summary=json.loads(completed.stdout),
@@ -592,7 +592,8 @@ class StrategySimulation:
 _SIMULATION_WARNING_PREFIX = "MONTE_SIM_WARNING: "
 
 
-def _emit_simulation_warnings(stderr: str) -> None:
+def emit_simulation_warnings(stderr: str) -> None:
+    """Raise the simulation binary's warnings at the caller of the run method."""
     for line in stderr.splitlines():
         if line.startswith(_SIMULATION_WARNING_PREFIX):
             warnings.warn(

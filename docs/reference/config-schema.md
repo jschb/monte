@@ -470,11 +470,16 @@ recorded field each venue uses.
 For each simulated instrument, the simulator checks segments overlapping
 `[start_ns, end_ns]` for a recorded tick size (falling back to
 `legacy-market.json` when a segment predates `market_definition` headers).
-Signal-only instruments and instruments replaying from an `external` archive
-(`archive_source: "external"`, which falls back to `tick_sizes` or
-`default_tick_size` with the usual warning) are not checked against native
-recordings. If the recorded tick changes inside the replay window,
-`tick_sizes` must be set to a common multiple.
+Signal-only instruments are not checked. If the recorded tick changes inside
+the replay window, `tick_sizes` must be set to a common multiple.
+
+Only the archive being replayed is checked. `external` archives
+(`archive_source: "external"`) and [Tardis](../venues/market-data/tardis.md)
+archives record no tick, so they use `tick_sizes`, or `default_tick_size` with
+a warning. If only part of the window has a recorded tick, because older
+segments lack one or Tardis fallback fills a gap, that tick is used for the
+whole window with a warning. Set `tick_sizes` if the venue changed its tick
+in between.
 
 Recorded ticks are read from:
 

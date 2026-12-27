@@ -132,37 +132,47 @@ pub fn recorded_kraken_futures_definition(
     Ok(selected)
 }
 
-/// Distinct positive tick sizes recorded for `instrument` across the segments
-/// overlapping `[start, end]`, in segment order.
+/// The tick sizes recorded over a replay window.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct RecordedTicks {
+    /// Distinct positive tick sizes, in segment order. Empty if none is recorded.
+    pub sizes: Vec<f64>,
+    /// Whether part of the window replays from data that records no tick, so
+    /// `sizes` may not hold there.
+    pub partial: bool,
+}
+
+/// Distinct positive tick sizes recorded for `instrument` across the native
+/// segments overlapping `[start, end)`, in segment order.
 ///
 /// Reads each overlapping segment's `market_definition` header, falling back to
 /// `legacy-market.json` for a segment without a definition header. Returns an
-/// empty list for venues without a single fixed tick here (Hyperliquid,
+/// empty `sizes` for venues without a single fixed tick here (Hyperliquid,
 /// Polymarket, Kalshi, AMMs, Crystal, Kuru v1, and venues outside the recorded
 /// rules table), for an instrument with no overlapping segments, or when no
 /// tick is recorded.
-pub fn recorded_tick_sizes(
+pub(super) fn recorded_tick_sizes(
     market_data_root: &Path,
     instrument: &str,
     start: u64,
     end: u64,
-) -> Result<Vec<f64>> {
+) -> Result<RecordedTicks> {
     use super::recorded_markets::{LEGACY_MARKET_FILE, MARKET_DEFINITION_KEY, market_dir_name};
     let Some((stream, recorded_name, read_tick)) = tick_stream_and_reader(instrument) else {
-        return Ok(Vec::new());
+        return Ok(RecordedTicks::default());
     };
     let stream_root = market_data_root.join(stream);
     let Some(dir) = market_dir_name(&stream_root, &recorded_name)? else {
-        return Ok(Vec::new());
+        return Ok(RecordedTicks::default());
     };
     let market_dir = stream_root.join(&dir);
     let segments = overlapping_segments(&market_dir, start, end)?;
     if segments.is_empty() {
-        return Ok(Vec::new());
+        return Ok(RecordedTicks::default());
     }
 
     let mut legacy_tick: Option<Option<f64>> = None;
-    let mut ticks: Vec<f64> = Vec::new();
+    let mut ticks = RecordedTicks::default();
     for path in segments {
         let tick = match crate::avro_decode::read_header_metadata(&path, MARKET_DEFINITION_KEY)? {
             Some(raw) => {
@@ -195,12 +205,16 @@ pub fn recorded_tick_sizes(
                 }
             },
         };
-        if let Some(tick) = tick
-            && !ticks
-                .iter()
-                .any(|&existing| (tick - existing).abs() <= existing.max(tick) * 1e-12)
+        let Some(tick) = tick else {
+            ticks.partial = true;
+            continue;
+        };
+        if !ticks
+            .sizes
+            .iter()
+            .any(|&existing| (tick - existing).abs() <= existing.max(tick) * 1e-12)
         {
-            ticks.push(tick);
+            ticks.sizes.push(tick);
         }
     }
     Ok(ticks)
@@ -1377,6 +1391,10 @@ mod tests {
         );
     }
 
+    fn tick_sizes(root: &Path, instrument: &str, start: u64, end: u64) -> Result<Vec<f64>> {
+        Ok(recorded_tick_sizes(root, instrument, start, end)?.sizes)
+    }
+
     #[test]
     fn recorded_tick_sizes_follows_replay_interval_and_handles_all_kinds() {
         let root = scratch("recorded_tick_sizes_intervals");
@@ -1410,11 +1428,11 @@ mod tests {
             }),
         );
         assert_eq!(
-            recorded_tick_sizes(&root, "BYBIT.BTCUSDTP", 10, 190).unwrap(),
+            tick_sizes(&root, "BYBIT.BTCUSDTP", 10, 190).unwrap(),
             vec![0.1]
         );
         assert_eq!(
-            recorded_tick_sizes(&root, "BYBIT.BTCUSDTP", 10, 250).unwrap(),
+            tick_sizes(&root, "BYBIT.BTCUSDTP", 10, 250).unwrap(),
             vec![0.1, 0.5]
         );
 
@@ -1429,11 +1447,11 @@ mod tests {
             &json!({"instrument": "BINANCE.BTCUSDTP", "tick_size": "0.5"}),
         );
         assert_eq!(
-            recorded_tick_sizes(&root, "BINANCE.BTCUSDTP", 2, 100).unwrap(),
+            tick_sizes(&root, "BINANCE.BTCUSDTP", 2, 100).unwrap(),
             vec![0.1]
         );
         assert_eq!(
-            recorded_tick_sizes(&root, "BINANCE.BTCUSDTP", 2, 101).unwrap(),
+            tick_sizes(&root, "BINANCE.BTCUSDTP", 2, 101).unwrap(),
             vec![0.1, 0.5]
         );
 
@@ -1444,7 +1462,7 @@ mod tests {
             &json!({"instrument": "LIGHTER.BTCUSDCP", "price_decimals": 1}),
         );
         assert_eq!(
-            recorded_tick_sizes(&root, "LIGHTER.BTCUSDCP", 10, 90).unwrap(),
+            tick_sizes(&root, "LIGHTER.BTCUSDCP", 10, 90).unwrap(),
             vec![0.1]
         );
 
@@ -1469,7 +1487,7 @@ mod tests {
             json!({}),
         );
         assert_eq!(
-            recorded_tick_sizes(&root, "KURU2.MONUSDC", 10, 90).unwrap(),
+            tick_sizes(&root, "KURU2.MONUSDC", 10, 90).unwrap(),
             vec![1e-6]
         );
 
@@ -1480,9 +1498,29 @@ mod tests {
             &json!({"instrument": "AFPERPS.MONUSD", "tick_size": 5, "price_decimals": 4}),
         );
         assert_eq!(
-            recorded_tick_sizes(&root, "AFPERPS.MONUSD", 10, 90).unwrap(),
+            tick_sizes(&root, "AFPERPS.MONUSD", 10, 90).unwrap(),
             vec![0.0005]
         );
+
+        // A segment without a tick leaves the window only partly known.
+        fs::remove_file(kuru2_market.join("legacy-market.json")).unwrap();
+        write_segment(
+            &kuru2_seg_dir.join("100_200.avro"),
+            &json!({
+                "instrument": "KURU2.MONUSDC",
+                "tick_size": 100,
+                "price_precision": 100_000_000,
+            }),
+        );
+        for (start, partial) in [(10, true), (110, false)] {
+            assert_eq!(
+                recorded_tick_sizes(&root, "KURU2.MONUSDC", start, 190).unwrap(),
+                RecordedTicks {
+                    sizes: vec![1e-6],
+                    partial,
+                }
+            );
+        }
 
         // Kraken spot with optional tick_size absent -> empty (not recorded).
         let kraken_dir = root.join("kraken/events/XBTUSD/1970/01/01");
@@ -1491,7 +1529,7 @@ mod tests {
             &json!({"instrument": "KRAKEN.BTCUSD", "price_precision": 1, "qty_precision": 4}),
         );
         assert!(
-            recorded_tick_sizes(&root, "KRAKEN.BTCUSD", 10, 90)
+            tick_sizes(&root, "KRAKEN.BTCUSD", 10, 90)
                 .unwrap()
                 .is_empty()
         );
@@ -1503,7 +1541,7 @@ mod tests {
             &json!({"instrument": "BULLET.BTCUSDCP", "tick_size": "0.5"}),
         );
         assert_eq!(
-            recorded_tick_sizes(&root, "BULLET.BTCUSDCP", 10, 90).unwrap(),
+            tick_sizes(&root, "BULLET.BTCUSDCP", 10, 90).unwrap(),
             vec![0.5]
         );
 
@@ -1514,10 +1552,62 @@ mod tests {
             &json!({"instrument": "HYPERLIQUID.BTCUSDCP", "max_price_decimals": 5}),
         );
         assert!(
-            recorded_tick_sizes(&root, "HYPERLIQUID.BTCUSDCP", 10, 90)
+            tick_sizes(&root, "HYPERLIQUID.BTCUSDCP", 10, 90)
                 .unwrap()
                 .is_empty()
         );
+
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn recorded_ticks_come_from_the_archives_replay_reads() {
+        use super::super::HistoricalMarketDataReader;
+        const S: u64 = 1_000_000_000;
+        let root = scratch("recorded_ticks_archives");
+        let id = monte_core::InstrumentId::from("BYBIT.BTCUSDTP");
+        write_segment(
+            &root.join(format!(
+                "bybit/linear/events/BTCUSDT/1970/01/01/{}_{}.avro",
+                100 * S,
+                200 * S
+            )),
+            &json!({"instrument": "BYBIT.BTCUSDTP", "tick_size": "0.5"}),
+        );
+        let reader = HistoricalMarketDataReader::new(Some(root.clone()))
+            .unwrap()
+            .with_fallback_market_data_root(None);
+        let with_fallback = reader
+            .clone()
+            .with_target_colo(Some("tok".to_owned()))
+            .with_fallback_market_data_root(Some(root.join("trds")));
+        let ticks = |reader: &HistoricalMarketDataReader, start, end| {
+            let found = reader.recorded_ticks(&id, start * S, end * S).unwrap();
+            (found.sizes, found.partial)
+        };
+
+        // Only a gap the fallback archive fills has an unknown tick.
+        assert_eq!(ticks(&reader, 50, 190), (vec![0.5], false));
+        assert_eq!(ticks(&with_fallback, 110, 190), (vec![0.5], false));
+        assert_eq!(ticks(&with_fallback, 50, 190), (vec![0.5], true));
+        assert_eq!(ticks(&with_fallback, 110, 250), (vec![0.5], true));
+        assert_eq!(ticks(&with_fallback, 10, 50), (vec![], false));
+
+        // Replay prefers a Tardis archive under the root, so native ticks,
+        // even malformed ones, are not read.
+        write_segment(
+            &root.join("tardis/bybit/events/BTCUSDT/1970/01/01/1_100.avro"),
+            &json!({"instrument": "BYBIT.BTCUSDTP"}),
+        );
+        write_segment(
+            &root.join(format!(
+                "bybit/linear/events/BTCUSDT/1970/01/01/{}_{}.avro",
+                200 * S,
+                300 * S
+            )),
+            &json!({"instrument": "BYBIT.BTCUSDTP", "tick_size": "-1"}),
+        );
+        assert_eq!(ticks(&reader, 110, 290), (vec![], false));
 
         fs::remove_dir_all(root).unwrap();
     }
