@@ -76,12 +76,22 @@ struct PendingReplace {
     post_only: bool,
 }
 
+/// Fills from book messages crossing resting orders of ours, with no trade
+/// printed.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct BookCrossFills {
+    pub count: usize,
+    pub quantity: f64,
+}
+
 #[derive(Clone, Debug)]
 struct QueuedOrderEvent {
     event: OrderEvent,
     /// Once the order leaves the venue, its terminal event carries the key
     /// needed to route requests until the strategy receives that event.
     terminal_post_only: Option<bool>,
+    /// A fill from a book message crossing the order, with no trade printed.
+    book_cross: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -228,6 +238,7 @@ pub struct OrderBookExchangeSimulator {
     retain_logs: bool,
     submitted_order_count: usize,
     fill_count: usize,
+    book_cross_fills: BookCrossFills,
     order_log: Vec<SimulatedOrderLogRecord>,
     fill_log: Vec<SimulatedFillLogRecord>,
     /// Samples our orders for Pendle's maker rewards, when asked to.
@@ -299,6 +310,7 @@ impl OrderBookExchangeSimulator {
             retain_logs: true,
             submitted_order_count: 0,
             fill_count: 0,
+            book_cross_fills: BookCrossFills::default(),
             order_log: Vec::new(),
             fill_log: Vec::new(),
             reward_meter: None,
@@ -363,12 +375,34 @@ impl OrderBookExchangeSimulator {
     /// strategy when a run ends.
     pub fn fill_count(&self) -> usize {
         let on_the_way = self
-            .events
-            .iter()
-            .chain(self.pending_order_events.iter().map(|pending| &pending.queued))
+            .undelivered_events()
             .filter(|queued| matches!(queued.event, OrderEvent::Filled { .. }))
             .count();
         self.fill_count - on_the_way
+    }
+
+    /// Events the strategy has yet to receive.
+    fn undelivered_events(&self) -> impl Iterator<Item = &QueuedOrderEvent> {
+        let pending = self.pending_order_events.iter();
+        self.events
+            .iter()
+            .chain(pending.map(|pending| &pending.queued))
+    }
+
+    /// The part of [`Self::fill_count`] that came from book messages crossing
+    /// our orders (see `fill_level_crosses`), or `None` on a venue without
+    /// price levels to cross them.
+    pub fn book_cross_fills(&self) -> Option<BookCrossFills> {
+        matches!(self.queue_model, QueueModel::Levels(_)).then(|| {
+            let mut fills = self.book_cross_fills;
+            for queued in self.undelivered_events().filter(|queued| queued.book_cross) {
+                if let OrderEvent::Filled { quantity, .. } = &queued.event {
+                    fills.count -= 1;
+                    fills.quantity -= quantity;
+                }
+            }
+            fills
+        })
     }
 
     pub fn submit_generic(
@@ -666,6 +700,7 @@ impl OrderBookExchangeSimulator {
         self.events.push_back(QueuedOrderEvent {
             event,
             terminal_post_only,
+            book_cross: false,
         });
     }
 
@@ -690,19 +725,22 @@ impl OrderBookExchangeSimulator {
         timestamp: Timestamp,
         event: OrderEvent,
         terminal_post_only: Option<bool>,
+        book_cross: bool,
     ) {
         let visible_timestamp = event.timestamp();
+        let queued = QueuedOrderEvent {
+            event,
+            terminal_post_only,
+            book_cross,
+        };
         if visible_timestamp <= timestamp {
-            self.emit(event, terminal_post_only);
+            self.events.push_back(queued);
         } else {
             let sequence = self.next_sequence();
             self.pending_order_events.push(PendingOrderEvent {
                 visible_timestamp,
                 sequence,
-                queued: QueuedOrderEvent {
-                    event,
-                    terminal_post_only,
-                },
+                queued,
             });
         }
     }
@@ -1571,6 +1609,19 @@ impl OrderBookExchangeSimulator {
         quantity: f64,
         liquidity: FillLiquidity,
     ) -> f64 {
+        self.fill_order(timestamp, local_order_id, price, quantity, liquidity, false)
+    }
+
+    /// `book_cross` marks a fill no trade printed for, to count it apart.
+    fn fill_order(
+        &mut self,
+        timestamp: Timestamp,
+        local_order_id: &InternalOrderId,
+        price: f64,
+        quantity: f64,
+        liquidity: FillLiquidity,
+        book_cross: bool,
+    ) -> f64 {
         if quantity <= QTY_EPSILON {
             return 0.0;
         }
@@ -1633,6 +1684,10 @@ impl OrderBookExchangeSimulator {
         let price = self.settled_price(liquidity, side, price, fill_quantity);
         let fee_quote = self.fill_fee_quote(liquidity, side, price, fill_quantity, timestamp);
         self.fill_count += 1;
+        if book_cross {
+            self.book_cross_fills.count += 1;
+            self.book_cross_fills.quantity += fill_quantity;
+        }
         if self.retain_logs {
             self.order_log.push(SimulatedOrderLogRecord::filled(
                 timestamp,
@@ -1674,7 +1729,7 @@ impl OrderBookExchangeSimulator {
         } else {
             None
         };
-        self.emit_fill_or_expiry(timestamp, fill_event, terminal_post_only);
+        self.emit_fill_or_expiry(timestamp, fill_event, terminal_post_only, book_cross);
         fill_quantity
     }
 
@@ -2016,7 +2071,7 @@ impl OrderBookExchangeSimulator {
             internal_order_id: local_order_id.clone(),
             transaction_hash: None,
         };
-        self.emit_fill_or_expiry(timestamp, event, Some(order.post_only));
+        self.emit_fill_or_expiry(timestamp, event, Some(order.post_only), false);
     }
 
     fn next_crossed_real_order(

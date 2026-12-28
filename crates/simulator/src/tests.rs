@@ -3917,6 +3917,95 @@ fn a_level_change_priced_through_an_order_fills_it() {
     assert_eq!(ahead(&simulator, "bid"), Some(0.0));
 }
 
+/// With `fill_on_book_cross` off, an ask change through a bid of ours leaves it
+/// resting until a trade reaches it. Only the fill no trade explains is counted
+/// as a book cross.
+#[test]
+fn without_book_cross_fills_an_order_waits_for_a_trade() {
+    for fill_on_book_cross in [true, false] {
+        let mut simulator = OrderBookExchangeSimulator::new(
+            BYBIT,
+            explicit_latencies(0, 0, 0).with_fill_on_book_cross(fill_on_book_cross),
+        );
+        level_changes(
+            &mut simulator,
+            MS,
+            &[(Side::Buy, 100.0, 5.0), (Side::Sell, 101.0, 1.0)],
+        );
+        simulator
+            .submit_order(2 * MS, GenericOrder::new("bid", Side::Buy, 100.0, 2.0))
+            .unwrap();
+        simulator.advance_to(2 * MS);
+        simulator.poll_events();
+
+        level_changes(&mut simulator, 3 * MS, &[(Side::Sell, 99.9, 1.5)]);
+        let crossed = if fill_on_book_cross { 1.5 } else { 0.0 };
+        let filled = |events: &[OrderEvent]| -> f64 {
+            filled_quantities(events)
+                .iter()
+                .map(|(_, quantity)| quantity)
+                .sum()
+        };
+        assert_eq!(filled(&simulator.poll_events()), crossed);
+        assert_eq!(
+            simulator.live_order(&"bid".into()).unwrap().remaining_size,
+            2.0 - crossed
+        );
+
+        level_trade(&mut simulator, 4 * MS, Side::Sell, 99.9, 3.0);
+        assert_eq!(filled(&simulator.poll_events()), 2.0 - crossed);
+        assert_eq!(
+            simulator.book_cross_fills(),
+            Some(BookCrossFills {
+                count: usize::from(fill_on_book_cross),
+                quantity: crossed,
+            })
+        );
+    }
+}
+
+/// A book cross fill still on its way to the strategy is not counted yet, as
+/// in `fill_count`. Venues that keep no price levels report none.
+#[test]
+fn book_cross_fills_count_once_the_strategy_receives_them() {
+    let mut simulator = OrderBookExchangeSimulator::new(
+        BYBIT,
+        explicit_latencies(0, 0, 0).with_fill_delta_vs_md_ms(5),
+    );
+    level_changes(
+        &mut simulator,
+        MS,
+        &[(Side::Buy, 100.0, 5.0), (Side::Sell, 101.0, 1.0)],
+    );
+    simulator
+        .submit_order(2 * MS, GenericOrder::new("bid", Side::Buy, 100.0, 2.0))
+        .unwrap();
+    level_changes(&mut simulator, 3 * MS, &[(Side::Sell, 99.9, 1.5)]);
+    simulator.poll_events();
+    assert_eq!(simulator.fill_count(), 0);
+    assert_eq!(
+        simulator.book_cross_fills(),
+        Some(BookCrossFills::default())
+    );
+
+    simulator.advance_to(8 * MS);
+    simulator.poll_events();
+    assert_eq!(simulator.fill_count(), 1);
+    assert_eq!(
+        simulator.book_cross_fills(),
+        Some(BookCrossFills {
+            count: 1,
+            quantity: 1.5,
+        })
+    );
+
+    for instrument in ["KURU2.MONUSDC", "PENDLELOB.PTAPRUSD28JAN2027USDC"] {
+        let config = OrderBookExchangeSimulatorConfig::new(0, 0);
+        let simulator = OrderBookExchangeSimulator::new(instrument, config);
+        assert_eq!(simulator.book_cross_fills(), None, "{instrument}");
+    }
+}
+
 /// A bid of ours with a cancel in flight, then an ask coming to rest through
 /// it; returns what filled.
 fn cross_while_canceling(instrument: &str) -> Vec<(String, f64)> {
