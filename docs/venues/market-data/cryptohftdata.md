@@ -136,8 +136,10 @@ tools identify the instrument without extra configuration.
 - **Re-running into an existing archive:** Repeated runs produce identical
   segment filenames, decoded Avro metadata, and decoded records, but
   `apache_avro::Writer` serializes Avro header metadata from a `HashMap` whose
-  key order can differ across processes. Pass `--overwrite` to `backfill.py run`
-  if promoting a re-run into an archive that already contains those segments.
+  key order can differ across processes. To import the same range again, first
+  delete [that run's staging directory](../../operations/data-backfill/README.md),
+  because the writer refuses to replace its finished files. Then pass
+  `--overwrite` to `backfill.py run` to replace the segments in the archive.
 - **Rate limits and caching:** Without an account, CryptoHFTData allows 60 file
   downloads per minute. `cryptohftdata_backfill` defaults to 50 requests/minute,
   honors `Retry-After` on HTTP 429, stops immediately on HTTP 403/418/451,
