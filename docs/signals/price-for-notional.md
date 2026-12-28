@@ -65,8 +65,10 @@ very different unit prices and as an asset's price moves over time.
   `max_depth_bps` then start from the best level that is not only ours. Set it
   when an Actor is valued with the book it quotes: live, our own quote moves the
   price, which moves the quote again. A side ends once 16 of its levels are all
-  ours. Recorded books never show our orders, so offline both settings give the
-  same value.
+  ours. With a positive `max_depth_bps`, the feed must keep every level
+  (`max_book_depth_bps: 0`): leaving our orders out can move the best level
+  deeper than a feed capped from the original midpoint. Recorded books never
+  show our orders, so offline both settings give the same value.
 - **Invalid when:** a required side is empty, or lacks enough displayed
   notional (within `max_depth_bps` if set) and `invalid_if_out_of_size=true`.
 

@@ -30,6 +30,16 @@ pub(super) trait BookSidePricer {
 
     /// See [`Signal::book_reach`].
     fn reach(&self) -> BookReach;
+
+    /// Which sides of the book [`Self::price`] reads for `metric`, as
+    /// `[bid, ask]`. Defaults to the side(s) named by `metric`.
+    fn reads_sides(&self, metric: BookPriceMetric) -> [bool; 2] {
+        match metric {
+            BookPriceMetric::Bid => [true, false],
+            BookPriceMetric::Ask => [false, true],
+            BookPriceMetric::Mean => [true, true],
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -119,7 +129,11 @@ impl<P: BookSidePricer> Signal for BookPriceSignal<P> {
     }
 
     fn adjusted_depth(&self) -> [usize; 2] {
-        [WHOLE_SIDE; 2]
+        let [bid, ask] = self.pricer.reads_sides(self.metric);
+        [
+            if bid { WHOLE_SIDE } else { 0 },
+            if ask { WHOLE_SIDE } else { 0 },
+        ]
     }
 
     fn book_reach(&self) -> BookReach {
@@ -200,6 +214,7 @@ pub(super) fn book_price_metric(config: &SignalConfig) -> Result<BookPriceMetric
 
 #[cfg(test)]
 mod tests {
+    use crate::own_orders::WHOLE_SIDE;
     use crate::test_support::{assert_notification, signal_config};
     use crate::{OwnRestingOrders, SignalGraph, SignalId, SignalRegistry, SignalValue};
     use monte_core::{InstrumentId, Side};
@@ -401,5 +416,30 @@ mod tests {
             assert!(value(&graph, &format!("{name}:whole")).is_none_or(f64::is_finite));
         }
         assert!(value(&graph, "notional_ask_capped:excluding").is_some());
+    }
+
+    #[test]
+    fn single_sided_depth_prices_keep_only_the_side_they_read() {
+        let mut prices = depth_prices();
+        prices.push((
+            "resting_bid",
+            "PriceForRestingQuantity",
+            json!({"levels": 2, "max_depth_bps": 500.0, "metric": "bid"}),
+        ));
+        let graph = graph(&prices);
+        let depth = |id: &str| {
+            let id = SignalId::from(id);
+            graph
+                .signals()
+                .find(|signal| signal.id() == &id)
+                .unwrap()
+                .adjusted_depth()
+        };
+        assert_eq!(depth("size_bid_capped:excluding"), [WHOLE_SIDE, 0]);
+        assert_eq!(depth("notional_ask_capped:excluding"), [0, WHOLE_SIDE]);
+        assert_eq!(depth("size:excluding"), [WHOLE_SIDE, WHOLE_SIDE]);
+        assert_eq!(depth("notional:excluding"), [WHOLE_SIDE, WHOLE_SIDE]);
+        assert_eq!(depth("resting:excluding"), [WHOLE_SIDE, WHOLE_SIDE]);
+        assert_eq!(depth("resting_bid:excluding"), [WHOLE_SIDE, WHOLE_SIDE]);
     }
 }

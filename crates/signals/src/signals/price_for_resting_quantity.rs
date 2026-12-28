@@ -24,7 +24,7 @@
 use monte_config::SignalConfig;
 use monte_core::Side;
 
-use super::book_price::{BookPriceSignal, BookSidePricer, book_price_metric};
+use super::book_price::{BookPriceMetric, BookPriceSignal, BookSidePricer, book_price_metric};
 use crate::book_pricing::{BookPricingCache, PricedBook};
 use crate::{
     BookReach, BuildError, Signal, optional_f64_param, optional_usize_param, required_f64_param,
@@ -65,6 +65,12 @@ impl BookSidePricer for RestingQuantityPricer {
             bps: self.max_depth_bps,
             ..BookReach::BEST
         }
+    }
+
+    /// Resting quantity sits on one side and the fill walks the other, so every
+    /// metric reads both sides even when `metric` names one price.
+    fn reads_sides(&self, _metric: BookPriceMetric) -> [bool; 2] {
+        [true, true]
     }
 }
 
