@@ -57,11 +57,11 @@ without hardcoding a fixed clip size.
   [`Microprice`](microprice.md#behavior-and-validity). Both the quantity resting
   and the levels walked leave ours out. Set it when an Actor is valued with the
   book it quotes: live, our own quote moves the price, which moves the quote
-  again. A side ends once 16 of its levels are all ours. With a positive
-  `max_depth_bps`, the feed must keep every level (`max_book_depth_bps: 0`):
-  leaving our orders out can move the best level deeper than a feed capped from
-  the original midpoint. Recorded books never show our orders, so offline both
-  settings give the same value.
+  again. However many levels hold only our orders, the walk goes on to the
+  liquidity behind them. With a positive `max_depth_bps`, the feed must keep
+  every level (`max_book_depth_bps: 0`): leaving our orders out can move the
+  best level deeper than a feed capped from the original midpoint. Recorded
+  books never show our orders, so offline both settings give the same value.
 - **Invalid when:** the resting side required by `metric` has fewer than
   `levels` levels.
 

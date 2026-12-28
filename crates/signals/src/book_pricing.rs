@@ -1,11 +1,28 @@
-use crate::own_orders::{AdjustedBook, KeptLevel};
+use crate::own_orders::OwnRestingOrders;
 use monte_core::{InstrumentId, Side};
-use monte_feed::{CurveRange, Feed};
+use monte_feed::{CurveRange, CurveTable, Feed, FeedBookLevel};
+use std::collections::VecDeque;
+
+/// One level of a book being priced.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct PricedLevel {
+    price: f64,
+    quantity: f64,
+    /// The curve range an AMM pool's level covers.
+    curve: Option<CurveRange>,
+}
 
 /// A book to price, best level first on each side.
 pub(crate) trait PricedBook {
     fn instrument(&self) -> &InstrumentId;
-    fn level(&self, side: Side, index: usize) -> Option<KeptLevel>;
+
+    /// The first level at or after `cursor`, which moves past it. A walk
+    /// starts at 0 and reads only as many levels as it needs.
+    fn next_level(&self, side: Side, cursor: &mut usize) -> Option<PricedLevel>;
+
+    fn best_level(&self, side: Side) -> Option<PricedLevel> {
+        self.next_level(side, &mut 0)
+    }
 }
 
 impl PricedBook for Feed {
@@ -14,29 +31,55 @@ impl PricedBook for Feed {
     }
 
     #[inline]
-    fn level(&self, side: Side, index: usize) -> Option<KeptLevel> {
-        let (levels, curves) = match side {
-            Side::Buy => (self.buy_book().levels(), self.buy_book().curves()),
-            Side::Sell => (self.sell_book().levels(), self.sell_book().curves()),
-        };
-        let level = levels.get(index)?;
-        Some(KeptLevel::new(level, curves))
+    fn next_level(&self, side: Side, cursor: &mut usize) -> Option<PricedLevel> {
+        let (levels, curves) = side_levels(self, side);
+        let level = levels.get(*cursor)?;
+        *cursor += 1;
+        Some(PricedLevel {
+            price: level.price,
+            quantity: level.quantity(),
+            curve: curves.get(level.price),
+        })
     }
 }
 
-/// `instrument`'s book without this strategy's own orders.
-pub(crate) struct AdjustedSides<'a> {
-    pub(crate) instrument: &'a InstrumentId,
-    pub(crate) book: &'a AdjustedBook,
+#[inline]
+fn side_levels(feed: &Feed, side: Side) -> (&VecDeque<FeedBookLevel>, &CurveTable) {
+    match side {
+        Side::Buy => (feed.buy_book().levels(), feed.buy_book().curves()),
+        Side::Sell => (feed.sell_book().levels(), feed.sell_book().curves()),
+    }
 }
 
-impl PricedBook for AdjustedSides<'_> {
+/// `feed`'s book without this strategy's `own` orders, taken off each level
+/// as a walk reaches it.
+pub(crate) struct BookWithoutOwn<'a> {
+    pub(crate) feed: &'a Feed,
+    pub(crate) own: Option<&'a OwnRestingOrders>,
+}
+
+impl PricedBook for BookWithoutOwn<'_> {
     fn instrument(&self) -> &InstrumentId {
-        self.instrument
+        self.feed.instrument()
     }
 
-    fn level(&self, side: Side, index: usize) -> Option<KeptLevel> {
-        self.book.level(side, index)
+    #[inline]
+    fn next_level(&self, side: Side, cursor: &mut usize) -> Option<PricedLevel> {
+        let Some(own) = self.own else {
+            return self.feed.next_level(side, cursor);
+        };
+        let (levels, curves) = side_levels(self.feed, side);
+        loop {
+            let level = levels.get(*cursor)?;
+            *cursor += 1;
+            if let Some(quantity) = own.others_quantity(side, level.price, level.quantity()) {
+                return Some(PricedLevel {
+                    price: level.price,
+                    quantity,
+                    curve: curves.get(level.price),
+                });
+            }
+        }
     }
 }
 
@@ -60,7 +103,7 @@ impl BookPricingCache {
     fn clear_sides(&mut self) {
         for side in [&mut self.bid, &mut self.ask].into_iter().flatten() {
             side.levels.clear();
-            side.next_level_index = 0;
+            side.cursor = 0;
         }
     }
 
@@ -152,7 +195,8 @@ impl BookPricingCache {
 #[derive(Clone, Debug, Default)]
 struct BookSidePricing {
     levels: Vec<BookPricingLevel>,
-    next_level_index: usize,
+    /// Where in the book the next level is read from.
+    cursor: usize,
 }
 
 impl BookSidePricing {
@@ -257,7 +301,7 @@ impl BookSidePricing {
         mut done: impl FnMut(&BookPricingLevel) -> bool,
     ) {
         while self.levels.last().is_none_or(|level| !done(level))
-            && let Some(level) = book.level(side, self.next_level_index)
+            && let Some(level) = book.next_level(side, &mut self.cursor)
         {
             let prior = self.levels.last().copied().unwrap_or_default();
             self.levels.push(BookPricingLevel {
@@ -268,7 +312,6 @@ impl BookSidePricing {
                 cumulative_notional: prior.cumulative_notional
                     + level_notional(&level, side, level.quantity),
             });
-            self.next_level_index += 1;
         }
     }
 }
@@ -302,7 +345,7 @@ impl BookPricingLevel {
 
 /// What the first `quantity` of `level` costs on `side`: along its curve
 /// range for a level drawn from an AMM pool, at its price for any other.
-fn level_notional(level: &KeptLevel, side: Side, quantity: f64) -> f64 {
+fn level_notional(level: &PricedLevel, side: Side, quantity: f64) -> f64 {
     match level.curve {
         Some(curve) => curve.notional_for_quantity(side, level.price, level.quantity, quantity),
         None => quantity * level.price,
@@ -310,8 +353,9 @@ fn level_notional(level: &KeptLevel, side: Side, quantity: f64) -> f64 {
 }
 
 fn resting_quantity(book: &impl PricedBook, side: Side, levels: usize) -> Option<f64> {
+    let mut cursor = 0;
     let quantity = (0..levels)
-        .map(|index| book.level(side, index).map(|level| level.quantity))
+        .map(|_| Some(book.next_level(side, &mut cursor)?.quantity))
         .sum::<Option<f64>>()?;
     (quantity > 0.0).then_some(quantity)
 }
@@ -323,8 +367,9 @@ fn resting_quantity_and_average_price(
     max_size: Option<f64>,
 ) -> Option<(f64, f64)> {
     let (mut quantity, mut notional) = (0.0, 0.0);
-    for index in 0..levels {
-        let level = book.level(side, index)?;
+    let mut cursor = 0;
+    for _ in 0..levels {
+        let level = book.next_level(side, &mut cursor)?;
         quantity += level.quantity;
         notional += level_notional(&level, side, level.quantity);
     }
@@ -347,7 +392,8 @@ fn capped_price_for_size(
 
     let mut filled_qty = 0.0;
     let mut filled_notional = 0.0;
-    for level in (0..).map_while(|index| book.level(side, index)) {
+    let mut cursor = 0;
+    while let Some(level) = book.next_level(side, &mut cursor) {
         if is_beyond_depth(side, level.price, fallback_price) {
             break;
         }
@@ -374,7 +420,7 @@ fn depth_limit_price(
     max_depth_bps: Option<f64>,
 ) -> Option<f64> {
     let depth_multiplier = max_depth_bps? / 10_000.0;
-    let best_price = book.level(side, 0)?.price;
+    let best_price = book.best_level(side)?.price;
     Some(match side {
         Side::Buy => best_price * (1.0 - depth_multiplier),
         Side::Sell => best_price * (1.0 + depth_multiplier),
@@ -391,7 +437,7 @@ fn is_beyond_depth(side: Side, price: f64, fallback_price: f64) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use monte_feed::{BookCurves, FeedBookLevel, LevelCurve};
+    use monte_feed::{BookCurves, LevelCurve};
 
     /// An ask from 100 to 101 before a 0.3% fee holding what L = 1,000
     /// trades over it, then a flat ask behind it.

@@ -11,7 +11,7 @@ use monte_core::{InstrumentId, Side, SignalId};
 use monte_feed::{Feed, FeedBookUpdate, FeedMultiLevelBookUpdate};
 
 use crate::book_pricing::{BookPricingCache, PricedBook};
-use crate::own_orders::{WHOLE_SIDE, raw_depth};
+use crate::own_orders::raw_depth;
 use crate::{
     BookReach, BuildError, MutableSignalState, Signal, SignalContext, SignalUpdate, SignalValue,
     optional_bool_param, required_id, required_string_param,
@@ -30,16 +30,6 @@ pub(super) trait BookSidePricer {
 
     /// See [`Signal::book_reach`].
     fn reach(&self) -> BookReach;
-
-    /// Which sides of the book [`Self::price`] reads for `metric`, as
-    /// `[bid, ask]`. Defaults to the side(s) named by `metric`.
-    fn reads_sides(&self, metric: BookPriceMetric) -> [bool; 2] {
-        match metric {
-            BookPriceMetric::Bid => [true, false],
-            BookPriceMetric::Ask => [false, true],
-            BookPriceMetric::Mean => [true, true],
-        }
-    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -82,15 +72,14 @@ impl<P: BookSidePricer> BookPriceSignal<P> {
 
     fn update_from_book(&mut self, ctx: &SignalContext, feed: &Feed) -> SignalUpdate {
         if self.exclude_own_orders {
-            return self.update_from_adjusted_book(ctx);
+            return self.update_from_adjusted_book(ctx, feed);
         }
         let next = ctx.price_book(feed, |cache, book| self.price(cache, book));
         self.set_number_and_validity(next)
     }
 
-    fn update_from_adjusted_book(&mut self, ctx: &SignalContext) -> SignalUpdate {
-        let instrument = &self.book_update_subscriptions[0];
-        let next = ctx.price_adjusted_book(instrument, |cache, book| self.price(cache, book));
+    fn update_from_adjusted_book(&mut self, ctx: &SignalContext, feed: &Feed) -> SignalUpdate {
+        let next = ctx.price_adjusted_book(feed, |cache, book| self.price(cache, book));
         self.set_number_and_validity(next)
     }
 
@@ -128,14 +117,6 @@ impl<P: BookSidePricer> Signal for BookPriceSignal<P> {
         }
     }
 
-    fn adjusted_depth(&self) -> [usize; 2] {
-        let [bid, ask] = self.pricer.reads_sides(self.metric);
-        [
-            if bid { WHOLE_SIDE } else { 0 },
-            if ask { WHOLE_SIDE } else { 0 },
-        ]
-    }
-
     fn book_reach(&self) -> BookReach {
         let reach = self.pricer.reach();
         if self.exclude_own_orders {
@@ -161,12 +142,16 @@ impl<P: BookSidePricer> Signal for BookPriceSignal<P> {
         self.update_from_book(ctx, event.feed)
     }
 
-    fn on_own_resting_orders_update(
+    fn on_own_resting_orders_update_with_feed(
         &mut self,
         ctx: &SignalContext,
         _instrument: &InstrumentId,
+        feed: Option<&Feed>,
     ) -> SignalUpdate {
-        self.update_from_adjusted_book(ctx)
+        // No feed yet: nothing to price, and the first book will.
+        feed.map_or_else(SignalUpdate::none, |feed| {
+            self.update_from_adjusted_book(ctx, feed)
+        })
     }
 
     fn value(&self) -> SignalValue {
@@ -214,7 +199,6 @@ pub(super) fn book_price_metric(config: &SignalConfig) -> Result<BookPriceMetric
 
 #[cfg(test)]
 mod tests {
-    use crate::own_orders::WHOLE_SIDE;
     use crate::test_support::{assert_notification, signal_config};
     use crate::{OwnRestingOrders, SignalGraph, SignalId, SignalRegistry, SignalValue};
     use monte_core::{InstrumentId, Side};
@@ -277,12 +261,7 @@ mod tests {
 
     /// Applies a book whose level at each price covers a curve range that
     /// ends there, if `curves`.
-    fn apply(
-        graph: &mut SignalGraph,
-        bids: &Levels,
-        asks: &Levels,
-        curves: bool,
-    ) -> Vec<crate::SignalNotification> {
+    fn apply(graph: &mut SignalGraph, bids: &Levels, asks: &Levels, curves: bool) -> Feed {
         let levels = |levels: &Levels| -> Vec<_> {
             levels
                 .iter()
@@ -306,7 +285,8 @@ mod tests {
             Feed::from_levels(INSTRUMENT, levels(bids), levels(asks)).with_curves(curves.as_ref());
         graph.apply_feed_subscriptions(&mut feed);
         let update = BookUpdate::new(1, Side::Buy, 0.0, 0.0, 0.0);
-        graph.on_book_update(&FeedBookUpdate::new(&feed, update))
+        graph.on_book_update(&FeedBookUpdate::new(&feed, update));
+        feed
     }
 
     fn value(graph: &SignalGraph, id: &str) -> Option<f64> {
@@ -358,10 +338,11 @@ mod tests {
             let mut expected = graph(&prices);
             apply(&mut expected, other_bids, other_asks, curves);
             let mut book_first = graph(&prices);
-            apply(&mut book_first, bids, asks, curves);
-            book_first.set_own_resting_orders(&InstrumentId::from(INSTRUMENT), own.clone());
+            let feed = apply(&mut book_first, bids, asks, curves);
+            let instrument = InstrumentId::from(INSTRUMENT);
+            book_first.set_own_resting_orders(&instrument, own.clone(), Some(&feed));
             let mut orders_first = graph(&prices);
-            orders_first.set_own_resting_orders(&InstrumentId::from(INSTRUMENT), own);
+            orders_first.set_own_resting_orders(&instrument, own, None);
             apply(&mut orders_first, bids, asks, curves);
 
             for (name, ..) in &prices {
@@ -393,11 +374,11 @@ mod tests {
 
             let ours = [(Side::Buy, 100.0, 5.0)];
             let quoted = [vec![(100.0, 5.0)], market.clone()].concat();
-            apply(&mut graph, &quoted, &asks, false);
+            let feed = apply(&mut graph, &quoted, &asks, false);
             assert_ne!(value(&graph, &whole), before, "{name}");
             let instrument = InstrumentId::from(INSTRUMENT);
-            let notifications =
-                graph.set_own_resting_orders(&instrument, OwnRestingOrders::from_orders(ours));
+            let own = OwnRestingOrders::from_orders(ours);
+            let notifications = graph.set_own_resting_orders(&instrument, own, Some(&feed));
             assert_notification(&notifications, &excluding, true, false);
             assert_eq!(notifications.len(), 1, "{name}: {notifications:?}");
             assert_eq!(value(&graph, &excluding), before, "{name}");
@@ -408,9 +389,9 @@ mod tests {
     fn a_side_of_only_our_orders_is_empty() {
         let mut graph = graph(&depth_prices());
         let bids = vec![(99.0, 50.0)];
-        apply(&mut graph, &bids, &vec![(101.0, 50.0)], false);
+        let feed = apply(&mut graph, &bids, &vec![(101.0, 50.0)], false);
         let own = OwnRestingOrders::from_orders([(Side::Buy, 99.0, 50.0)]);
-        graph.set_own_resting_orders(&InstrumentId::from(INSTRUMENT), own);
+        graph.set_own_resting_orders(&InstrumentId::from(INSTRUMENT), own, Some(&feed));
         for name in ["size", "size_bid_capped", "notional"] {
             assert_eq!(value(&graph, &format!("{name}:excluding")), None, "{name}");
             assert!(value(&graph, &format!("{name}:whole")).is_none_or(f64::is_finite));
@@ -418,28 +399,50 @@ mod tests {
         assert!(value(&graph, "notional_ask_capped:excluding").is_some());
     }
 
+    /// However many levels hold only our orders, the walk goes on to the
+    /// liquidity behind them.
     #[test]
-    fn single_sided_depth_prices_keep_only_the_side_they_read() {
-        let mut prices = depth_prices();
-        prices.push((
-            "resting_bid",
-            "PriceForRestingQuantity",
-            json!({"levels": 2, "max_depth_bps": 500.0, "metric": "bid"}),
-        ));
-        let graph = graph(&prices);
-        let depth = |id: &str| {
-            let id = SignalId::from(id);
-            graph
-                .signals()
-                .find(|signal| signal.id() == &id)
-                .unwrap()
-                .adjusted_depth()
-        };
-        assert_eq!(depth("size_bid_capped:excluding"), [WHOLE_SIDE, 0]);
-        assert_eq!(depth("notional_ask_capped:excluding"), [0, WHOLE_SIDE]);
-        assert_eq!(depth("size:excluding"), [WHOLE_SIDE, WHOLE_SIDE]);
-        assert_eq!(depth("notional:excluding"), [WHOLE_SIDE, WHOLE_SIDE]);
-        assert_eq!(depth("resting:excluding"), [WHOLE_SIDE, WHOLE_SIDE]);
-        assert_eq!(depth("resting_bid:excluding"), [WHOLE_SIDE, WHOLE_SIDE]);
+    fn a_wide_ladder_of_our_orders_does_not_hide_the_book_behind_it() {
+        let strict = json!({"target_qty": 100.0, "metric": "bid"});
+        let mut loose = strict.clone();
+        loose["invalid_if_out_of_size"] = json!(false);
+        let prices = [
+            ("strict", "PriceForSize", strict),
+            ("loose", "PriceForSize", loose),
+        ];
+        let asks = vec![(1001.0, 1000.0)];
+        for ours in [15, 16, 40] {
+            // Our levels alternate with others', above one large bid.
+            let mut whole = Levels::new();
+            for level in 0..ours {
+                let price = 1000.0 - 2.0 * f64::from(level);
+                whole.extend([(price, 1.0), (price - 1.0, 1.0)]);
+            }
+            whole.push((900.0, 1000.0));
+            let is_ours = |price: f64| price > 900.0 && price % 2.0 == 1.0;
+            let mut others = whole.clone();
+            others.retain(|(price, _)| !is_ours(*price));
+            let own = whole.iter().filter(|(price, _)| is_ours(*price));
+            let own = own.map(|(price, quantity)| (Side::Buy, *price, *quantity));
+            let own = OwnRestingOrders::from_orders(own);
+
+            let mut expected = graph(&prices);
+            apply(&mut expected, &others, &asks, false);
+            let mut graph = graph(&prices);
+            let feed = apply(&mut graph, &whole, &asks, false);
+            graph.set_own_resting_orders(&InstrumentId::from(INSTRUMENT), own, Some(&feed));
+            for name in ["strict", "loose"] {
+                let expected = value(&expected, &format!("{name}:whole"));
+                assert!(expected.is_some());
+                let excluding = value(&graph, &format!("{name}:excluding"));
+                assert_eq!(excluding, expected, "{name}, {ours} levels of ours");
+            }
+        }
+    }
+
+    /// The graph copies no levels for a depth price: it walks the feed.
+    #[test]
+    fn depth_prices_keep_no_copy_of_the_book() {
+        assert!(graph(&depth_prices()).context.adjusted_books.is_empty());
     }
 }
