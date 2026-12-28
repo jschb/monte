@@ -33,7 +33,7 @@ pub struct ActorSlot {
     /// A Quoter's per-side valuations; see `ActorContext::bid_fair_value`.
     pub bid_valuation: Option<SignalId>,
     pub ask_valuation: Option<SignalId>,
-    /// Sets the edge; see `ActorContext::edge_signal`.
+    /// Set when `baseline_edge_bps` is a Signal; see `ActorContext::edge_signal`.
     pub edge_signal: Option<SignalId>,
     pub order_reference_price: Option<SignalId>,
     pub instrument: InstrumentId,
@@ -1473,22 +1473,15 @@ fn build_actor_slot(
     if !signal_ids.contains(&valuation) {
         return Err(StrategyBuildError::UnknownValuationSignal { owner, valuation });
     }
-    if let Some(signal) = fields.edge_signal
+    if let Some(signal) = fields.baseline_edge_bps.signal()
         && !signal_ids.contains(signal)
     {
         return Err(StrategyBuildError::InvalidField {
             owner,
-            field: "edge_signal",
+            field: "baseline_edge_bps",
             message: format!("unknown signal {signal}"),
         });
     }
-    fields
-        .validate_edge_limit()
-        .map_err(|message| StrategyBuildError::InvalidField {
-            owner: owner.clone(),
-            field: "max_edge_bps",
-            message: message.to_owned(),
-        })?;
     let (bid_valuation, ask_valuation) = side_valuations(config, signal_ids)?;
     let instrument = fields.instrument.clone();
     let global_projector_ref = optional_actor_global_projector_ref(&fields, global_projectors)?;
@@ -1549,7 +1542,7 @@ fn build_actor_slot(
         .with_actor_type(config.type_name())
         .with_order_rules(order_rules)
         .with_order_quantity(order_quantity);
-    slot.edge_signal = fields.edge_signal.cloned();
+    slot.edge_signal = fields.baseline_edge_bps.signal().cloned();
     slot.can_cancel_pending_submit = options
         .cancel_identifier_for(&slot.instrument)
         .can_cancel_pending_submit();
@@ -1588,11 +1581,14 @@ fn actor_params(
                 "iterations_max_with_inflights",
             ],
         )?,
-        finite(fields.baseline_edge_bps, &owner, "baseline_edge_bps")?,
+        fields
+            .baseline_edge_bps
+            .fixed()
+            .map(|bps| finite(bps, &owner, "baseline_edge_bps"))
+            .transpose()?,
         finite(fields.prop_skew_entry, &owner, "prop_skew_entry")?,
         finite(fields.prop_skew_exit, &owner, "prop_skew_exit")?,
     );
-    params.max_edge_bps = fields.max_edge_bps;
     if fields.global_position_projector.is_some() {
         params = params.with_global_skew(
             iteration_limits(

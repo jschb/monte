@@ -359,7 +359,7 @@ Consumers:
 
 - **Strategy**:
   `StrategyRuntime::collect_actor_intents_from_end_of_packet_updates`. Actors
-  whose `edge_signal` changed in this phase receive `on_signal_update`, so
+  whose edge Signal changed in this phase receive `on_signal_update`, so
   they reprice at the new edge. Other Actors whose valuation changed receive
   `on_end_of_packet_signal_changed`, which the Quoter and Aggressor ignore.
   Returned intents go through the same

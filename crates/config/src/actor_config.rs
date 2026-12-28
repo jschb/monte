@@ -53,6 +53,47 @@ pub enum PriceChangeMode {
     Modify,
 }
 
+/// The edge per side in basis points, before position skew: a number, or the
+/// ID of a Signal that gives it.
+#[derive(Clone, Debug, PartialEq)]
+pub enum EdgeConfig {
+    Fixed(f64),
+    Signal(SignalId),
+}
+
+impl EdgeConfig {
+    pub fn fixed(&self) -> Option<f64> {
+        match self {
+            Self::Fixed(bps) => Some(*bps),
+            Self::Signal(_) => None,
+        }
+    }
+
+    pub fn signal(&self) -> Option<&SignalId> {
+        match self {
+            Self::Fixed(_) => None,
+            Self::Signal(signal) => Some(signal),
+        }
+    }
+}
+
+/// Not `#[serde(untagged)]`, which cannot read `1e-05`; see [`ActorConfig`].
+impl<'de> Deserialize<'de> for EdgeConfig {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        match Value::deserialize(deserializer)? {
+            Value::String(signal) => Ok(Self::Signal(signal.into())),
+            Value::Number(number) => (number.as_f64().map(Self::Fixed))
+                .ok_or_else(|| de::Error::custom("baseline_edge_bps is out of range")),
+            _ => Err(de::Error::custom(
+                "baseline_edge_bps must be a number or a signal id",
+            )),
+        }
+    }
+}
+
 /// One set of position limits, local or global, in iterations of the
 /// Actor's quantity. Validation decides which fields the Actor's type takes.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -85,13 +126,9 @@ pub struct ActorFields<'a> {
     pub bid_valuation: Option<&'a SignalId>,
     /// Quoter only: prices the ask instead of `valuation`.
     pub ask_valuation: Option<&'a SignalId>,
-    /// Sets the edge, between `baseline_edge_bps` and `max_edge_bps`.
-    pub edge_signal: Option<&'a SignalId>,
-    /// Given exactly when `edge_signal` is.
-    pub max_edge_bps: Option<f64>,
     pub instrument: &'a InstrumentId,
     pub quantity: f64,
-    pub baseline_edge_bps: f64,
+    pub baseline_edge_bps: &'a EdgeConfig,
     pub prop_skew_entry: f64,
     pub prop_skew_exit: f64,
     pub iterations: IterationConfig,
@@ -103,21 +140,6 @@ pub struct ActorFields<'a> {
 }
 
 impl ActorFields<'_> {
-    /// Checked both at config load and when building from a typed config.
-    pub fn validate_edge_limit(&self) -> Result<(), &'static str> {
-        match (self.edge_signal, self.max_edge_bps) {
-            (None, Some(_)) => Err("requires edge_signal"),
-            (Some(_), None) => Err("required when edge_signal is set"),
-            (_, Some(max)) if !max.is_finite() || max < 0.0 => {
-                Err("must be finite and non-negative")
-            }
-            (_, Some(max)) if max < self.baseline_edge_bps => {
-                Err("must be at least baseline_edge_bps")
-            }
-            _ => Ok(()),
-        }
-    }
-
     /// Whether any global position setting is given; they all need
     /// `global_position_projector`.
     pub fn any_global_field(&self) -> bool {
@@ -148,13 +170,9 @@ macro_rules! actor_config {
             pub bid_valuation: Option<SignalId>,
             #[serde(default)]
             pub ask_valuation: Option<SignalId>,
-            #[serde(default)]
-            pub edge_signal: Option<SignalId>,
-            #[serde(default)]
-            pub max_edge_bps: Option<f64>,
             pub instrument: InstrumentId,
             pub quantity: f64,
-            pub baseline_edge_bps: f64,
+            pub baseline_edge_bps: EdgeConfig,
             pub prop_skew_entry: f64,
             pub prop_skew_exit: f64,
             #[serde(default)]
@@ -192,11 +210,9 @@ macro_rules! actor_config {
                     valuation: &self.valuation,
                     bid_valuation: self.bid_valuation.as_ref(),
                     ask_valuation: self.ask_valuation.as_ref(),
-                    edge_signal: self.edge_signal.as_ref(),
-                    max_edge_bps: self.max_edge_bps,
                     instrument: &self.instrument,
                     quantity: self.quantity,
-                    baseline_edge_bps: self.baseline_edge_bps,
+                    baseline_edge_bps: &self.baseline_edge_bps,
                     prop_skew_entry: self.prop_skew_entry,
                     prop_skew_exit: self.prop_skew_exit,
                     iterations: IterationConfig {

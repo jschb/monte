@@ -14,8 +14,8 @@ Key rules:
   (IOC) orders when the book crosses far enough through fair value. Several
   Actors can share an instrument and its position.
 - **Edge is how far from fair value an Actor must trade** (below it to buy,
-  above it to sell), set by `baseline_edge_bps` or an `edge_signal` and rounded
-  outward to the price grid.
+  above it to sell), set by `baseline_edge_bps` and rounded outward to the
+  price grid.
 - **Position skews edge back toward flat:** the side that would grow the
   position widens, the side that would shrink it tightens.
 - **`iterations_max` is a hard side limit.** At that position the growing
@@ -43,7 +43,7 @@ A Strategy holds one or more Actors. Each Actor trades one instrument and
 decides what orders it wants from:
 
 - Fair value and its validity (its `valuation` Signal).
-- The optional `edge_signal` and its validity.
+- The edge and its validity, if `baseline_edge_bps` is a Signal.
 - Instrument position (`instrument_position`): the Strategy's position in the
   Actor's instrument, shared by every Actor on that instrument.
 - Global position (`global_position`), only with a
@@ -98,9 +98,7 @@ Both Actor types take these:
 | `valuation` | The fair-value Signal. |
 | `instrument` | The instrument traded. |
 | `quantity` | Order size in base units: a Quoter's resting size, an Aggressor's maximum IOC size. Must be positive, since limits count in multiples of it. |
-| `baseline_edge_bps` | Fixed edge per side, or the minimum when using `edge_signal`. |
-| `edge_signal` | Optional Signal giving the desired edge per side in basis points. |
-| `max_edge_bps` | Required only with `edge_signal`. Must be finite, non-negative and at least `baseline_edge_bps`. |
+| `baseline_edge_bps` | Edge per side, in basis points, before position skew: a non-negative number, or a [Signal](#edge-from-a-signal) for an edge that changes over time. |
 | `iterations_max` | Position, in iterations, at which the side that would grow it stops. |
 | `prop_skew_entry` | How much to widen the side that would increase the position (both sides when flat). |
 | `prop_skew_exit` | How much to tighten the side that would reduce the position. |
@@ -122,12 +120,6 @@ is `5` (`$0.0005`):
   so skew widens your bid (e.g. `$0.9992`, less eager to buy) and tightens your
   ask (e.g. `$1.0004`, more eager to sell back to flat).
 
-Both Actors start with `edge_bps = baseline_edge_bps`. With an `edge_signal`,
-they use `edge_bps = clamp(edge_signal, baseline_edge_bps, max_edge_bps)`.
-The bounds apply **before skew**, so a skewed side can exceed the maximum
-or fall below the minimum. While the Signal is invalid or non-finite, the
-Quoter pulls both sides and the Aggressor sends no orders.
-
 Both Actor types compute required edge per side using **iterations** (how many
 orders' worth of inventory you hold):
 
@@ -146,8 +138,8 @@ exit  = -(prop_skew_exit * p)             # the side that shrinks it
 skew_bid        entry        exit          entry
 skew_ask        exit         entry         entry
 
-bid_edge_bps = edge_bps * (1 + skew_bid + skew_global_bid)
-ask_edge_bps = edge_bps * (1 + skew_ask + skew_global_ask)
+bid_edge_bps = baseline_edge_bps * (1 + skew_bid + skew_global_bid)
+ask_edge_bps = baseline_edge_bps * (1 + skew_ask + skew_global_ask)
 ```
 
 - **The effect is a bias back toward flat.** The Strategy's
@@ -161,10 +153,27 @@ ask_edge_bps = edge_bps * (1 + skew_ask + skew_global_ask)
   [global position projector](global-position.md#global-skew); otherwise they
   are zero.
 - **Example:** with entry `0.2`, exit `0.1`, and widen `0.5`, a Quoter at
-  `iterations_widen` long asks for 1.7x the current edge to buy more and 0.9x to
+  `iterations_widen` long asks for 1.7x the baseline edge to buy more and 0.9x to
   sell.
 - **Rounding:** iterations within 1e-9 of a threshold count as reaching it, so
   a position of exactly `n × quantity` is `n` iterations.
+
+### Edge from a Signal
+
+`baseline_edge_bps` can be a Signal instead of a number, for example to
+quote wider when recent volatility rises. The Actor uses the Signal's current
+value wherever the formulas above use `baseline_edge_bps`.
+
+- **Set your own bounds.** Nothing limits the Signal's value, and an edge near
+  zero quotes at fair value. Bound it with an [Expression](../../signals/expression.md),
+  such as `Expression("clamp(s0, 1, 10)", [edge])` for 1 to 10 bps. The bounds
+  apply before skew, so a skewed side can still fall outside them.
+- **An unusable value stops trading.** While the Signal is invalid, not finite
+  or negative, the Quoter pulls both sides and the Aggressor sends no orders.
+  A negative edge would bid above fair value and offer below it.
+
+[An edge that follows volatility](../strategies/config.md#an-edge-that-follows-volatility)
+has a full example.
 
 ### From edge to price
 
@@ -239,10 +248,11 @@ not hold):
 
 ## When Actors Reevaluate
 
-- When their fair value or `edge_signal` changes in value or validity.
+- When their fair value, or the Signal that sets their edge, changes in value
+  or validity.
 - When the best bid or ask price on the instrument they trade changes,
   including when a side appears or disappears. A change in quantity alone
-  does not trigger reevaluation unless it changes a valuation or `edge_signal`.
+  does not trigger reevaluation unless it changes a valuation or edge Signal.
 - On any fill in the Strategy. The Strategy updates instrument positions and
   global position projectors, then wakes every Actor as for a fair-value
   update. The Actor that owns the order also gets its order-event callback.
@@ -262,7 +272,7 @@ still wakes the Actor, even when the number stays the same.
 Downstream Signals still receive every impulse. An impulse that leaves the
 values and validity of these Signals unchanged does not wake the Actor on its own.
 Packet cleanup resets impulses without waking Actors, so the same nonzero
-impulse in two consecutive packets can wake an Actor twice. An `edge_signal`
+impulse in two consecutive packets can wake an Actor twice. An edge Signal
 that changes only during cleanup, such as a `PreviousPacket`, therefore takes
 effect when something else next wakes the Actor.
 

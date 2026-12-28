@@ -2866,8 +2866,7 @@ fn edge_signal_alone_maintains_reprices_pulls_and_restores_quotes() {
     let monte_config::ActorConfig::Quoter(actor) = &mut config.actors[0] else {
         unreachable!()
     };
-    actor.edge_signal = Some(edge.clone());
-    actor.max_edge_bps = Some(10.0);
+    actor.baseline_edge_bps = monte_config::EdgeConfig::Signal(edge.clone());
     actor.post_only = false;
     let mut runtime =
         StrategyRuntime::from_config(&config, &RuntimeBuildOptions::new(0.01)).unwrap();
@@ -2941,8 +2940,7 @@ fn edge_signal_alone_maintains_reprices_pulls_and_restores_quotes() {
 fn edge_signal_engine(mode: &str, levels: usize, edge: &str) -> StrategyEngine {
     let json = r#"{
         "actors": [{"type":"Quoter","id":"Quoter:q","instrument":"KURU2.MONUSDC",
-            "valuation":"Midpoint:fair","quantity":10,"baseline_edge_bps":50,
-            "edge_signal":"EDGE","max_edge_bps":200,
+            "valuation":"Midpoint:fair","quantity":10,"baseline_edge_bps":"EDGE",
             "prop_skew_entry":0,"prop_skew_exit":0,"iterations_widen":1,
             "iterations_max":4,"prop_maintain":0.1,"post_only":true,"price_change_mode":"MODE",
             "num_levels":LEVELS,"level_spacing":0.1}],
@@ -3167,7 +3165,7 @@ fn quotes_return_when_the_edge_signal_recovers_before_its_cancels_roll_back() {
 #[test]
 fn an_edge_signal_change_at_end_of_packet_reprices_and_pulls_quotes() {
     // The `Accumulator` adds the reference midpoint at the end of each packet,
-    // so its second packet raises the edge from 101 bps to the 200 bps maximum.
+    // so its second packet raises the edge from 101 to 202 bps.
     let mut engine = edge_signal_engine("cancel_and_submit", 1, "Accumulator:edge");
     let mut packet = |ts, ask| {
         let cycle = engine.on_market_data_packet(reference_packet(ts, ask));
@@ -3181,7 +3179,7 @@ fn an_edge_signal_change_at_end_of_packet_reprices_and_pulls_quotes() {
             _ => None,
         })
         .collect();
-    assert_eq!(prices, [98.0, 102.0], "{requests:?}");
+    assert_eq!(prices, [97.9, 102.1], "{requests:?}");
     // Without a midpoint the sum is invalid, so both new quotes are canceled.
     let requests = packet(6, None);
     assert!(

@@ -198,24 +198,20 @@ class StrategyDefinitionTests(unittest.TestCase):
         )
         self.assertIn({"instrument": "OKX.MONUSDT"}, payload["feeds"])
 
-    def test_edge_signal_config_and_dependencies(self) -> None:
+    def test_baseline_edge_takes_a_number_or_a_signal(self) -> None:
         source = Midpoint("OKX.MONUSDT")
         edge = LinearCombination(weights=[0.1], signals=[source])
         for actor, params, fixed_id in _edge_actor_cases():
             with self.subTest(actor=actor.__name__):
                 fixed = actor(**params)
                 self.assertEqual(fixed.id, fixed_id)
-                self.assertNotIn("edge_signal", fixed.to_json())
-                self.assertNotIn("max_edge_bps", fixed.to_json())
+                self.assertEqual(fixed.to_json()["baseline_edge_bps"], 2)
 
-                dynamic = actor(**params, edge_signal=edge, max_edge_bps=10)
+                dynamic = actor(**(params | {"baseline_edge_bps": edge}))
                 self.assertNotEqual(dynamic.id, fixed.id)
-                self.assertEqual(dynamic.to_json()["edge_signal"], edge.id)
-                self.assertEqual(dynamic.to_json()["max_edge_bps"], 10)
-                by_id = actor(**params, edge_signal=edge.id, max_edge_bps=10)
+                self.assertEqual(dynamic.to_json()["baseline_edge_bps"], edge.id)
+                by_id = actor(**(params | {"baseline_edge_bps": edge.id}))
                 self.assertEqual(dynamic.to_json(), by_id.to_json())
-                capped = actor(**params, edge_signal=edge, max_edge_bps=2)
-                self.assertNotEqual(dynamic.id, capped.id)
 
                 strategy = Strategy(
                     actors=[dynamic],
@@ -228,20 +224,9 @@ class StrategyDefinitionTests(unittest.TestCase):
                 )
                 self.assertIn({"instrument": "OKX.MONUSDT"}, payload["feeds"])
 
-    def test_edge_signal_requires_valid_bounds(self) -> None:
-        for actor, params, _ in _edge_actor_cases():
-            with self.subTest(actor=actor.__name__):
-                with self.assertRaisesRegex(ValueError, "max_edge_bps requires edge_signal"):
-                    actor(**params, max_edge_bps=10)
-                with self.assertRaisesRegex(ValueError, "edge_signal requires max_edge_bps"):
-                    actor(**params, edge_signal="edge")
-                with self.assertRaisesRegex(TypeError, "edge_signal"):
-                    actor(**params, edge_signal=5, max_edge_bps=10)
-                with self.assertRaisesRegex(ValueError, "at least baseline_edge_bps"):
-                    actor(**params, edge_signal="edge", max_edge_bps=1)
-                for limit in (-1, float("inf"), float("-inf"), float("nan"), True):
-                    with self.assertRaisesRegex(ValueError, "finite and non-negative"):
-                        actor(**params, edge_signal="edge", max_edge_bps=limit)
+                for invalid in (None, True, [2]):
+                    with self.assertRaisesRegex(TypeError, "baseline_edge_bps"):
+                        actor(**(params | {"baseline_edge_bps": invalid}))
 
     def test_feed_settings_serialize_only_when_set(self) -> None:
         valuation = Midpoint("COINBASE.MONUSD")

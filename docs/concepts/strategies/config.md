@@ -445,20 +445,20 @@ Their other parameters are listed on the Actor pages:
 
 | Parameters | Where |
 | --- | --- |
-| Both types: `instrument`, `valuation`, `quantity`, `baseline_edge_bps`, `edge_signal`, `max_edge_bps`, `iterations_max`, `prop_skew_entry`, `prop_skew_exit` | [Shared Parameters](../actors/README.md#shared-parameters) |
+| Both types: `instrument`, `valuation`, `quantity`, `baseline_edge_bps`, `iterations_max`, `prop_skew_entry`, `prop_skew_exit` | [Shared Parameters](../actors/README.md#shared-parameters) |
 | Quoter only, such as `iterations_widen`, `prop_maintain`, `price_change_mode`, `post_only` and `num_levels` | [Quoter](../actors/quoter.md#parameters) |
 | Aggressor only: `iterations_max_with_inflights` | [Aggressor](../actors/aggressor.md#parameters) |
 | Either type, to react to a combined position | [Global Position](../actors/global-position.md#parameters) |
 
 #### An edge that follows volatility
 
-For either Actor, supply `edge_signal` and `max_edge_bps` together. In JSON,
-`edge_signal` is a Signal ID alongside `valuation` and `max_edge_bps` is a
-number. Omit both for a fixed edge.
+For either Actor, `baseline_edge_bps` is a number for a fixed edge or a
+[Signal](../actors/README.md#edge-from-a-signal) for one that changes. In JSON,
+the Signal is given by its ID, as for `valuation`.
 
 This Quoter samples squared one-second midpoint returns in basis points
 on a one-second clock. The square root of their 60-period [EMA](../../signals/ema.md)
-sets the edge on each side, bounded between 1 and 10 bps before skew.
+sets the edge on each side. `clamp` keeps it between 1 and 10 bps before skew.
 
 ```python
 from monte.signals import EMA, Constant, Expression, Midpoint, TimeClock, TimeLag
@@ -467,9 +467,9 @@ from monte.strategy import Quoter
 mid = Midpoint("COINBASE.MONUSD")
 change = Expression("10000 * (s0 / s1 - 1)", [mid, TimeLag(mid, 1)])
 mean_square = EMA(Expression("s0 * s0", [change]), TimeClock(1), Constant(60))
+edge = Expression("clamp(sqrt(s0), 1, 10)", [mean_square])
 quoter = Quoter(
-    valuation=mid, instrument="KURU1.MONUSDC", quantity=1000,
-    baseline_edge_bps=1, edge_signal=Expression("sqrt(s0)", [mean_square]), max_edge_bps=10,
+    valuation=mid, instrument="KURU1.MONUSDC", quantity=1000, baseline_edge_bps=edge,
     iterations_widen=5, iterations_max=10,
     prop_skew_entry=0.5, prop_skew_exit=0.5, prop_maintain=0.2,
 )

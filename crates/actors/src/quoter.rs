@@ -133,11 +133,11 @@ impl Actor for Quoter {
         if self.num_levels != 1
             || self.price_change_mode != QuoterPriceChangeMode::CancelAndSubmit
             || self.params.global_skew.is_some()
-            || self.params.max_edge_bps.is_some()
             || !(fair > 0.0 && fair.is_finite() && position.is_finite())
         {
             return None;
         }
+        let baseline = self.params.baseline_edge_bps?;
         let grid = self.level_spacing.unwrap_or(tick);
         if !(grid > 0.0 && grid.is_finite()) {
             return None;
@@ -156,7 +156,7 @@ impl Actor for Quoter {
                 return None;
             }
         }
-        let edges = skewed_edges(&self.params, self.params.baseline_edge_bps, position, None);
+        let edges = skewed_edges(&self.params, baseline, position, None);
         let sides = [
             (Side::Buy, bid, edges.buy_edge_bps),
             (Side::Sell, ask, edges.sell_edge_bps),
@@ -190,7 +190,7 @@ impl Actor for Quoter {
                     Side::Sell => round_up_to_tick(value * (1.0 + edge / 10_000.0), grid),
                 };
                 let current = edge_bps(side, price, value);
-                let (outward, inward) = self.maintain_band_bps(edge, self.params.baseline_edge_bps);
+                let (outward, inward) = self.maintain_band_bps(edge, baseline);
                 self.can_rest_at(desired)
                     && desired.is_finite()
                     && tradable(self.params.quantity, desired, &rules) > 0.0

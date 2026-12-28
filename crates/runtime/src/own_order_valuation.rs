@@ -30,7 +30,7 @@ pub fn warnings(strategy: &StrategyConfig) -> Vec<String> {
                 .filter_map(|signal| signal.id.as_ref().map(ToString::to_string))
                 .collect();
             (!signals.is_empty()).then(|| {
-                let (usage, target) = if actor.fields().edge_signal.is_some() {
+                let (usage, target) = if actor.fields().baseline_edge_bps.signal().is_some() {
                     ("uses", "valuation or edge")
                 } else {
                     ("is valued with", "valuation")
@@ -57,7 +57,7 @@ fn valuation_signals<'a>(
         Some(fields.valuation),
         fields.bid_valuation,
         fields.ask_valuation,
-        fields.edge_signal,
+        fields.baseline_edge_bps.signal(),
     ]
     .into_iter()
     .flatten()
@@ -97,6 +97,7 @@ fn counts_own_orders(signal: &SignalConfig, quoted: &BTreeSet<&InstrumentId>) ->
 #[cfg(test)]
 mod tests {
     use super::*;
+    use monte_config::EdgeConfig;
 
     /// A Quoter on KURU2.MONUSDC valued with `valuation`.
     fn strategy(valuation: &str, signals: &str) -> StrategyConfig {
@@ -127,8 +128,7 @@ mod tests {
         let ActorConfig::Quoter(actor) = &mut config.actors[0] else {
             unreachable!()
         };
-        actor.edge_signal = Some("Midpoint:own".into());
-        actor.max_edge_bps = Some(10.0);
+        actor.baseline_edge_bps = EdgeConfig::Signal("Midpoint:own".into());
         let messages = warnings(&config);
         assert_eq!(messages.len(), 1);
         assert!(messages[0].contains("Midpoint:own"));

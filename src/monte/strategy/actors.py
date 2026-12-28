@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from math import isfinite
 from typing import Any, Mapping, NamedTuple, Sequence
 
 from monte.market_data.venue_names import canonical_instrument_id
@@ -81,6 +80,10 @@ class Actor:
     `prop_skew_entry_widen`, default 0) and at `iterations_max` for an Aggressor.
     A Quoter with `iterations_widen == iterations_max` behaves like the old
     `max_position = iterations_max * quantity`.
+
+    `baseline_edge_bps` is a number, or a Signal (or its id) for an edge that
+    changes over time. Nothing bounds a Signal's edge, so clamp it with an
+    `Expression`.
     """
 
     type: str
@@ -88,11 +91,9 @@ class Actor:
     instrument: str
     quantity: int | float
     iterations_max: int | float
-    baseline_edge_bps: int | float
+    baseline_edge_bps: int | float | Signal | str
     prop_skew_entry: int | float
     prop_skew_exit: int | float
-    edge_signal: Signal | str | None = field(default=None, init=False)
-    max_edge_bps: int | float | None = field(default=None, init=False)
     global_iterations_max: int | float | None = field(default=None, init=False)
     prop_skew_global_entry: int | float | None = field(default=None, init=False)
     prop_skew_global_exit: int | float | None = field(default=None, init=False)
@@ -113,7 +114,7 @@ class Actor:
 
     def signal_closure(self) -> list[Signal]:
         signals = []
-        for signal in (self.valuation, self.edge_signal):
+        for signal in (self.valuation, self.baseline_edge_bps):
             if isinstance(signal, Signal):
                 signals.extend(signal.closure())
         return signals
@@ -129,13 +130,10 @@ class Actor:
             "instrument": self.instrument,
             "quantity": self.quantity,
             "iterations_max": self.iterations_max,
-            "baseline_edge_bps": self.baseline_edge_bps,
+            "baseline_edge_bps": _json_value(self.baseline_edge_bps),
             "prop_skew_entry": self.prop_skew_entry,
             "prop_skew_exit": self.prop_skew_exit,
         }
-        if self.edge_signal is not None:
-            payload["edge_signal"] = _json_value(self.edge_signal)
-            payload["max_edge_bps"] = self.max_edge_bps
         if self.global_position_projector is not None:
             payload.update(
                 {
@@ -160,33 +158,17 @@ class Actor:
         instrument: str,
         quantity: int | float,
         iterations_max: int | float,
-        baseline_edge_bps: int | float,
+        baseline_edge_bps: int | float | Signal | str,
         prop_skew_entry: int | float,
         prop_skew_exit: int | float,
-        edge_signal: Signal | str | None,
-        max_edge_bps: int | float | None,
         global_params: _GlobalParams,
     ) -> None:
         if not quantity > 0:
             raise ValueError("quantity must be positive")
-        if edge_signal is None and max_edge_bps is not None:
-            raise ValueError("max_edge_bps requires edge_signal")
-        if edge_signal is not None:
-            if not isinstance(edge_signal, Signal | str):
-                raise TypeError("edge_signal must be a Signal or Signal id")
-            if max_edge_bps is None:
-                raise ValueError("edge_signal requires max_edge_bps")
-            if (
-                isinstance(max_edge_bps, bool)
-                or not isinstance(max_edge_bps, int | float)
-                or not isfinite(max_edge_bps)
-                or max_edge_bps < 0
-            ):
-                raise ValueError("max_edge_bps must be finite and non-negative")
-            if not max_edge_bps >= baseline_edge_bps:
-                raise ValueError("max_edge_bps must be at least baseline_edge_bps")
-        object.__setattr__(self, "edge_signal", edge_signal)
-        object.__setattr__(self, "max_edge_bps", max_edge_bps)
+        if isinstance(baseline_edge_bps, bool) or not isinstance(
+            baseline_edge_bps, Signal | str | int | float
+        ):
+            raise TypeError("baseline_edge_bps must be a number, a Signal or a Signal id")
         object.__setattr__(self, "type", type)
         object.__setattr__(self, "valuation", valuation)
         object.__setattr__(self, "instrument", canonical_instrument_id(instrument))
@@ -300,7 +282,7 @@ class Quoter(Actor):
         quantity: int | float,
         iterations_widen: int | float,
         iterations_max: int | float,
-        baseline_edge_bps: int | float,
+        baseline_edge_bps: int | float | Signal | str,
         prop_skew_entry: int | float,
         prop_skew_exit: int | float,
         prop_maintain: int | float,
@@ -319,8 +301,6 @@ class Quoter(Actor):
         level_spacing: int | float | None = None,
         bid_valuation: Signal | str | None = None,
         ask_valuation: Signal | str | None = None,
-        edge_signal: Signal | str | None = None,
-        max_edge_bps: int | float | None = None,
     ) -> None:
         if isinstance(num_levels, bool) or not isinstance(num_levels, int) or num_levels < 1:
             raise ValueError("num_levels must be a positive integer")
@@ -361,8 +341,6 @@ class Quoter(Actor):
             baseline_edge_bps=baseline_edge_bps,
             prop_skew_entry=prop_skew_entry,
             prop_skew_exit=prop_skew_exit,
-            edge_signal=edge_signal,
-            max_edge_bps=max_edge_bps,
             global_params=global_params,
         )
         object.__setattr__(self, "iterations_widen", iterations_widen)
@@ -437,7 +415,7 @@ class Aggressor(Actor):
         instrument: str,
         quantity: int | float,
         iterations_max: int | float,
-        baseline_edge_bps: int | float,
+        baseline_edge_bps: int | float | Signal | str,
         prop_skew_entry: int | float,
         prop_skew_exit: int | float,
         global_iterations_max: int | float | None = None,
@@ -447,8 +425,6 @@ class Aggressor(Actor):
         global_position_projector_output_index: int | None = None,
         iterations_max_with_inflights: int | float | None = None,
         global_iterations_max_with_inflights: int | float | None = None,
-        edge_signal: Signal | str | None = None,
-        max_edge_bps: int | float | None = None,
     ) -> None:
         _check_iterations("", None, iterations_max, None)
         _check_with_inflights("", iterations_max, iterations_max_with_inflights)
@@ -475,8 +451,6 @@ class Aggressor(Actor):
             baseline_edge_bps=baseline_edge_bps,
             prop_skew_entry=prop_skew_entry,
             prop_skew_exit=prop_skew_exit,
-            edge_signal=edge_signal,
-            max_edge_bps=max_edge_bps,
             global_params=global_params,
         )
         object.__setattr__(self, "iterations_max_with_inflights", iterations_max_with_inflights)

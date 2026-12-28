@@ -1017,7 +1017,7 @@ class StrategySimulationTests(unittest.TestCase):
                 self.assertGreater(len(fixed.splitlines()), 1)
                 signal = Constant(edge)
                 strategy["signals"].append(signal.to_json())
-                actor.update(baseline_edge_bps=0, edge_signal=signal.id, max_edge_bps=5)
+                actor["baseline_edge_bps"] = signal.id
                 self.assertEqual(fills("signal.csv", root, config, path, strategy), fixed)
 
     def test_kuru2_coinbase_quoter_simulation_matches_fixtures(self) -> None:

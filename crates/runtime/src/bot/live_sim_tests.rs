@@ -163,8 +163,7 @@ fn live_sim_quotes_at_the_constant_edge_signal() {
         .push(serde_json::json!({
             "id": "Constant:edge", "type": "Constant", "value": 5.0
         }));
-    strategy["actors"][0]["edge_signal"] = serde_json::json!("Constant:edge");
-    strategy["actors"][0]["max_edge_bps"] = serde_json::json!(10.0);
+    strategy["actors"][0]["baseline_edge_bps"] = serde_json::json!("Constant:edge");
     let mut runtime = build_sim_runtime(
         &config.to_string(),
         Some(r#"{ "default_alo_submit_latency_ms": 10, "default_non_alo_submit_latency_ms": 10, "default_cancel_latency_ms": 10 }"#),
