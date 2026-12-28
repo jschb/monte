@@ -4786,6 +4786,76 @@ fn clmm_iocs_walk_the_curve_to_an_inside_tick_limit_and_pay_directional_fees_onc
     }
 }
 
+/// `fill_on_book_cross` applies to plain level books. CLMM pools have no trade
+/// fills, so their resting range orders still fill when the curve crosses them.
+#[test]
+fn clmm_resting_orders_fill_with_book_cross_fills_off() {
+    let instrument = "UNIV4.143.MONUSDC_500";
+    for fill_on_book_cross in [true, false] {
+        let mut simulator = OrderBookExchangeSimulator::new(
+            instrument,
+            OrderBookExchangeSimulatorConfig::new(0, 0).with_fill_on_book_cross(fill_on_book_cross),
+        );
+        let bid_price = 99.0;
+        simulator.on_book_snapshot(&BookSnapshot {
+            instrument: InstrumentId::from(instrument),
+            timestamp: 1,
+            bids: vec![monte_core::BookLevel::new(bid_price, 50.0).into()],
+            asks: vec![monte_core::BookLevel::new(100.0, 50.0).into()],
+            curves: None,
+        });
+        let id = InternalOrderId::from("clmm-resting");
+        simulator
+            .submit(SubmitOrderRequest {
+                timestamp: 2,
+                internal_order_id: id.clone(),
+                actor_id: ActorId::from("Quoter:q1"),
+                instrument: InstrumentId::from(instrument),
+                side: Side::Buy,
+                order_type: OrderType::Limit,
+                time_in_force: TimeInForce::Gtc,
+                price: bid_price,
+                quantity: 5.0,
+                post_only: true,
+                reference_price: None,
+            })
+            .unwrap();
+        simulator.advance_to(2);
+        let _ = simulator.poll_order_events();
+
+        simulator.on_trade_update(
+            &InstrumentId::from(instrument),
+            &TradeUpdate::new(3, Side::Sell, bid_price, 5.0),
+        );
+        assert!(
+            simulator.poll_order_events().is_empty(),
+            "CLMM fills come from the curve, not the trade print"
+        );
+        simulator.on_book_snapshot(&BookSnapshot {
+            instrument: InstrumentId::from(instrument),
+            timestamp: 4,
+            bids: vec![monte_core::BookLevel::new(98.0, 50.0).into()],
+            asks: vec![monte_core::BookLevel::new(bid_price, 5.0).into()],
+            curves: None,
+        });
+        let events = simulator.poll_order_events();
+        assert!(
+            matches!(
+                events.as_slice(),
+                [OrderEvent::Filled {
+                    internal_order_id,
+                    price,
+                    quantity,
+                    ..
+                }] if *internal_order_id == id
+                    && (*price - bid_price).abs() < 1e-9
+                    && (*quantity - 5.0).abs() < 1e-9
+            ),
+            "fill_on_book_cross={fill_on_book_cross}: {events:?}"
+        );
+    }
+}
+
 #[test]
 fn clmm_ioc_separates_fee_and_resting_limit_fills_without_queue_ahead() {
     let instrument = "UNIV4.143.MONUSDC_500";

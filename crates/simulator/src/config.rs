@@ -150,9 +150,10 @@ pub struct OrderBookExchangeSimulatorConfig {
     /// What a level venue is assumed to hold ahead of a simulated resting
     /// order. A model that does not support the instrument is rejected.
     pub level_queue_model: LevelQueueModel,
-    /// On a level venue, whether a book message showing the other side at or
-    /// through a resting order of ours fills it, with no trade printed. True
-    /// by default. False leaves the order waiting for a trade.
+    /// On a plain level venue, whether a book message showing the other side at
+    /// or through a resting order of ours fills it, with no trade printed. True
+    /// by default. False leaves the order waiting for a trade. CLMM pool orders
+    /// always fill from the pool's curve when a swap crosses them.
     pub fill_on_book_cross: bool,
     /// The fees each fill pays.
     pub fees: FeeBps,

@@ -233,8 +233,10 @@ trades_only = replace(default, fill_on_book_cross=False)
 
 Run both when the share is large. With the fills off, a result is optimistic
 where some of those orders would have traded: our order stays at a price the
-market has left, and only a trade can fill it. For how far apart the two can
-be, see [Bullet](level-venue-measurements.md#bullet).
+market has left, and only a trade can fill it. The switch applies to plain
+level books; on CLMM pools, resting range orders still fill from the pool's
+curve when a swap crosses them. For how far apart the two can be, see
+[Bullet](level-venue-measurements.md#bullet).
 
 ## Crossing and post-only
 
