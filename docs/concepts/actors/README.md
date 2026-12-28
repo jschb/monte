@@ -272,9 +272,13 @@ still wakes the Actor, even when the number stays the same.
 Downstream Signals still receive every impulse. An impulse that leaves the
 values and validity of these Signals unchanged does not wake the Actor on its own.
 Packet cleanup resets impulses without waking Actors, so the same nonzero
-impulse in two consecutive packets can wake an Actor twice. An edge Signal
-that changes only during cleanup, such as a `PreviousPacket`, therefore takes
-effect when something else next wakes the Actor.
+impulse in two consecutive packets can wake an Actor twice.
+
+An edge Signal can also change during cleanup, as a `PreviousPacket` does. No
+Actor acts during cleanup, so the Strategy reevaluates the Actors on that
+instrument at its next decision, usually the next packet or clock tick. An edge
+built directly on an impulse therefore reprices twice: when the impulse arrives
+and again after it resets.
 
 A fill can change skew without fair value moving. A Quoter may then
 reprice, cancel a side that is no longer allowed, or refill a filled side.

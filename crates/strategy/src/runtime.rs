@@ -495,6 +495,21 @@ impl StrategyRuntime {
         wake
     }
 
+    /// Recheck instruments with an Actor using this edge on the next decision,
+    /// as `wake_order_reference` does. Any edge change can move a quote.
+    pub fn wake_edge(&mut self, id: &SignalId) -> bool {
+        let mut wake = false;
+        for slot in &self.actors {
+            if slot.edge_signal.as_ref() == Some(id) {
+                wake = true;
+                if !self.reference_wakeups.contains(&slot.instrument) {
+                    self.reference_wakeups.push(slot.instrument.clone());
+                }
+            }
+        }
+        wake
+    }
+
     pub fn actors(&self) -> &[ActorSlot] {
         &self.actors
     }

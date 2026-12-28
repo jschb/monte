@@ -24,6 +24,15 @@ pub enum ActorOrderStatus {
     Expired,
 }
 
+/// The edge an Actor can price from, in basis points: `None` while the Signal
+/// is invalid, not finite or negative.
+pub fn usable_edge_bps(snapshot: &SignalSnapshot) -> Option<f64> {
+    snapshot
+        .value
+        .as_f64()
+        .filter(|value| snapshot.is_valid && value.is_finite() && *value >= 0.0)
+}
+
 /// The order an actor treats as its resting order on `side`: a live or
 /// pending-submit order first, then one pending cancel, then any other.
 pub fn preferred_resting_order(
@@ -171,11 +180,7 @@ impl ActorContext<'_> {
     /// negative, or if the Actor has none. A negative edge would bid above
     /// fair value and offer below it.
     pub fn edge_signal_number(&self) -> Option<f64> {
-        self.edge_signal
-            .as_ref()
-            .filter(|snapshot| snapshot.is_valid)
-            .and_then(|snapshot| snapshot.value.as_f64())
-            .filter(|value| value.is_finite() && *value >= 0.0)
+        self.edge_signal.as_ref().and_then(usable_edge_bps)
     }
 
     /// The value one side is priced against: its own valuation where the

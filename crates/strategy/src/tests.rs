@@ -2948,7 +2948,11 @@ fn edge_signal_engine(mode: &str, levels: usize, edge: &str) -> StrategyEngine {
             {"type":"Midpoint","id":"Midpoint:fair","instrument":"COINBASE.MONUSD"},
             {"type":"Midpoint","id":"Midpoint:edge","instrument":"OKX.MONUSDT"},
             {"type":"Accumulator","id":"Accumulator:edge","input_signal":"Midpoint:edge",
-                "snap_signal":"Midpoint:edge","invalid_as_zero":false}
+                "snap_signal":"Midpoint:edge","invalid_as_zero":false},
+            {"type":"PreviousPacket","id":"PreviousPacket:edge","input_signal":"Midpoint:edge"},
+            {"type":"TimeClock","id":"TimeClock:1","interval_seconds":1},
+            {"type":"Expression","id":"Expression:clock","expression":"101 + 99 * s0",
+                "signals":["TimeClock:1"]}
         ],
         "feeds":[{"instrument":"KURU2.MONUSDC"},{"instrument":"COINBASE.MONUSD"},
             {"instrument":"OKX.MONUSDT"}],
@@ -2973,10 +2977,18 @@ fn edge_signal_engine(mode: &str, levels: usize, edge: &str) -> StrategyEngine {
         )))
         .unwrap();
     move_reference_engine_fair(&mut engine, 2, 100.);
-    let quotes = engine
-        .on_market_data_packet(reference_packet(3, Some(102.)))
-        .unwrap()
-        .order_requests;
+    let mut quote = || {
+        engine
+            .on_market_data_packet(reference_packet(3, Some(102.)))
+            .unwrap()
+            .order_requests
+    };
+    let mut quotes = quote();
+    if edge == "PreviousPacket:edge" {
+        // Its first value appears in cleanup, so the next packet quotes.
+        assert!(quotes.is_empty());
+        quotes = quote();
+    }
     assert_eq!(quotes.len(), 2 * levels, "{mode}");
     for (i, request) in quotes.iter().enumerate() {
         engine
@@ -3162,6 +3174,52 @@ fn quotes_return_when_the_edge_signal_recovers_before_its_cancels_roll_back() {
     }
 }
 
+fn submit_prices(requests: &[OrderRequest]) -> Vec<f64> {
+    requests
+        .iter()
+        .filter_map(|request| match request {
+            OrderRequest::Submit(submit) => Some(submit.price),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn an_edge_signal_change_during_cleanup_reprices_and_pulls_quotes_at_the_next_packet() {
+    let mut engine = edge_signal_engine("cancel_and_submit", 1, "PreviousPacket:edge");
+    let mut packet = |ts, ask| {
+        let cycle = engine.on_market_data_packet(reference_packet(ts, ask));
+        cycle.unwrap().order_requests
+    };
+    // The midpoint moves from 101 to 200, but cleanup exposes it only after
+    // this packet's decisions.
+    assert!(packet(5, Some(300.)).is_empty());
+    let requests = packet(6, Some(300.));
+    assert_eq!(submit_prices(&requests), [98.0, 102.0], "{requests:?}");
+    assert!(packet(7, Some(300.)).is_empty(), "woken once per change");
+
+    assert!(packet(8, None).is_empty());
+    let requests = packet(9, None);
+    assert!(
+        requests.len() == 2
+            && requests
+                .iter()
+                .all(|r| matches!(r, OrderRequest::Cancel(_))),
+        "{requests:?}"
+    );
+}
+
+#[test]
+fn an_edge_signal_reset_by_time_clock_cleanup_reprices_quotes_at_the_next_packet() {
+    let mut engine = edge_signal_engine("cancel_and_submit", 1, "Expression:clock");
+    let ticked = engine.on_time_clock(5, &[1_000_000_000]).unwrap();
+    assert_eq!(submit_prices(&ticked.order_requests), [98.0, 102.0]);
+    let reset = engine
+        .on_market_data_packet(reference_packet(6, Some(102.)))
+        .unwrap();
+    assert_eq!(submit_prices(&reset.order_requests), [98.9, 101.1]);
+}
+
 #[test]
 fn an_edge_signal_change_at_end_of_packet_reprices_and_pulls_quotes() {
     // The `Accumulator` adds the reference midpoint at the end of each packet,
@@ -3172,14 +3230,7 @@ fn an_edge_signal_change_at_end_of_packet_reprices_and_pulls_quotes() {
         cycle.unwrap().order_requests
     };
     let requests = packet(5, Some(102.));
-    let prices: Vec<_> = requests
-        .iter()
-        .filter_map(|request| match request {
-            OrderRequest::Submit(submit) => Some(submit.price),
-            _ => None,
-        })
-        .collect();
-    assert_eq!(prices, [97.9, 102.1], "{requests:?}");
+    assert_eq!(submit_prices(&requests), [97.9, 102.1], "{requests:?}");
     // Without a midpoint the sum is invalid, so both new quotes are canceled.
     let requests = packet(6, None);
     assert!(
