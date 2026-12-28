@@ -216,7 +216,11 @@ not say which orders are post-only, so check how much of a result depends on
 the assumption:
 
 - `instr_stats.<instrument>` in every summary reports `num_book_cross_fills`
-  and `book_cross_volume` beside `num_fills` and `volume`.
+  and `book_cross_volume` beside `num_fills` and `volume`. They count fills made
+  before any trade reached the order. On venues whose
+  [book can lead its trades](#books-that-lead-their-trades), the trade behind
+  the move may print moments later, so they are an upper bound on the fills no
+  trade explains.
 - `fill_on_book_cross=False` turns the fills off. Orders then wait for a trade:
 
 ```python

@@ -489,7 +489,7 @@ On venues that send price levels (L2), `level_queue_model` can also be varied
 as a scenario: for example `RiskAverseQueue()` alongside the default
 `PowerQueue()`. For Pendle limit orders, also compare
 `PendleFrontQueue()`, which joins ahead of the quantity shown at the same rate.
-When many fills come from the book crossing a quote with no trade
+When many fills come from the book crossing a quote before any trade reaches it
 (`num_book_cross_fills`), add a scenario with
 [`fill_on_book_cross=False`](../concepts/simulator-fill-model/level-venues.md#turning-book-cross-fills-off).
 

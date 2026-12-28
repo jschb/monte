@@ -34,7 +34,7 @@ class SimulatorConfig:
     # PENDLELOB only.
     level_queue_model: LevelQueueModel | None = None
     # Level venues only: whether a book message showing the other side at or
-    # through a resting order fills it, with no trade printed.
+    # through a resting order fills it before any trade reaches it.
     fill_on_book_cross: bool = True
     # Lighter only: "premium" (default), "standard", or "plus". Sets the fee tier.
     account_type: Literal["premium", "standard", "plus"] | None = None

@@ -76,7 +76,8 @@ pub(crate) struct InstrumentStats {
     pub(crate) ending_position: f64,
     pub(crate) num_fills: usize,
     /// On a level venue, the fills and volume from book messages crossing our
-    /// orders, with no trade printed.
+    /// orders before any trade reached them. A trade can still print later
+    /// where the book leads its trades.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) num_book_cross_fills: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]

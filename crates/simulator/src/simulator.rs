@@ -76,8 +76,10 @@ struct PendingReplace {
     post_only: bool,
 }
 
-/// Fills from book messages crossing resting orders of ours, with no trade
-/// printed.
+/// Fills from book messages crossing resting orders of ours before any trade
+/// reached them. Where the book leads its trades, the trade behind the move can
+/// print later. The fill still counts here, so this is an upper bound on the
+/// fills no trade explains.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct BookCrossFills {
     pub count: usize,
@@ -90,7 +92,7 @@ struct QueuedOrderEvent {
     /// Once the order leaves the venue, its terminal event carries the key
     /// needed to route requests until the strategy receives that event.
     terminal_post_only: Option<bool>,
-    /// A fill from a book message crossing the order, with no trade printed.
+    /// A fill from a book message crossing the order before any trade reached it.
     book_cross: bool,
 }
 
@@ -1612,7 +1614,8 @@ impl OrderBookExchangeSimulator {
         self.fill_order(timestamp, local_order_id, price, quantity, liquidity, false)
     }
 
-    /// `book_cross` marks a fill no trade printed for, to count it apart.
+    /// `book_cross` marks a fill from a book message rather than a trade, to
+    /// count it apart.
     fn fill_order(
         &mut self,
         timestamp: Timestamp,
