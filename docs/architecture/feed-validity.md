@@ -140,7 +140,9 @@ A feed can lose its starting book.
 
 Replay holds a strategy the same way, seeding from the newest archived book
 snapshot at or before the start. A run whose feed never seeds fails rather
-than reporting a flat result.
+than reporting a flat result. A run that loses a book after trading, even
+until the window ends, reports the result up to then with its orders
+cancelled.
 
 ### Stale
 

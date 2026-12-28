@@ -256,7 +256,7 @@ fn run_single_simulation(
     let engine = &handler.runner.engine;
     ensure_feeds_seeded(
         "the strategy",
-        engine.feeds_without_book_in(&engine.market_data),
+        engine.feeds_never_seeded_in(&engine.market_data),
     )?;
 
     #[cfg(feature = "profiling")]
@@ -567,7 +567,7 @@ fn run_multi_simulation(
         let unseeded = case
             .runner
             .engine
-            .feeds_without_book_in(&handler.market_data);
+            .feeds_never_seeded_in(&handler.market_data);
         ensure_feeds_seeded(&format!("strategy case {}", case.name), unseeded)?;
     }
 
@@ -793,6 +793,8 @@ fn validate_case_counts(
 /// result would be flat and empty rather than a failure. Either the window is
 /// too quiet to reach `LEVEL_UPDATES_TO_SEED`, or an order-keyed feed's
 /// archived snapshot stream does not cover it.
+/// A feed that seeded and then lost its book, such as in a recording gap that
+/// lasts to the end of the window, is not one: the run traded until then.
 fn ensure_feeds_seeded(owner: &str, unseeded: Vec<&InstrumentId>) -> Result<()> {
     if unseeded.is_empty() {
         return Ok(());

@@ -499,11 +499,14 @@ impl StrategyEngine {
             .needs_unmet(&self.market_data, &self.market_data)
     }
 
-    /// The feeds whose book the strategy needs and `market_data`, its own
-    /// engine or one shared with other strategies, does not have. Unlike
-    /// [`Self::unseeded_feeds`], a feed that has gone silent since it seeded is
-    /// not one.
-    pub fn feeds_without_book_in(&self, market_data: &MarketDataEngine) -> Vec<&InstrumentId> {
+    /// The feeds whose missing book has held the strategy since it started, as
+    /// `market_data`, its own engine or one shared with other strategies, has
+    /// them. None once every feed has been valid together: a book lost after
+    /// that, such as in a recording gap, held the strategy only from then on.
+    pub fn feeds_never_seeded_in(&self, market_data: &MarketDataEngine) -> Vec<&InstrumentId> {
+        if self.feeds_seen_valid {
+            return Vec::new();
+        }
         self.feed_indices
             .needed_books_missing(&self.market_data, market_data)
     }
