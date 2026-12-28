@@ -76,21 +76,8 @@ impl OwnRestingOrders {
     }
 
     /// Our resting quantity at `price` on `side`.
-    #[inline]
     pub fn quantity_at(&self, side: Side, price: f64) -> f64 {
-        let levels = self.levels(side);
-        // Most levels of a deep walk are behind our last order: skip the scan.
-        let behind_ours = levels.last().is_none_or(|last| {
-            let behind = match side {
-                Side::Buy => price < last.price,
-                Side::Sell => price > last.price,
-            };
-            behind && !same_price(last.price, price)
-        });
-        if behind_ours {
-            return 0.0;
-        }
-        levels
+        self.levels(side)
             .iter()
             .find(|level| same_price(level.price, price))
             .map_or(0.0, |level| level.quantity)
@@ -98,11 +85,35 @@ impl OwnRestingOrders {
 
     /// What other traders rest of a book level's `quantity` at `price`, or
     /// `None` when the level is entirely ours.
+    ///
+    /// A walk down `side` reads both books in step: it starts `next_own` at 0
+    /// and passes it back for each worse price, so our orders are gone through
+    /// once per walk rather than once per level.
     #[inline]
-    pub(crate) fn others_quantity(&self, side: Side, price: f64, quantity: f64) -> Option<f64> {
-        let others = quantity - self.quantity_at(side, price);
-        // Ignore rounding residue after removing our whole quantity.
-        (others > quantity * 1e-9).then_some(others)
+    pub(crate) fn others_quantity(
+        &self,
+        side: Side,
+        price: f64,
+        quantity: f64,
+        next_own: &mut usize,
+    ) -> Option<f64> {
+        let own = self.levels(side);
+        while let Some(ours) = own.get(*next_own) {
+            if same_price(ours.price, price) {
+                let others = quantity - ours.quantity;
+                // Ignore rounding residue after removing our whole quantity.
+                return (others > quantity * 1e-9).then_some(others);
+            }
+            let ahead = match side {
+                Side::Buy => ours.price > price,
+                Side::Sell => ours.price < price,
+            };
+            if !ahead {
+                break;
+            }
+            *next_own += 1;
+        }
+        Some(quantity)
     }
 }
 
@@ -155,9 +166,10 @@ impl CachedSide {
         self.adjusted.clear();
         // Preserve the original per-reader cutoff, even when another
         // subscriber requests a much deeper level on this side.
-        let mut skipped = 0;
+        let (mut skipped, mut next_own) = (0, 0);
         for level in &self.raw {
-            if let Some(quantity) = own.others_quantity(side, level.price, level.quantity) {
+            let others = own.others_quantity(side, level.price, level.quantity, &mut next_own);
+            if let Some(quantity) = others {
                 self.adjusted.push(KeptLevel {
                     price: level.price,
                     quantity,

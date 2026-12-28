@@ -12,16 +12,24 @@ pub(crate) struct PricedLevel {
     curve: Option<CurveRange>,
 }
 
+/// How far a walk down one side has read: the next level of the book, and the
+/// next of our own to take off it.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct LevelCursor {
+    level: usize,
+    own: usize,
+}
+
 /// A book to price, best level first on each side.
 pub(crate) trait PricedBook {
     fn instrument(&self) -> &InstrumentId;
 
     /// The first level at or after `cursor`, which moves past it. A walk
-    /// starts at 0 and reads only as many levels as it needs.
-    fn next_level(&self, side: Side, cursor: &mut usize) -> Option<PricedLevel>;
+    /// starts at the default and reads only as many levels as it needs.
+    fn next_level(&self, side: Side, cursor: &mut LevelCursor) -> Option<PricedLevel>;
 
     fn best_level(&self, side: Side) -> Option<PricedLevel> {
-        self.next_level(side, &mut 0)
+        self.next_level(side, &mut LevelCursor::default())
     }
 }
 
@@ -31,10 +39,10 @@ impl PricedBook for Feed {
     }
 
     #[inline]
-    fn next_level(&self, side: Side, cursor: &mut usize) -> Option<PricedLevel> {
+    fn next_level(&self, side: Side, cursor: &mut LevelCursor) -> Option<PricedLevel> {
         let (levels, curves) = side_levels(self, side);
-        let level = levels.get(*cursor)?;
-        *cursor += 1;
+        let level = levels.get(cursor.level)?;
+        cursor.level += 1;
         Some(PricedLevel {
             price: level.price,
             quantity: level.quantity(),
@@ -55,7 +63,7 @@ fn side_levels(feed: &Feed, side: Side) -> (&VecDeque<FeedBookLevel>, &CurveTabl
 /// as a walk reaches it.
 pub(crate) struct BookWithoutOwn<'a> {
     pub(crate) feed: &'a Feed,
-    pub(crate) own: Option<&'a OwnRestingOrders>,
+    pub(crate) own: &'a OwnRestingOrders,
 }
 
 impl PricedBook for BookWithoutOwn<'_> {
@@ -64,15 +72,16 @@ impl PricedBook for BookWithoutOwn<'_> {
     }
 
     #[inline]
-    fn next_level(&self, side: Side, cursor: &mut usize) -> Option<PricedLevel> {
-        let Some(own) = self.own else {
-            return self.feed.next_level(side, cursor);
-        };
+    fn next_level(&self, side: Side, cursor: &mut LevelCursor) -> Option<PricedLevel> {
         let (levels, curves) = side_levels(self.feed, side);
         loop {
-            let level = levels.get(*cursor)?;
-            *cursor += 1;
-            if let Some(quantity) = own.others_quantity(side, level.price, level.quantity()) {
+            let level = levels.get(cursor.level)?;
+            cursor.level += 1;
+            let (price, quantity) = (level.price, level.quantity());
+            let others = self
+                .own
+                .others_quantity(side, price, quantity, &mut cursor.own);
+            if let Some(quantity) = others {
                 return Some(PricedLevel {
                     price: level.price,
                     quantity,
@@ -103,7 +112,7 @@ impl BookPricingCache {
     fn clear_sides(&mut self) {
         for side in [&mut self.bid, &mut self.ask].into_iter().flatten() {
             side.levels.clear();
-            side.cursor = 0;
+            side.cursor = LevelCursor::default();
         }
     }
 
@@ -196,7 +205,7 @@ impl BookPricingCache {
 struct BookSidePricing {
     levels: Vec<BookPricingLevel>,
     /// Where in the book the next level is read from.
-    cursor: usize,
+    cursor: LevelCursor,
 }
 
 impl BookSidePricing {
@@ -353,7 +362,7 @@ fn level_notional(level: &PricedLevel, side: Side, quantity: f64) -> f64 {
 }
 
 fn resting_quantity(book: &impl PricedBook, side: Side, levels: usize) -> Option<f64> {
-    let mut cursor = 0;
+    let mut cursor = LevelCursor::default();
     let quantity = (0..levels)
         .map(|_| Some(book.next_level(side, &mut cursor)?.quantity))
         .sum::<Option<f64>>()?;
@@ -367,7 +376,7 @@ fn resting_quantity_and_average_price(
     max_size: Option<f64>,
 ) -> Option<(f64, f64)> {
     let (mut quantity, mut notional) = (0.0, 0.0);
-    let mut cursor = 0;
+    let mut cursor = LevelCursor::default();
     for _ in 0..levels {
         let level = book.next_level(side, &mut cursor)?;
         quantity += level.quantity;
@@ -392,7 +401,7 @@ fn capped_price_for_size(
 
     let mut filled_qty = 0.0;
     let mut filled_notional = 0.0;
-    let mut cursor = 0;
+    let mut cursor = LevelCursor::default();
     while let Some(level) = book.next_level(side, &mut cursor) {
         if is_beyond_depth(side, level.price, fallback_price) {
             break;

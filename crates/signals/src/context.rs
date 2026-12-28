@@ -253,7 +253,7 @@ impl SignalContext {
         if let Some(book) = self.adjusted_books.get_mut(instrument) {
             book.refresh(Some(&orders));
         }
-        self.adjusted_pricing_cache.get_mut().clear();
+        self.clear_book_pricing();
         if orders.is_empty() {
             self.own_resting_orders.remove(instrument);
         } else {
@@ -366,12 +366,17 @@ impl SignalContext {
 
     #[inline]
     pub(crate) fn prepare_book_update(&mut self, feed: &Feed) {
-        self.book_pricing_cache.get_mut().clear();
-        self.adjusted_pricing_cache.get_mut().clear();
+        self.clear_book_pricing();
         // Keep the instrument lookup off the path for graphs that read only the feed.
         if !self.adjusted_books.is_empty() {
             self.capture_book(feed);
         }
+    }
+
+    #[inline]
+    fn clear_book_pricing(&mut self) {
+        self.book_pricing_cache.get_mut().clear();
+        self.adjusted_pricing_cache.get_mut().clear();
     }
 
     /// Prices `feed`'s book through the cache its signals share.
@@ -383,16 +388,14 @@ impl SignalContext {
         price(&mut self.book_pricing_cache.borrow_mut(), feed)
     }
 
-    /// The same for `feed`'s book without this strategy's own orders.
+    /// The same for `feed`'s book without `own`, this strategy's orders in it.
     pub(crate) fn price_adjusted_book(
         &self,
         feed: &Feed,
+        own: &OwnRestingOrders,
         price: impl FnOnce(&mut BookPricingCache, &BookWithoutOwn) -> Option<f64>,
     ) -> Option<f64> {
-        let book = BookWithoutOwn {
-            feed,
-            own: self.own_resting_orders.get(feed.instrument()),
-        };
+        let book = BookWithoutOwn { feed, own };
         price(&mut self.adjusted_pricing_cache.borrow_mut(), &book)
     }
 

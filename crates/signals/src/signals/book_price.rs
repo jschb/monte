@@ -71,15 +71,15 @@ impl<P: BookSidePricer> BookPriceSignal<P> {
     }
 
     fn update_from_book(&mut self, ctx: &SignalContext, feed: &Feed) -> SignalUpdate {
-        if self.exclude_own_orders {
-            return self.update_from_adjusted_book(ctx, feed);
-        }
-        let next = ctx.price_book(feed, |cache, book| self.price(cache, book));
-        self.set_number_and_validity(next)
-    }
-
-    fn update_from_adjusted_book(&mut self, ctx: &SignalContext, feed: &Feed) -> SignalUpdate {
-        let next = ctx.price_adjusted_book(feed, |cache, book| self.price(cache, book));
+        // With none of our orders in it, the book is priced as for any signal.
+        let own = self
+            .exclude_own_orders
+            .then(|| ctx.own_resting_orders(feed.instrument()))
+            .flatten();
+        let next = match own {
+            Some(own) => ctx.price_adjusted_book(feed, own, |cache, book| self.price(cache, book)),
+            None => ctx.price_book(feed, |cache, book| self.price(cache, book)),
+        };
         self.set_number_and_validity(next)
     }
 
@@ -149,9 +149,7 @@ impl<P: BookSidePricer> Signal for BookPriceSignal<P> {
         feed: Option<&Feed>,
     ) -> SignalUpdate {
         // No feed yet: nothing to price, and the first book will.
-        feed.map_or_else(SignalUpdate::none, |feed| {
-            self.update_from_adjusted_book(ctx, feed)
-        })
+        feed.map_or_else(SignalUpdate::none, |feed| self.update_from_book(ctx, feed))
     }
 
     fn value(&self) -> SignalValue {
@@ -329,6 +327,10 @@ mod tests {
                     if theirs > 0.0 {
                         others.push((price, theirs));
                     }
+                    // One of ours the book doesn't show yet changes nothing.
+                    if random(4) == 0 {
+                        orders.push((side, price - away * 0.5, 3.0));
+                    }
                 }
                 (whole, others)
             });
@@ -351,7 +353,10 @@ mod tests {
                     let id = format!("{name}:excluding");
                     assert_eq!(value(graph, &id), expected, "round {round} {id}: {sides:?}");
                 }
-                differed += usize::from(value(&book_first, &format!("{name}:whole")) != expected);
+                // The price that counts them doesn't change when they arrive.
+                let whole = value(&book_first, &format!("{name}:whole"));
+                assert_eq!(value(&orders_first, &format!("{name}:whole")), whole);
+                differed += usize::from(whole != expected);
             }
         }
         assert!(differed > 500, "our orders moved only {differed} prices");
@@ -437,6 +442,26 @@ mod tests {
                 let excluding = value(&graph, &format!("{name}:excluding"));
                 assert_eq!(excluding, expected, "{name}, {ours} levels of ours");
             }
+        }
+    }
+
+    /// Each change of our orders is priced afresh, with no book in between.
+    #[test]
+    fn our_orders_can_change_twice_between_books() {
+        let mut graph = graph(&[("size", "PriceForSize", json!({"target_qty": 4.0}))]);
+        let side = |away: f64| -> Levels {
+            let price = |level: u32| 100.0 + away * f64::from(level);
+            (1..=40).map(|level| (price(level), 1.0)).collect()
+        };
+        let feed = apply(&mut graph, &side(-1.0), &side(1.0), false);
+        let instrument = InstrumentId::from(INSTRUMENT);
+        // The ask averages the four levels behind ours; the bid, 1 to 4 away.
+        for (ours, ask) in [(30, 32.5), (10, 12.5), (0, 2.5)] {
+            let ours = (1..=ours).map(|level| (Side::Sell, 100.0 + f64::from(level), 1.0));
+            let own = OwnRestingOrders::from_orders(ours);
+            graph.set_own_resting_orders(&instrument, own, Some(&feed));
+            let mean = 100.0 + (ask - 2.5) / 2.0;
+            assert_eq!(value(&graph, "size:excluding"), Some(mean));
         }
     }
 

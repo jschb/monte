@@ -170,7 +170,7 @@ fn our_best_bid_moves_no_price_read_without_it() {
 #[test]
 fn our_cancelled_bid_counts_again_as_soon_as_the_cancel_is_confirmed() {
     let mut engine = engine(true);
-    rest_our_bid_alone_at_the_best_bid(&mut engine);
+    let bid = rest_our_bid_alone_at_the_best_bid(&mut engine);
     let cycle = engine.request_shutdown_cancels(4).unwrap();
     let cancel = cycle
         .order_requests
@@ -205,6 +205,9 @@ fn our_cancelled_bid_counts_again_as_soon_as_the_cancel_is_confirmed() {
         )
         .unwrap();
     assert!((value(&engine, WITHOUT_OURS) - value(&engine, WHOLE)).abs() < 1e-12);
+    // Our 1,000 at the bid are worth the whole 100,000 it sells.
+    let depth_price = (bid + 101.0) / 2.0;
+    assert!((value(&engine, DEPTH_PRICE_WITHOUT_OURS) - depth_price).abs() < 1e-9);
 }
 
 #[test]
