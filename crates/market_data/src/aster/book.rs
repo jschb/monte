@@ -321,15 +321,13 @@ impl Book {
             "crossed or locked Aster snapshot"
         );
         self.sync.seed_snapshot(id);
-        // Historical snapshots can be truncated on both sides even when each
-        // side has fewer than `LIMIT` levels (for example, CryptoHFTData
-        // reconnect snapshots carry 500 levels per side, and hourly snapshots
-        // carry ~1,000 to 2,170 levels in total including scattered far
-        // prices). Keep the lowest bid and highest ask as outer bounds so
-        // updates beyond either edge are ignored and depth exhaustion
-        // invalidates the book.
-        self.lowest_bid = bids.last().map(|level| level.price);
-        self.highest_ask = asks.last().map(|level| level.price);
+        // No depth limits, unlike a live REST snapshot. A historical feed may
+        // hold only one real snapshot per connection, so its book fills in from
+        // updates as the price moves: dropping those beyond the snapshot's
+        // outer prices would lose the levels the book then needs. A level
+        // outside the snapshot stays missing until it changes.
+        self.lowest_bid = None;
+        self.highest_ask = None;
         self.levels.reset(&bids, &asks);
         self.seeded = true;
         self.last_invalidation_reason = None;

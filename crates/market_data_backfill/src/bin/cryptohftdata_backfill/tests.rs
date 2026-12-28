@@ -1388,22 +1388,18 @@ fn rejects_unsupported_exchange() {
 }
 
 #[tokio::test]
-async fn historical_snapshot_depth_limits_ignore_outside_and_invalidate_on_exhaustion() {
-    let tmp = TempDir::new("depth_limits");
+async fn updates_beyond_the_snapshot_extend_the_book_until_a_side_is_empty() {
+    let tmp = TempDir::new("beyond_snapshot");
     let src = tmp.path().join("src");
-    let out = tmp.path().join("archive");
     let h0 = hour_ns(2026, 12, 20, 10);
 
-    // Snapshot with only 2 bids (100.0, 99.0) and 2 asks (101.0, 102.0) — far
-    // fewer than 1,000 levels per side, yet lowest_bid=99.0 and highest_ask=102.0
-    // must still be enforced as truncation bounds.
     let mut ob = snap_rows(
         h0,
         100,
         &[("99.0", "1.0"), ("100.0", "1.0")],
         &[("101.0", "1.0"), ("102.0", "1.0")],
     );
-    // Update beyond lowest_bid (98.0) and beyond highest_ask (103.0) -> ignored!
+    // Beyond the snapshot's outer prices on both sides: recorded.
     ob.extend(upd_rows(
         h0 + NS_PER_SEC,
         101,
@@ -1412,7 +1408,7 @@ async fn historical_snapshot_depth_limits_ignore_outside_and_invalidate_on_exhau
         &[("98.0", "5.0")],
         &[("103.0", "5.0")],
     ));
-    // Exhaust the entire bid side (remove 100.0 and 99.0) -> must invalidate book!
+    // Every bid from the snapshot goes. The book continues at 98.0.
     ob.extend(upd_rows(
         h0 + 2 * NS_PER_SEC,
         103,
@@ -1421,22 +1417,34 @@ async fn historical_snapshot_depth_limits_ignore_outside_and_invalidate_on_exhau
         &[("100.0", "0"), ("99.0", "0")],
         &[],
     ));
-    write_orderbook_parquet(
-        &src.join("aster_futures/2026-12-20/10/TESTUSDT_orderbook.parquet"),
-        &ob,
-    );
+    let orderbook = src.join("aster_futures/2026-12-20/10/TESTUSDT_orderbook.parquet");
+    write_orderbook_parquet(&orderbook, &ob);
     write_orderbook_parquet(
         &src.join("aster_futures/2026-12-20/11/TESTUSDT_orderbook.parquet"),
-        &snap_rows(h0 + NS_PER_HOUR, 1004, &[("100.0", "2.5")], &[("100.8", "1.2")]),
+        &snap_rows(h0 + NS_PER_HOUR, 104, &[("98.0", "5.0")], &[("101.0", "1.0")]),
     );
-
-    let summary = run_local(&src, &out, h0, h0 + 10 * NS_PER_SEC)
+    let end = h0 + 10 * NS_PER_SEC;
+    let summary = run_local(&src, &tmp.path().join("kept"), h0, end)
         .await
         .unwrap();
-    // Out-of-range update produced 0 L2 updates; depth exhaustion invalidated the book.
-    assert_eq!(summary.l2_updates_written, 0);
-    assert_eq!(summary.crossed_books, 1);
-    assert_eq!(summary.outages, 1);
+    assert_eq!(summary.l2_updates_written, 2);
+    assert_eq!((summary.crossed_books, summary.outages), (0, 0));
+
+    // With no bids left at all, the book is still cleared.
+    ob.extend(upd_rows(
+        h0 + 3 * NS_PER_SEC,
+        105,
+        106,
+        104,
+        &[("98.0", "0")],
+        &[],
+    ));
+    write_orderbook_parquet(&orderbook, &ob);
+    let summary = run_local(&src, &tmp.path().join("cleared"), h0, end)
+        .await
+        .unwrap();
+    assert_eq!(summary.l2_updates_written, 2);
+    assert_eq!((summary.crossed_books, summary.outages), (1, 1));
 }
 
 #[tokio::test]

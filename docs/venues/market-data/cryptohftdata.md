@@ -26,25 +26,22 @@ not reorder or "correct" them, with one narrow monotonicity exception noted
 below. Account for three differences when researching with CryptoHFTData
 archives:
 
-1. **Faster depth feed (`@depth@0ms` vs. `@depth@100ms`) and shallower snapshots:**
-   CryptoHFTData recorded Aster's `@depth@0ms` stream, whereas Monte's live
-   Aster recorder subscribes to `@depth@100ms`. The reconstructed books agree
-   at shared update IDs near the best price, but CryptoHFTData contains more
-   intermediate updates between 100 ms ticks. Depth is only complete near the
-   price: reconnect snapshots hold 500 levels per side, and hourly snapshots on
-   `BTCUSDT` (Dec 23) held about 1,000 to 2,170 levels in total including
-   scattered far prices, leaving the book complete only to roughly 140 bps from
-   the mid price on `BTCUSDT` that day (exact coverage varies by market). Signals
-   that depend on deeper levels should not rely on CryptoHFTData archives.
+1. **Faster depth feed (`@depth@0ms` vs. `@depth@100ms`):** CryptoHFTData
+   recorded Aster's `@depth@0ms` stream, whereas Monte's live Aster recorder
+   subscribes to `@depth@100ms`. The reconstructed books agree at shared update
+   IDs near the best price, but CryptoHFTData contains more intermediate updates
+   between 100 ms ticks. Its snapshots are also shallower; see
+   [Depth far from the price](#depth-far-from-the-price).
 2. **Different recording location (Europe):** CryptoHFTData recorded Aster from
    Europe. Its receive timestamps (`receivedTimestampNs`) cannot be compared
    with a Tokyo recording; do not use CryptoHFTData archives for cross-venue
    lead–lag studies against recordings from another location.
 3. **Trades and books arrived over separate connections:** By receive time, the
    book update arrived before the matching trade print in 3.4% to 4.6% of
-   matched trades, compared with 0.1% by exchange timestamp. That arrival order
-   is a side effect of how CryptoHFTData recorded the two streams, not Aster's
-   matching-engine behavior.
+   matched trades, compared with 0.1% by exchange timestamp. Monte's own
+   recordings also show trades first on most but not all matches; see
+   [Trades and book alignment](aster.md#trades-and-book-alignment). Do not read
+   the arrival order as Aster's matching-engine behavior.
 
 **Post-reconnect timestamp clamping:** After a collector reconnect, CryptoHFTData
 occasionally writes the first depth update(s) following a new snapshot with a
@@ -54,6 +51,34 @@ reconnects that day). `cryptohftdata_backfill` never writes a book update with a
 `receivedTimestampNs` earlier than the snapshot it follows: it clamps those
 updates' `receivedTimestampNs` to the snapshot's `receivedTimestampNs` and
 reports the count as `clamped_book_updates`.
+
+## Depth Far from the Price
+
+The book is reliable near the current price, but can be missing levels far from
+it. Be careful with Signals that add up size over many levels.
+
+After each reconnect, CryptoHFTData starts from a snapshot of the best 500
+levels per side. On 2026-12-23 that reached about 150 to 180 basis points
+(hundredths of a percent) from the mid price on `BTCUSDT`. After that it records
+updates at every price. A level that was outside the snapshot stays missing until
+its size changes. The snapshot at the start of each hourly file doesn't add the
+missing levels: in the `BTCUSDT` files checked, it was a copy of CryptoHFTData's
+own book.
+
+For example, suppose the snapshot reaches down to 46,300 and the price falls to
+46,200. A bid placed at 46,250 before the snapshot, and unchanged since, is not in
+the book.
+
+The importer accepts this and keeps the book, because levels usually change as
+the price gets close to them. It applies updates at any price, including beyond
+the snapshot, and clears the book only if a side is empty or the best bid and ask
+cross. It does not report when the price has left the snapshot's range.
+
+One measurement supports this for `BTCUSDT`. Before the 20:41 UTC reconnect on
+2026-12-23, the last reconnect snapshot reached only 45 basis points above the
+mid price. Within 100 basis points, the book had 310 ask levels against 394 in the
+new snapshot, but only 3% less total value. No reconnect that day happened while
+the price was outside the range, so that case is not measured.
 
 ## Populate a `chft` Archive
 

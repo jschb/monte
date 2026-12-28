@@ -1,6 +1,6 @@
 # Aster Market Data
 
-Live-only level-book and per-fill trade feed for Aster USD-M perpetual futures.
+Level-book and per-fill trade feed for Aster USD-M perpetual futures.
 
 | | |
 | --- | --- |
