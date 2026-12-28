@@ -12,6 +12,7 @@ fn baseline_edge_takes_a_number_or_a_known_signal_on_both_actor_types() {
     for (edge, expected) in [
         ("3", EdgeConfig::Fixed(3.0)),
         ("1e-05", EdgeConfig::Fixed(1e-5)),
+        ("-1.5", EdgeConfig::Fixed(-1.5)),
         (
             r#""Midpoint:okx""#,
             EdgeConfig::Signal(SignalId::from("Midpoint:okx")),
@@ -23,7 +24,7 @@ fn baseline_edge_takes_a_number_or_a_known_signal_on_both_actor_types() {
             assert_eq!(actor.fields().baseline_edge_bps, &expected);
         }
     }
-    for edge in ["-1", r#""Midpoint:missing""#, "true", "null", "[2]"] {
+    for edge in [r#""Midpoint:missing""#, "true", "null", "[2]"] {
         let error = with_edge(edge).unwrap_err().to_string();
         assert!(error.contains("baseline_edge_bps"), "{edge}: {error}");
     }

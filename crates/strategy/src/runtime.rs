@@ -35,6 +35,9 @@ pub struct ActorSlot {
     pub ask_valuation: Option<SignalId>,
     /// Set when `baseline_edge_bps` is a Signal; see `ActorContext::edge_signal`.
     pub edge_signal: Option<SignalId>,
+    /// Whether `baseline_edge_bps` is a negative number. Such a Quoter pulls
+    /// its quotes while they would cross each other.
+    pub negative_edge: bool,
     pub order_reference_price: Option<SignalId>,
     pub instrument: InstrumentId,
     pub tick_size: f64,
@@ -76,6 +79,7 @@ impl ActorSlot {
             bid_valuation: None,
             ask_valuation: None,
             edge_signal: None,
+            negative_edge: false,
             order_reference_price: None,
             instrument: instrument.into(),
             tick_size,
@@ -975,10 +979,13 @@ impl StrategyRuntime {
                 // A delayed modify left an older quote resting. Recheck it
                 // against the current signal even if no new tick arrives.
                 let reevaluate = evaluate_all
-                    // The reference or edge may have recovered while a cancel
-                    // was pending. Recheck both an absent quote and a surviving
-                    // one, including after a retry or a collar-blocked modify.
-                    || ((slot.order_reference_price.is_some() || slot.edge_signal.is_some())
+                    // The reference or edge may have recovered, or crossed
+                    // quotes uncrossed, while a cancel was pending. Recheck both
+                    // an absent quote and a surviving one, including after a
+                    // retry or a collar-blocked modify.
+                    || ((slot.order_reference_price.is_some()
+                        || slot.edge_signal.is_some()
+                        || slot.negative_edge)
                         && cancel_answer_needs_recheck(&owned, &slot.resting_orders))
                     || owned
                         .iter()
@@ -1574,6 +1581,10 @@ fn build_actor_slot(
         .with_order_rules(order_rules)
         .with_order_quantity(order_quantity);
     slot.edge_signal = fields.baseline_edge_bps.signal().cloned();
+    slot.negative_edge = fields
+        .baseline_edge_bps
+        .fixed()
+        .is_some_and(|edge| edge < 0.0);
     slot.can_cancel_pending_submit = options
         .cancel_identifier_for(&slot.instrument)
         .can_cancel_pending_submit();

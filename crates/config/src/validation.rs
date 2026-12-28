@@ -464,10 +464,6 @@ pub(crate) fn validate_actors(
 
         // Iterations divide by the quantity, so it must be positive.
         validate_positive_option(Some(fields.quantity), &format!("{owner}.quantity"), errors);
-        if let Some(edge) = fields.baseline_edge_bps.fixed() {
-            let path = format!("{owner}.baseline_edge_bps");
-            validate_non_negative_option(Some(edge), &path, errors);
-        }
         for (field, value) in [
             ("prop_skew_entry", fields.prop_skew_entry),
             ("prop_skew_exit", fields.prop_skew_exit),

@@ -6,8 +6,8 @@ use monte_core::{ActorId, Side};
 
 use self::levels::side_orders;
 use crate::helpers::{
-    edge_bps, order_quantity, round_down_to_tick, round_up_to_tick, side_allowed, skewed_edges,
-    tradable,
+    EdgePair, edge_bps, order_quantity, round_down_to_tick, round_up_to_tick, side_allowed,
+    skewed_edges, tradable,
 };
 use crate::{
     Actor, ActorContext, ActorOrderEvent, ActorOrderEventKind, ActorOrderStatus, ActorParams,
@@ -145,7 +145,12 @@ impl Actor for Quoter {
         {
             return None;
         }
-        let baseline = self.params.baseline_edge_bps?;
+        // Whether a negative edge crosses the Quoter's own quotes can change
+        // from one tick to the next, so evaluate every one.
+        let baseline = self
+            .params
+            .baseline_edge_bps
+            .filter(|&edge| edge >= 0.0)?;
         let grid = self.level_spacing.unwrap_or(tick);
         if !(grid > 0.0 && grid.is_finite()) {
             return None;
@@ -197,6 +202,9 @@ impl Actor for Quoter {
             ctx.instrument_position,
             ctx.global_position,
         );
+        if edge < 0.0 && self.crosses_itself(ctx, edges, edge) {
+            return self.cancel_all();
+        }
         self.quote_side(ctx, Side::Buy, edges.buy_edge_bps, edge, &mut intents);
         self.quote_side(ctx, Side::Sell, edges.sell_edge_bps, edge, &mut intents);
         intents
@@ -345,6 +353,49 @@ impl Quoter {
         Some(boundary(lowest)..=boundary(highest))
     }
 
+    /// Whether the Quoter's bid would be at or above its ask, so that its two
+    /// quotes could trade with each other. A side that may not quote cannot
+    /// cross.
+    ///
+    /// Each side counts at its target price, or at the price of a live order
+    /// past it that the maintenance band keeps. An order waiting on its cancel
+    /// does not count, or every move toward the other side would look crossed.
+    fn crosses_itself(&self, ctx: &ActorContext, edges: EdgePair, unskewed_edge_bps: f64) -> bool {
+        let quote = |side, submit_edge_bps| {
+            let fair_value = ctx
+                .side_fair_value_number(side)
+                .filter(|_| self.side_allowed(ctx, side))?;
+            let target = self.grid_price(ctx, side, raw_price(side, fair_value, submit_edge_bps));
+            if !self.can_rest_at(target) {
+                return None;
+            }
+            let (outward, _) = self.maintain_band_bps(submit_edge_bps, unskewed_edge_bps);
+            let kept = side_orders(ctx, side)
+                .filter(|order| active_replacement_status(order.status))
+                .map(|order| order.price)
+                .filter(|&price| edge_bps(side, price, fair_value) >= outward);
+            Some(match side {
+                Side::Buy => kept.fold(target, f64::max),
+                Side::Sell => kept.fold(target, f64::min),
+            })
+        };
+        match (
+            quote(Side::Buy, edges.buy_edge_bps),
+            quote(Side::Sell, edges.sell_edge_bps),
+        ) {
+            (Some(bid), Some(ask)) => bid >= ask,
+            _ => false,
+        }
+    }
+
+    /// `raw_price` rounded outward to the price grid.
+    fn grid_price(&self, ctx: &ActorContext, side: Side, raw_price: f64) -> f64 {
+        match side {
+            Side::Buy => round_down_to_tick(raw_price, self.price_grid(ctx)),
+            Side::Sell => round_up_to_tick(raw_price, self.price_grid(ctx)),
+        }
+    }
+
     /// Quotes one side around its fair value: the side's own valuation
     /// where the Quoter has one, else the Actor's. A side whose valuation is
     /// invalid, or that may not trade, is canceled.
@@ -364,18 +415,12 @@ impl Quoter {
             }
         };
         let band = self.maintain_band_bps(edge_bps, unskewed_edge_bps);
-        let raw_price = match side {
-            Side::Buy => fair_value * (1.0 - edge_bps / 10_000.0),
-            Side::Sell => fair_value * (1.0 + edge_bps / 10_000.0),
-        };
+        let raw_price = raw_price(side, fair_value, edge_bps);
         if self.num_levels > 1 {
             self.sync_levels(ctx, side, raw_price, band, intents);
             return;
         }
-        let price = match side {
-            Side::Buy => round_down_to_tick(raw_price, self.price_grid(ctx)),
-            Side::Sell => round_up_to_tick(raw_price, self.price_grid(ctx)),
-        };
+        let price = self.grid_price(ctx, side, raw_price);
         if !self.can_rest_at(price) {
             self.cancel_side(ctx, side, intents);
             return;
@@ -487,8 +532,8 @@ impl Quoter {
     /// `(cancel_outward_edge_bps, cancel_inward_edge_bps)` around
     /// `submit_edge_bps`. For positive edges, the band scales with
     /// `submit_edge_bps`; for zero, near-zero float residue, or negative edges
-    /// (aggressive exit skew), the band width scales with the current unskewed edge
-    /// so it never inverts or collapses to zero.
+    /// (a negative baseline or aggressive exit skew), the band width scales with
+    /// the size of the current unskewed edge so it never inverts or collapses to zero.
     pub(super) fn maintain_band_bps(
         &self,
         submit_edge_bps: f64,
@@ -661,6 +706,15 @@ impl Quoter {
             quantity,
             post_only: self.post_only,
         });
+    }
+}
+
+/// The price `edge_bps` away from `fair_value`, before rounding: below it for a
+/// bid and above it for an ask, or the other way when the edge is negative.
+fn raw_price(side: Side, fair_value: f64, edge_bps: f64) -> f64 {
+    match side {
+        Side::Buy => fair_value * (1.0 - edge_bps / 10_000.0),
+        Side::Sell => fair_value * (1.0 + edge_bps / 10_000.0),
     }
 }
 

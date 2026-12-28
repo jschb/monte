@@ -37,8 +37,9 @@ Related: [Aggressor](aggressor.md), [Global Position](global-position.md).
 When `baseline_edge_bps` is [a Signal](README.md#edge-from-a-signal), a change
 in it alone can move a resting order. As the required edge grows, the Quoter moves the
 order outward if its edge falls below the new band. Inside the band it
-keeps its queue position. An invalid, non-finite or negative value
-pulls both sides until it recovers.
+keeps its queue position. An invalid or non-finite value pulls both sides
+until it recovers. So does a [negative edge](README.md#negative-edge) while it
+would cross the Quoter's own quotes.
 
 Fair value jitters around tick boundaries. Repricing every time the ideal
 price moves a tick would churn cancels and submits and give up queue priority
@@ -51,10 +52,9 @@ cancel_outward_edge = submit_edge_bps * (1 - prop_maintain)
 cancel_inward_edge  = submit_edge_bps * (1 + prop_improve)
 ```
 
-When `submit_edge_bps <= 1e-9` (zero, near-zero float residue, or negative edge
-from aggressive exit skew), the band width scales off
-`scale = baseline_edge_bps` (the edge before skew) so the band does not
-invert or collapse:
+When `submit_edge_bps <= 1e-9` (zero, near-zero float residue, or a negative
+edge), the band width scales off `scale = abs(baseline_edge_bps)` (the size of
+the edge before skew) so the band does not invert or collapse:
 
 ```text
 cancel_outward_edge = submit_edge_bps - scale * prop_maintain

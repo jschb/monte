@@ -26,12 +26,12 @@ pub enum ActorOrderStatus {
 }
 
 /// The edge an Actor can price from, in basis points: `None` while the Signal
-/// is invalid, not finite or negative.
+/// is invalid or not finite.
 pub fn usable_edge_bps(snapshot: &SignalSnapshot) -> Option<f64> {
     snapshot
         .value
         .as_f64()
-        .filter(|value| snapshot.is_valid && value.is_finite() && *value >= 0.0)
+        .filter(|value| snapshot.is_valid && value.is_finite())
 }
 
 /// The order an actor treats as its resting order on `side`: a live or
@@ -139,7 +139,7 @@ pub struct ActorContext<'a> {
     pub ask_fair_value: Option<SignalSnapshot>,
     /// The edge per side in basis points, before position skew, if the
     /// Actor's `baseline_edge_bps` is a Signal rather than a number. While it
-    /// is invalid or negative, the Actor does not trade.
+    /// is invalid, the Actor does not trade.
     pub edge_signal: Option<SignalSnapshot>,
     pub book: Cow<'a, BookEvent>,
     pub tick_size: f64,
@@ -177,9 +177,8 @@ impl ActorContext<'_> {
         self.fair_value.value.as_f64()
     }
 
-    /// The `edge_signal`'s value. `None` while it is invalid, not finite or
-    /// negative, or if the Actor has none. A negative edge would bid above
-    /// fair value and offer below it.
+    /// The `edge_signal`'s value. `None` while it is invalid or not finite, or
+    /// if the Actor has none.
     pub fn edge_signal_number(&self) -> Option<f64> {
         self.edge_signal.as_ref().and_then(usable_edge_bps)
     }
@@ -395,7 +394,8 @@ pub struct ActorParams {
     /// quantity`), stops the entry side and, for a Quoter, widens it.
     pub limits: IterationLimits,
     /// The edge per side before position skew, or `None` when a Signal gives
-    /// it; see [`ActorContext::edge_signal`].
+    /// it; see [`ActorContext::edge_signal`]. A negative edge buys above fair
+    /// value and sells below it.
     pub baseline_edge_bps: Option<f64>,
     pub prop_skew_entry: f64,
     pub prop_skew_exit: f64,
@@ -850,6 +850,33 @@ mod tests {
         orders.pop();
         orders[1].status = ActorOrderStatus::PendingCancel;
         assert!(hold(rules, &orders).is_none());
+
+        // Moving fair value by less than a tick can cross a negative edge's quotes.
+        let mut params = sample_actor_params("Quoter:q1");
+        params.baseline_edge_bps = Some(-0.1);
+        params.prop_skew_entry = 0.0;
+        let quoter = Quoter::new(params, 0.5);
+        let quotes = |fair: f64| {
+            let mut context = ctx(0.0, StrategyMode::Normal, true, vec![]);
+            context.fair_value.value = SignalValue::Number(fair);
+            quoter.on_signal_update(&context)
+        };
+        let bid_and_ask = [
+            submit_limit(Side::Buy, 100.0),
+            submit_limit(Side::Sell, 100.01),
+        ];
+        assert_eq!(quotes(100.005), bid_and_ask);
+        assert_ne!(quotes(100.0), bid_and_ask);
+        let orders = [
+            resting_order(Side::Buy, 100.0, 1000.0),
+            resting_order(Side::Sell, 100.01, 1000.0),
+        ];
+        let rules = OrderSizeRules::default();
+        assert!(
+            quoter
+                .hold_range(both_sides(100.005), 0.0, 0.01, rules, &orders)
+                .is_none()
+        );
     }
 
     #[test]
@@ -873,7 +900,7 @@ mod tests {
             );
         }
 
-        // A negative edge would quote through fair value, so it pulls quotes.
+        // A negative edge crosses quotes around one fair value, so it pulls them.
         context.edge_signal.as_mut().unwrap().value = SignalValue::Number(-1.0);
         assert!(matches!(
             quoter.on_signal_update(&context).as_slice(),
@@ -921,7 +948,6 @@ mod tests {
             (f64::NAN, true),
             (f64::INFINITY, true),
             (f64::NEG_INFINITY, true),
-            (-1.0, true),
         ] {
             context.edge_signal = Some(SignalSnapshot {
                 value: SignalValue::Number(value),
@@ -940,6 +966,174 @@ mod tests {
                 ..
             }]
         ));
+    }
+
+    #[test]
+    fn aggressor_with_a_negative_edge_buys_above_fair_value_and_sells_below_it() {
+        let mut params = sample_actor_params("Aggressor:a1");
+        params.limits = IterationLimits::aggressor(100.0);
+        params.baseline_edge_bps = Some(-10.0);
+        let actor = Aggressor::new(params);
+        // The book is 99 at 101.
+        for (fair_value, limit) in [
+            (100.0, None),
+            (100.95, Some((Side::Buy, 101.05))),
+            (99.05, Some((Side::Sell, 98.96))),
+        ] {
+            let mut context = ctx(0.0, StrategyMode::Normal, true, vec![]);
+            context.fair_value.value = SignalValue::Number(fair_value);
+            let sent = actor
+                .on_signal_update(&context)
+                .iter()
+                .map(|intent| match intent {
+                    OrderIntent::SubmitIoc {
+                        side, limit_price, ..
+                    } => (*side, *limit_price),
+                    other => panic!("{other:?}"),
+                })
+                .next();
+            assert_eq!(sent, limit, "fair value {fair_value}");
+        }
+    }
+
+    /// Skew adds the same share of the edge's size whatever its sign, so the
+    /// side that grows the position always gets less aggressive.
+    #[test]
+    fn skew_leans_toward_flat_on_a_negative_edge() {
+        let mut params = iteration_quoter_params();
+        params.baseline_edge_bps = Some(-2.0);
+        assert_eq!(edges(&params, 0.0, None), (-2.0, -2.0));
+        // Half the skew at 1 of 2 iterations, long then short.
+        assert_eq!(edges(&params, 0.1, None), (-1.5, -2.25));
+        assert_eq!(edges(&params, -0.1, None), (-2.25, -1.5));
+        // Full skew and the widen: -2 + 2 * (0.5 + 1.0).
+        assert_eq!(edges(&params, 0.2, None), (1.0, -2.5));
+
+        let params = params.with_global_skew(IterationLimits::quoter(1.0, 3.0, 0.0), 0.2, 0.1);
+        assert_eq!(edges(&params, 0.2, Some(0.1)), (1.4, -2.7));
+        assert_eq!(edges(&params, 0.2, Some(-0.1)), (0.8, -2.1));
+    }
+
+    #[test]
+    fn a_quoter_with_a_negative_edge_never_quotes_through_itself() {
+        let pulled = |intents: Vec<OrderIntent>| {
+            matches!(intents.as_slice(), [OrderIntent::CancelAllForActor { .. }])
+        };
+        let mut params = sample_actor_params("Quoter:q1");
+        params.baseline_edge_bps = Some(-2.0);
+        params.prop_skew_entry = 0.0;
+        params.prop_skew_exit = 0.0;
+        for levels in [1, 2] {
+            let quoter = Quoter::new(params.clone(), 0.5).with_levels(levels, Some(0.01));
+            let inner = |context: &ActorContext| {
+                let intents = quoter.on_signal_update(context);
+                assert!(intents.len().is_multiple_of(levels), "{intents:?}");
+                intents.into_iter().step_by(levels).collect::<Vec<_>>()
+            };
+
+            // One fair value would bid 100.02 and offer 99.98.
+            let mut context = ctx(0.0, StrategyMode::Normal, true, vec![]);
+            assert!(pulled(quoter.on_signal_update(&context)));
+
+            // An invalid side does not quote, so the other cannot cross it.
+            context.bid_fair_value = Some(number_snapshot(100.0, false));
+            assert_eq!(inner(&context), vec![submit_limit(Side::Sell, 99.98)]);
+
+            // Valuations far enough apart leave the targets uncrossed.
+            context.bid_fair_value = Some(number_snapshot(99.95, true));
+            assert_eq!(
+                inner(&context),
+                vec![
+                    submit_limit(Side::Buy, 99.96),
+                    submit_limit(Side::Sell, 99.98)
+                ]
+            );
+            // Quotes at one price would trade with each other too.
+            context.bid_fair_value = Some(number_snapshot(99.97, true));
+            assert!(pulled(quoter.on_signal_update(&context)));
+
+            // At a position limit only the reducing side quotes.
+            for (position, quote) in [
+                (100_000.0, submit_limit(Side::Sell, 99.98)),
+                (-100_000.0, submit_limit(Side::Buy, 100.02)),
+            ] {
+                let context = ctx(position, StrategyMode::Normal, true, vec![]);
+                assert_eq!(inner(&context), vec![quote]);
+            }
+            let mut context = ctx(500.0, StrategyMode::ReducePosition, true, vec![]);
+            context.bid_fair_value = None;
+            assert!(matches!(
+                quoter.on_signal_update(&context).as_slice(),
+                [OrderIntent::SubmitLimit {
+                    side: Side::Sell,
+                    ..
+                }]
+            ));
+        }
+    }
+
+    /// The ask moves down to a bid that its band would keep, 1 bp past the
+    /// bid's own target of 99.96.
+    #[test]
+    fn a_negative_edge_pulls_a_kept_order_that_the_other_side_would_meet() {
+        let mut params = sample_actor_params("Quoter:q1");
+        params.baseline_edge_bps = Some(-2.0);
+        params.prop_skew_entry = 0.0;
+        for levels in [1, 2] {
+            let quoter = Quoter::new(params.clone(), 0.5).with_levels(levels, Some(0.01));
+            let mut bid = resting_order(Side::Buy, 99.97, 1000.0);
+            let mut quote = |ask_fair_value, status| {
+                bid.status = status;
+                let mut context = ctx(0.0, StrategyMode::Normal, true, vec![bid.clone()]);
+                context.bid_fair_value = Some(number_snapshot(99.95, true));
+                context.ask_fair_value = Some(number_snapshot(ask_fair_value, true));
+                quoter.on_signal_update(&context)
+            };
+            // The ask at 99.98 leaves the kept bid alone.
+            let apart = quote(100.0, ActorOrderStatus::Resting);
+            assert!(
+                apart.contains(&submit_limit(Side::Sell, 99.98)),
+                "{apart:?}"
+            );
+            assert!(
+                !apart.iter().any(|i| matches!(
+                    i,
+                    OrderIntent::Cancel { .. }
+                        | OrderIntent::CancelOrder { .. }
+                        | OrderIntent::CancelAllForActor { .. }
+                )),
+                "{apart:?}"
+            );
+            let met = quote(99.985, ActorOrderStatus::Resting);
+            assert!(
+                matches!(met.as_slice(), [OrderIntent::CancelAllForActor { .. }]),
+                "{met:?}"
+            );
+            // Once its cancel is on the way, only the targets count.
+            let requoted = quote(99.985, ActorOrderStatus::PendingCancel);
+            assert!(
+                requoted.contains(&submit_limit(Side::Sell, 99.97)),
+                "{requoted:?}"
+            );
+        }
+    }
+
+    /// An old order waiting on its cancel is not a quote, so it cannot make
+    /// the quotes look crossed.
+    #[test]
+    fn a_stale_order_does_not_make_negative_edge_quotes_look_crossed() {
+        let mut params = sample_actor_params("Quoter:q1");
+        params.baseline_edge_bps = Some(-2.0);
+        params.prop_skew_entry = 0.0;
+        let mut stale = resting_order(Side::Buy, 100.5, 1000.0);
+        stale.status = ActorOrderStatus::PendingCancel;
+        let mut context = ctx(0.0, StrategyMode::Normal, true, vec![stale]);
+        context.bid_fair_value = Some(number_snapshot(99.0, true));
+        let intents = Quoter::new(params, 0.5).on_signal_update(&context);
+        assert!(
+            intents.contains(&submit_limit(Side::Sell, 99.98)),
+            "{intents:?}"
+        );
     }
 
     #[test]

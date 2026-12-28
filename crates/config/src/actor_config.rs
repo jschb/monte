@@ -54,7 +54,7 @@ pub enum PriceChangeMode {
 }
 
 /// The edge per side in basis points, before position skew: a number, or the
-/// ID of a Signal that gives it.
+/// ID of a Signal that gives it. Either can be negative.
 #[derive(Clone, Debug, PartialEq)]
 pub enum EdgeConfig {
     Fixed(f64),

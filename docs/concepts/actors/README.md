@@ -98,7 +98,7 @@ Both Actor types take these:
 | `valuation` | The fair-value Signal. |
 | `instrument` | The instrument traded. |
 | `quantity` | Order size in base units: a Quoter's resting size, an Aggressor's maximum IOC size. Must be positive, since limits count in multiples of it. |
-| `baseline_edge_bps` | Edge per side, in basis points, before position skew: a non-negative number, or a [Signal](#edge-from-a-signal) for an edge that changes over time. |
+| `baseline_edge_bps` | Edge per side, in basis points, before position skew: a number, or a [Signal](#edge-from-a-signal) for an edge that changes over time. It can be [negative](#negative-edge). |
 | `iterations_max` | Position, in iterations, at which the side that would grow it stops. |
 | `prop_skew_entry` | How much to widen the side that would increase the position (both sides when flat). |
 | `prop_skew_exit` | How much to tighten the side that would reduce the position. |
@@ -138,8 +138,8 @@ exit  = -(prop_skew_exit * p)             # the side that shrinks it
 skew_bid        entry        exit          entry
 skew_ask        exit         entry         entry
 
-bid_edge_bps = baseline_edge_bps * (1 + skew_bid + skew_global_bid)
-ask_edge_bps = baseline_edge_bps * (1 + skew_ask + skew_global_ask)
+bid_edge_bps = baseline_edge_bps + abs(baseline_edge_bps) * (skew_bid + skew_global_bid)
+ask_edge_bps = baseline_edge_bps + abs(baseline_edge_bps) * (skew_ask + skew_global_ask)
 ```
 
 - **The effect is a bias back toward flat.** The Strategy's
@@ -164,16 +164,34 @@ ask_edge_bps = baseline_edge_bps * (1 + skew_ask + skew_global_ask)
 quote wider when recent volatility rises. The Actor uses the Signal's current
 value wherever the formulas above use `baseline_edge_bps`.
 
-- **Set your own bounds.** Nothing limits the Signal's value, and an edge near
-  zero quotes at fair value. Bound it with an [Expression](../../signals/expression.md),
-  such as `Expression("clamp(s0, 1, 10)", [edge])` for 1 to 10 bps. The bounds
-  apply before skew, so a skewed side can still fall outside them.
-- **An unusable value stops trading.** While the Signal is invalid, not finite
-  or negative, the Quoter pulls both sides and the Aggressor sends no orders.
-  A negative edge would bid above fair value and offer below it.
+- **Set your own bounds.** Nothing limits the Signal's value. An edge near zero
+  quotes at fair value, and a [negative one](#negative-edge) quotes through it.
+  Bound it with an [Expression](../../signals/expression.md), such as
+  `Expression("clamp(s0, 1, 10)", [edge])` for 1 to 10 bps. The bounds apply
+  before skew, so a skewed side can still fall outside them.
+- **An unusable value stops trading.** While the Signal is invalid or not
+  finite, the Quoter pulls both sides and the Aggressor sends no orders.
 
 [An edge that follows volatility](../strategies/config.md#an-edge-that-follows-volatility)
 has a full example.
+
+### Negative edge
+
+A negative edge pays to trade: it buys above fair value and sells below it. At
+fair value 100 and `-2` bps, an Actor buys up to 100.02 and sells down to 99.98.
+
+- **Skew still leans toward flat.** It scales with the size of the edge. Long
+  with an entry skew of `0.5` and an exit skew of `0.25`, `-2` bps becomes `-1`
+  bps to buy more and `-2.5` bps to sell.
+- **A Quoter pulls quotes that would cross each other.** Around a single fair
+  value, a negative edge puts the bid above the ask. While its bid would be at
+  or above its ask, the Quoter pulls both, and it quotes again once they
+  uncross. So a negative edge suits a Quoter whose
+  [`bid_valuation` and `ask_valuation`](quoter.md#per-side-valuations) are far
+  enough apart, or one that quotes a single side, such as at its position limit.
+- **Each Quoter checks only its own quotes.** Two Quoters on one instrument can
+  still cross each other.
+- **An Aggressor needs no check.** It has no resting quotes to cross.
 
 ### From edge to price
 

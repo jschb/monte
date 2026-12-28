@@ -83,7 +83,8 @@ class Actor:
 
     `baseline_edge_bps` is a number, or a Signal (or its id) for an edge that
     changes over time. Nothing bounds a Signal's edge, so clamp it with an
-    `Expression`.
+    `Expression`. A negative edge buys above fair value and sells below it, and
+    a Quoter pulls its quotes while that would cross them.
     """
 
     type: str

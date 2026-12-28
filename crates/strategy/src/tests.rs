@@ -2997,9 +2997,15 @@ fn edge_signal_alone_maintains_reprices_pulls_and_restores_quotes() {
 /// A Quoter resting `levels` accepted quotes per side around fair value 100,
 /// at 101 bps when `edge` is the midpoint of `reference_packet`'s book.
 fn edge_signal_engine(mode: &str, levels: usize, edge: &str) -> StrategyEngine {
+    edge_engine(mode, levels, &format!("{edge:?}"), 102.)
+}
+
+/// The same Quoter with `edge` as its JSON `baseline_edge_bps`, and
+/// `reference_ask` as the ask of the first `reference_packet`.
+fn edge_engine(mode: &str, levels: usize, edge: &str, reference_ask: f64) -> StrategyEngine {
     let json = r#"{
         "actors": [{"type":"Quoter","id":"Quoter:q","instrument":"KURU2.MONUSDC",
-            "valuation":"Midpoint:fair","quantity":10,"baseline_edge_bps":"EDGE",
+            "valuation":"Midpoint:fair","quantity":10,"baseline_edge_bps":EDGE,
             "prop_skew_entry":0,"prop_skew_exit":0,"iterations_widen":1,
             "iterations_max":4,"prop_maintain":0.1,"post_only":true,"price_change_mode":"MODE",
             "num_levels":LEVELS,"level_spacing":0.1}],
@@ -3038,12 +3044,12 @@ fn edge_signal_engine(mode: &str, levels: usize, edge: &str) -> StrategyEngine {
     move_reference_engine_fair(&mut engine, 2, 100.);
     let mut quote = || {
         engine
-            .on_market_data_packet(reference_packet(3, Some(102.)))
+            .on_market_data_packet(reference_packet(3, Some(reference_ask)))
             .unwrap()
             .order_requests
     };
     let mut quotes = quote();
-    if edge == "PreviousPacket:edge" {
+    if edge.contains("PreviousPacket:edge") {
         // Its first value appears in cleanup, so the next packet quotes.
         assert!(quotes.is_empty());
         quotes = quote();
@@ -3149,6 +3155,55 @@ fn quotes_return_when_the_edge_signal_recovers_before_its_cancels_are_accepted()
             submits.iter().all(|r| matches!(r, OrderRequest::Submit(_))),
             "{mode}: {submits:?}"
         );
+    }
+}
+
+/// With a negative edge the bid is above fair value 100 and the ask below its
+/// own valuation, so they cross whenever that valuation comes close.
+#[test]
+fn crossed_quotes_return_once_they_uncross_even_while_their_cancels_are_unanswered() {
+    let edge = r#"-100,"bid_valuation":"Midpoint:fair","ask_valuation":"Midpoint:edge""#;
+    for (mode, levels) in [
+        ("modify", 1),
+        ("cancel_and_submit", 1),
+        ("cancel_then_submit", 1),
+        ("submit_then_cancel", 1),
+        ("cancel_and_submit", 2),
+    ] {
+        for accepted in [true, false] {
+            let mut engine = edge_engine(mode, levels, edge, 120.);
+            let mut packet = |ts, ask| {
+                let cycle = engine.on_market_data_packet(reference_packet(ts, Some(ask)));
+                cycle.unwrap().order_requests
+            };
+            // An ask valuation of 101 offers 99.99, below the 101 bid.
+            let cancels = packet(5, 102.);
+            assert_eq!(cancels.len(), 2 * levels, "{mode}");
+            assert!(
+                cancels.iter().all(|r| matches!(r, OrderRequest::Cancel(_))),
+                "{mode}: {cancels:?}"
+            );
+            if !accepted {
+                // Still crossed, so a refused cancel is sent again.
+                let refused = cancels[0].internal_order_id();
+                let retry = answer_cancel(&mut engine, refused, false);
+                assert!(
+                    matches!(retry.as_slice(), [OrderRequest::Cancel(cancel)]
+                        if &cancel.internal_order_id == refused),
+                    "{mode} with {levels} level(s): {retry:?}"
+                );
+                continue;
+            }
+            let mut submits = packet(6, 120.);
+            for cancel in &cancels {
+                submits.extend(answer_cancel(&mut engine, cancel.internal_order_id(), true));
+            }
+            assert_eq!(submits.len(), 2 * levels, "{mode}: {submits:?}");
+            assert!(
+                submits.iter().all(|r| matches!(r, OrderRequest::Submit(_))),
+                "{mode}: {submits:?}"
+            );
+        }
     }
 }
 

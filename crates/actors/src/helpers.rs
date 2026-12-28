@@ -14,7 +14,7 @@ pub(crate) struct EdgePair {
 }
 
 /// One position's contribution to each side's edge, as a proportion of the
-/// unskewed edge.
+/// unskewed edge's size. Positive widens the side, negative tightens it.
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct SkewTerm {
     buy: f64,
@@ -107,11 +107,18 @@ pub(crate) fn skewed_edges(
         )
     });
 
+    // `edge + |edge| * skew`, so skew widens and tightens a negative edge in
+    // the same direction as a positive one.
+    let skewed = |local: f64, global: f64| {
+        if unskewed_edge_bps < 0.0 {
+            unskewed_edge_bps * (1.0 - local - global)
+        } else {
+            unskewed_edge_bps * (1.0 + local + global)
+        }
+    };
     EdgePair {
-        buy_edge_bps: unskewed_edge_bps
-            * (1.0 + local.buy + global.map_or(0.0, |global| global.buy)),
-        sell_edge_bps: unskewed_edge_bps
-            * (1.0 + local.sell + global.map_or(0.0, |global| global.sell)),
+        buy_edge_bps: skewed(local.buy, global.map_or(0.0, |global| global.buy)),
+        sell_edge_bps: skewed(local.sell, global.map_or(0.0, |global| global.sell)),
     }
 }
 
