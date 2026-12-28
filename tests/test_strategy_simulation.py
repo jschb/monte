@@ -1250,7 +1250,8 @@ class StrategySimulationTests(unittest.TestCase):
     def test_a_run_can_end_in_a_recording_gap(self) -> None:
         """The recording loses its book, an empty snapshot, 20 s into a 30 s
         window and never recovers. The strategy quoted until then and cancels at
-        the gap, alone and in a batch. A book that is empty throughout still
+        the gap, alone and in a batch, and the summary says when it lost the
+        book. One that recovers is not listed. A book that is empty throughout still
         fails as never seeded."""
         cargo = shutil.which("cargo")
         if cargo is None:
@@ -1280,12 +1281,15 @@ class StrategySimulationTests(unittest.TestCase):
             feed_settings={feed: {"archive_source": "external"}},
         )
 
-        def run(root: Path, lost_from_ns: int, names: tuple[str, ...]) -> list[SimulationOutput]:
+        def run(
+            root: Path, lost_from_ns: int, names: tuple[str, ...], lost_until_ns: int = end_ns
+        ) -> list[tuple[SimulationOutput, dict[str, Any]]]:
             rows = []
             for seq, timestamp in enumerate(range(init_ns, end_ns, second // 2)):
                 bid = 79_999 - seq % 2
                 book = _book_snapshot([(bid, 1)], [(bid + 2, 1)])
-                rows.append((timestamp, book if timestamp < lost_from_ns else _book_snapshot([], [])))
+                lost = lost_from_ns <= timestamp < lost_until_ns
+                rows.append((timestamp, _book_snapshot([], []) if lost else book))
             archive = root / "market_data"
             _write_avro_ocf(
                 archive / "external/bybit/btcusdtp/default/2026/10/26" / f"{init_ns}_{end_ns + second}.avro",
@@ -1315,12 +1319,14 @@ class StrategySimulationTests(unittest.TestCase):
                     config_json=root / "simulation.json",
                     **settings,
                 )
-            simulation.run(self.REPO_ROOT, cargo=cargo)
-            return outputs
+            summary = simulation.run(self.REPO_ROOT, cargo=cargo).summary
+            summaries = [summary] if len(names) == 1 else [summary["strategies"][name] for name in names]
+            return list(zip(outputs, summaries))
 
         for names in (("single",), ("first", "second")):
             with self.subTest(cases=len(names)), TemporaryDirectory() as tmp:
-                for output in run(Path(tmp), gap_ns, names):
+                for output, summary in run(Path(tmp), gap_ns, names):
+                    self.assertEqual(summary["missing_books"], {feed: {"open_since_ns": gap_ns}})
                     with output.actions_csv.open() as handle:
                         actions = list(csv.DictReader(handle))
                     times = [int(row["timestamp"]) for row in actions]
@@ -1330,6 +1336,9 @@ class StrategySimulationTests(unittest.TestCase):
                         {row["action_type"] for row in actions if int(row["timestamp"]) == gap_ns},
                         {"cancel"},
                     )
+            with self.subTest(cases=len(names), recovers=True), TemporaryDirectory() as tmp:
+                for _, summary in run(Path(tmp), gap_ns, names, lost_until_ns=gap_ns + 5 * second):
+                    self.assertNotIn("missing_books", summary)
             with self.subTest(cases=len(names), seeded=False), TemporaryDirectory() as tmp:
                 with self.assertRaisesRegex(RuntimeError, f"never seeded {feed}"):
                     run(Path(tmp), init_ns, names)

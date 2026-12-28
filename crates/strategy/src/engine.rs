@@ -511,6 +511,13 @@ impl StrategyEngine {
             .needed_books_missing(&self.market_data, market_data)
     }
 
+    /// The needed feeds whose book was missing or crossed at the last cycle,
+    /// each with when it was lost. Only a loss after every feed had been valid
+    /// together counts; [`Self::feeds_never_seeded_in`] covers one before.
+    pub fn missing_books_since(&self) -> BTreeMap<InstrumentId, Timestamp> {
+        self.feed_indices.missing_books_since(&self.market_data)
+    }
+
     #[cfg(feature = "profiling")]
     pub fn set_profiling_enabled(&mut self, enabled: bool) {
         self.profile.set_enabled(enabled);
@@ -1439,6 +1446,10 @@ impl StrategyEngine {
         self.feed_indices
             .track_traded_books(data, self.strategy.actors());
         self.feed_indices.update_instrument_wakeups(data);
+        if self.feeds_seen_valid {
+            self.feed_indices
+                .note_missing_books(data, timestamp, feeds_valid);
+        }
         self.feed_indices
             .instrument_wakeups
             .append(&mut self.strategy.reference_wakeups);

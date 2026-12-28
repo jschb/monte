@@ -18,6 +18,7 @@ use super::{
     spec::{SimulationSpec, SimulationStrategyCaseSpec},
     summary::{
         SimulationRunSummary, SimulationSummary, final_pnl_marks, final_pnl_marks_from_snapshots,
+        missing_books,
     },
 };
 use crate::markouts::FillMarkouts;
@@ -282,6 +283,7 @@ fn run_single_simulation(
     summary.holder_rewards_quote = rewards.as_ref().map(HolderRewards::total_quote);
     summary.ignore_drawdown_limits = spec.ignore_drawdown_limits;
     summary.silent_feeds = handler.feed_silence.stats(|_| true);
+    summary.missing_books = missing_books(&handler.runner.engine);
     Ok(summary)
 }
 
@@ -589,6 +591,7 @@ fn run_multi_simulation(
         summary.silent_feeds = handler
             .feed_silence
             .stats(|instrument| case.reads_feed(instrument));
+        summary.missing_books = missing_books(&case.runner.engine);
         summaries.insert(case.name.clone(), summary);
     }
 
