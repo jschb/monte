@@ -860,7 +860,15 @@ impl StrategyRuntime {
             ActorPhase::Signals,
             |signal_id| fair_values.get(signal_id).cloned(),
             |slot, ctx, _| {
+                // The next packet starts from this edge and sees no change,
+                // so quotes at the old edge must be rechecked now.
                 if slot
+                    .edge_signal
+                    .as_ref()
+                    .is_some_and(|signal_id| signal_changed_for(signal_notifications, signal_id))
+                {
+                    slot.actor.on_signal_update(ctx)
+                } else if slot
                     .valuations()
                     .any(|signal_id| signal_changed_for(signal_notifications, signal_id))
                 {
@@ -936,10 +944,10 @@ impl StrategyRuntime {
                 // A delayed modify left an older quote resting. Recheck it
                 // against the current signal even if no new tick arrives.
                 let reevaluate = evaluate_all
-                    // The reference may have recovered while a cancel was
-                    // pending. Recheck both an absent quote and a surviving
+                    // The reference or edge may have recovered while a cancel
+                    // was pending. Recheck both an absent quote and a surviving
                     // one, including after a retry or a collar-blocked modify.
-                    || (slot.order_reference_price.is_some()
+                    || ((slot.order_reference_price.is_some() || slot.edge_signal.is_some())
                         && cancel_answer_needs_recheck(&owned, &slot.resting_orders))
                     || owned
                         .iter()

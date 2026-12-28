@@ -1,4 +1,4 @@
-//! Names valuation and spread inputs that would move with the strategy's own quotes.
+//! Names valuation and edge inputs that would move with the strategy's own quotes.
 //!
 //! A live venue's book shows our resting orders. An Actor valued with a Signal
 //! that reads a book the strategy quotes sees our quote there, so a quote at
@@ -31,7 +31,7 @@ pub fn warnings(strategy: &StrategyConfig) -> Vec<String> {
                 .collect();
             (!signals.is_empty()).then(|| {
                 let (usage, target) = if actor.fields().edge_signal.is_some() {
-                    ("uses", "valuation or spread")
+                    ("uses", "valuation or edge")
                 } else {
                     ("is valued with", "valuation")
                 };
@@ -47,7 +47,7 @@ pub fn warnings(strategy: &StrategyConfig) -> Vec<String> {
         .collect()
 }
 
-/// Every Signal behind the Actor's valuations and spread.
+/// Every Signal behind the Actor's valuations and edge.
 fn valuation_signals<'a>(
     strategy: &'a StrategyConfig,
     actor: &ActorConfig,
@@ -132,7 +132,7 @@ mod tests {
         let messages = warnings(&config);
         assert_eq!(messages.len(), 1);
         assert!(messages[0].contains("Midpoint:own"));
-        assert!(messages[0].contains("valuation or spread"));
+        assert!(messages[0].contains("valuation or edge"));
     }
 
     #[test]

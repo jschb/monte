@@ -427,7 +427,7 @@ pub struct GlobalSkewParams {
 
 impl ActorParams {
     /// Clamp before applying either position skew. A missing or invalid
-    /// configured spread stops trading just like an invalid valuation.
+    /// configured edge stops trading just like an invalid valuation.
     fn unskewed_edge_bps(&self, ctx: &ActorContext) -> Option<f64> {
         match (&ctx.edge_signal, self.max_edge_bps) {
             (None, None) => Some(self.baseline_edge_bps),

@@ -2936,6 +2936,89 @@ fn edge_signal_alone_maintains_reprices_pulls_and_restores_quotes() {
     );
 }
 
+/// A Quoter resting `levels` accepted quotes per side around fair value 100,
+/// at 101 bps when `edge` is the midpoint of `reference_packet`'s book.
+fn edge_signal_engine(mode: &str, levels: usize, edge: &str) -> StrategyEngine {
+    let json = r#"{
+        "actors": [{"type":"Quoter","id":"Quoter:q","instrument":"KURU2.MONUSDC",
+            "valuation":"Midpoint:fair","quantity":10,"baseline_edge_bps":50,
+            "edge_signal":"EDGE","max_edge_bps":200,
+            "prop_skew_entry":0,"prop_skew_exit":0,"iterations_widen":1,
+            "iterations_max":4,"prop_maintain":0.1,"post_only":true,"price_change_mode":"MODE",
+            "num_levels":LEVELS,"level_spacing":0.1}],
+        "signals": [
+            {"type":"Midpoint","id":"Midpoint:fair","instrument":"COINBASE.MONUSD"},
+            {"type":"Midpoint","id":"Midpoint:edge","instrument":"OKX.MONUSDT"},
+            {"type":"Accumulator","id":"Accumulator:edge","input_signal":"Midpoint:edge",
+                "snap_signal":"Midpoint:edge","invalid_as_zero":false}
+        ],
+        "feeds":[{"instrument":"KURU2.MONUSDC"},{"instrument":"COINBASE.MONUSD"},
+            {"instrument":"OKX.MONUSDT"}],
+        "pnl_monitor_params":{"drawdown_reduce":500,"drawdown_shutdown":1500,
+            "pnl_mark_resume_delay_seconds":0}
+    }"#
+    .replace("MODE", mode)
+    .replace("EDGE", edge)
+    .replace("LEVELS", &levels.to_string());
+    let mut engine = StrategyEngine::from_config(
+        &StrategyConfig::from_json(&json).unwrap(),
+        &RuntimeBuildOptions::new(0.01),
+        &SignalRegistry::with_builtins(),
+    )
+    .unwrap();
+    engine
+        .on_market_data_packet(MarketDataPacket::book_snapshot(BookSnapshot::new(
+            1,
+            "KURU2.MONUSDC",
+            [FeedBookLevel::aggregate(90., 10.)],
+            [FeedBookLevel::aggregate(110., 10.)],
+        )))
+        .unwrap();
+    move_reference_engine_fair(&mut engine, 2, 100.);
+    let quotes = engine
+        .on_market_data_packet(reference_packet(3, Some(102.)))
+        .unwrap()
+        .order_requests;
+    assert_eq!(quotes.len(), 2 * levels, "{mode}");
+    for (i, request) in quotes.iter().enumerate() {
+        engine
+            .on_order_event(OrderEvent::Accepted {
+                timestamp: 4,
+                internal_order_id: request.internal_order_id().clone(),
+                venue_order_id: VenueOrderId::from(format!("v{i}")),
+                transaction_hash: None,
+            })
+            .unwrap();
+    }
+    engine
+}
+
+fn answer_cancel(
+    engine: &mut StrategyEngine,
+    id: &InternalOrderId,
+    accepted: bool,
+) -> Vec<OrderRequest> {
+    let event = if accepted {
+        OrderEvent::CancelAccepted {
+            timestamp: 7,
+            internal_order_id: id.clone(),
+            transaction_hash: None,
+        }
+    } else {
+        OrderEvent::CancelRejected {
+            timestamp: 7,
+            internal_order_id: id.clone(),
+            reason: RejectReason::VenueError("refused".into()),
+            transaction_hash: None,
+        }
+    };
+    engine
+        .on_order_event(event)
+        .unwrap()
+        .order_requests
+        .to_vec()
+}
+
 #[test]
 fn a_refused_cancel_is_retried_while_the_edge_signal_is_invalid() {
     for (mode, levels) in [
@@ -2945,54 +3028,7 @@ fn a_refused_cancel_is_retried_while_the_edge_signal_is_invalid() {
         ("submit_then_cancel", 1),
         ("cancel_and_submit", 2),
     ] {
-        let json = r#"{
-            "actors": [{"type":"Quoter","id":"Quoter:q","instrument":"KURU2.MONUSDC",
-                "valuation":"Midpoint:fair","quantity":10,"baseline_edge_bps":50,
-                "edge_signal":"Midpoint:edge","max_edge_bps":200,
-                "prop_skew_entry":0,"prop_skew_exit":0,"iterations_widen":1,
-                "iterations_max":4,"prop_maintain":0.5,"post_only":true,"price_change_mode":"MODE",
-                "num_levels":LEVELS,"level_spacing":0.1}],
-            "signals": [
-                {"type":"Midpoint","id":"Midpoint:fair","instrument":"COINBASE.MONUSD"},
-                {"type":"Midpoint","id":"Midpoint:edge","instrument":"OKX.MONUSDT"}
-            ],
-            "feeds":[{"instrument":"KURU2.MONUSDC"},{"instrument":"COINBASE.MONUSD"},
-                {"instrument":"OKX.MONUSDT"}],
-            "pnl_monitor_params":{"drawdown_reduce":500,"drawdown_shutdown":1500,
-                "pnl_mark_resume_delay_seconds":0}
-        }"#
-        .replace("MODE", mode)
-        .replace("LEVELS", &levels.to_string());
-        let mut engine = StrategyEngine::from_config(
-            &StrategyConfig::from_json(&json).unwrap(),
-            &RuntimeBuildOptions::new(0.01),
-            &SignalRegistry::with_builtins(),
-        )
-        .unwrap();
-        engine
-            .on_market_data_packet(MarketDataPacket::book_snapshot(BookSnapshot::new(
-                1,
-                "KURU2.MONUSDC",
-                [FeedBookLevel::aggregate(90., 10.)],
-                [FeedBookLevel::aggregate(110., 10.)],
-            )))
-            .unwrap();
-        move_reference_engine_fair(&mut engine, 2, 100.);
-        let quotes = engine
-            .on_market_data_packet(reference_packet(3, Some(102.)))
-            .unwrap()
-            .order_requests;
-        assert_eq!(quotes.len(), 2 * levels, "{mode}");
-        for (i, request) in quotes.iter().enumerate() {
-            engine
-                .on_order_event(OrderEvent::Accepted {
-                    timestamp: 4,
-                    internal_order_id: request.internal_order_id().clone(),
-                    venue_order_id: VenueOrderId::from(format!("v{i}")),
-                    transaction_hash: None,
-                })
-                .unwrap();
-        }
+        let mut engine = edge_signal_engine(mode, levels, "Midpoint:edge");
 
         // The edge's book loses its ask, so every quote is canceled. The venue refuses
         // one cancel, and nothing else happens.
@@ -3017,6 +3053,144 @@ fn a_refused_cancel_is_retried_while_the_edge_signal_is_invalid() {
             "{mode} with {levels} level(s): {retry:?}"
         );
     }
+}
+
+#[test]
+fn quotes_return_when_the_edge_signal_recovers_before_its_cancels_are_accepted() {
+    for (mode, levels) in [
+        ("modify", 1),
+        ("cancel_and_submit", 1),
+        ("cancel_then_submit", 1),
+        ("submit_then_cancel", 1),
+        ("cancel_and_submit", 2),
+    ] {
+        let mut engine = edge_signal_engine(mode, levels, "Midpoint:edge");
+        let mut packet = |ts, ask| {
+            let cycle = engine.on_market_data_packet(reference_packet(ts, ask));
+            cycle.unwrap().order_requests
+        };
+        let cancels = packet(5, None);
+        assert_eq!(cancels.len(), 2 * levels, "{mode}");
+        let mut submits = packet(6, Some(102.));
+        for cancel in &cancels {
+            submits.extend(answer_cancel(&mut engine, cancel.internal_order_id(), true));
+        }
+        assert_eq!(submits.len(), 2 * levels, "{mode}: {submits:?}");
+        assert!(
+            submits.iter().all(|r| matches!(r, OrderRequest::Submit(_))),
+            "{mode}: {submits:?}"
+        );
+    }
+}
+
+#[test]
+fn a_refused_cancel_reprices_the_quote_once_the_edge_signal_has_recovered() {
+    let mut engine = edge_signal_engine("modify", 1, "Midpoint:edge");
+    let mut packet = |ts, ask| {
+        let cycle = engine.on_market_data_packet(reference_packet(ts, ask));
+        cycle.unwrap().order_requests
+    };
+    let cancels = packet(5, None);
+    // The edge returns at 150 bps, while both cancels are unanswered.
+    assert!(packet(6, Some(200.)).is_empty());
+    let refused = cancels[0].internal_order_id();
+    let requests = answer_cancel(&mut engine, refused, false);
+    assert!(
+        matches!(requests.as_slice(), [OrderRequest::Replace(replace)]
+            if &replace.cancel.internal_order_id == refused),
+        "{requests:?}"
+    );
+}
+
+#[test]
+fn a_modify_to_a_new_edge_refused_as_not_live_is_not_resent() {
+    // The answers for a modify's two orders can arrive in separate polls.
+    for poll_size in [1, 2] {
+        let mut engine = edge_signal_engine("modify", 1, "Midpoint:edge");
+        let modifies = engine
+            .on_market_data_packet(reference_packet(5, Some(200.)))
+            .unwrap()
+            .order_requests;
+        assert_eq!(modifies.len(), 2);
+        for request in &modifies {
+            let OrderRequest::Replace(replace) = request else {
+                panic!("{request:?}")
+            };
+            let reason = RejectReason::OrderNotLive("not sent yet".into());
+            let events = replace.replacement().rejected(6, reason, None);
+            for poll in events.chunks(poll_size) {
+                let cycles = engine.on_order_events(poll.to_vec()).unwrap();
+                assert!(
+                    cycles.iter().all(|cycle| cycle.order_requests.is_empty()),
+                    "poll size {poll_size}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn quotes_return_when_the_edge_signal_recovers_before_its_cancels_roll_back() {
+    let mut engine = edge_signal_engine("cancel_and_submit", 1, "Midpoint:edge");
+    let mut packet = |ts, ask| {
+        let cycle = engine.on_market_data_packet(reference_packet(ts, ask));
+        cycle.unwrap().order_requests
+    };
+    let cancels = packet(5, None);
+    assert!(packet(6, Some(102.)).is_empty());
+    let rolled_back = cancels
+        .iter()
+        .map(|cancel| OrderEvent::CancelRejected {
+            timestamp: 7,
+            internal_order_id: cancel.internal_order_id().clone(),
+            reason: RejectReason::BatchRolledBack,
+            transaction_hash: None,
+        })
+        .collect();
+    let retries: Vec<_> = engine
+        .on_order_events(rolled_back)
+        .unwrap()
+        .into_iter()
+        .flat_map(|cycle| cycle.order_requests)
+        .collect();
+    assert_eq!(retries.len(), 2, "{retries:?}");
+    for retry in &retries {
+        assert!(matches!(retry, OrderRequest::Cancel(_)), "{retry:?}");
+        let requests = answer_cancel(&mut engine, retry.internal_order_id(), true);
+        assert!(
+            matches!(requests.as_slice(), [OrderRequest::Submit(_)]),
+            "{requests:?}"
+        );
+    }
+}
+
+#[test]
+fn an_edge_signal_change_at_end_of_packet_reprices_and_pulls_quotes() {
+    // The `Accumulator` adds the reference midpoint at the end of each packet,
+    // so its second packet raises the edge from 101 bps to the 200 bps maximum.
+    let mut engine = edge_signal_engine("cancel_and_submit", 1, "Accumulator:edge");
+    let mut packet = |ts, ask| {
+        let cycle = engine.on_market_data_packet(reference_packet(ts, ask));
+        cycle.unwrap().order_requests
+    };
+    let requests = packet(5, Some(102.));
+    let prices: Vec<_> = requests
+        .iter()
+        .filter_map(|request| match request {
+            OrderRequest::Submit(submit) => Some(submit.price),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(prices, [98.0, 102.0], "{requests:?}");
+    // Without a midpoint the sum is invalid, so both new quotes are canceled.
+    let requests = packet(6, None);
+    assert!(
+        requests.len() == 2
+            && requests
+                .iter()
+                .all(|r| matches!(r, OrderRequest::Cancel(_))),
+        "{requests:?}"
+    );
 }
 
 #[test]
