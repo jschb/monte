@@ -32,30 +32,6 @@ impl fmt::Display for BookReachError {
                 reach,
                 kept_bps,
             } = problem;
-            if reach.needs_uncapped_feed() {
-                write!(f, "signal {signal} leaves out our own orders and ")?;
-                if reach.bps.is_infinite() {
-                    write!(
-                        f,
-                        "reads the {instrument} book with no depth limit, but the feed keeps only \
-                         {kept_bps} bps from the midpoint: leaving our orders out can move the best \
-                         price deeper, so set"
-                    )?;
-                } else {
-                    write!(
-                        f,
-                        "reads the {instrument} book {} bps deep, but the feed keeps only {kept_bps} \
-                         bps from the midpoint: leaving our orders out can move the best price \
-                         deeper, so set",
-                        reach.bps
-                    )?;
-                }
-                write!(
-                    f,
-                    " feed_settings.{instrument}.max_book_depth_bps (0 keeps every level)"
-                )?;
-                continue;
-            }
             write!(f, "signal {signal} reads the {instrument} book ")?;
             if reach.bps.is_infinite() {
                 write!(
@@ -107,10 +83,7 @@ impl MarketDataEngine {
                 let Some(kept_bps) = self.max_book_depth_bps_for(instrument) else {
                     continue;
                 };
-                if reach.needs_uncapped_feed()
-                    || reach.bps > kept_bps
-                    || reach.levels > MIN_RETAINED_LEVELS
-                {
+                if reach.bps > kept_bps || reach.levels > MIN_RETAINED_LEVELS {
                     problems.push(BookReachProblem {
                         signal: signal.id().clone(),
                         instrument: instrument.clone(),
@@ -247,21 +220,8 @@ mod tests {
                 "type": "PriceForRestingQuantity", "levels": levels, "max_depth_bps": 25,
             }))
         };
-        assert_eq!(
-            check(resting(5), json!({})).unwrap_err(),
-            "signal Signal:x leaves out our own orders and reads the COINBASE.BTCUSD book 25 bps \
-             deep, but the feed keeps only 200 bps from the midpoint: leaving our orders out can \
-             move the best price deeper, so set feed_settings.COINBASE.BTCUSD.max_book_depth_bps \
-             (0 keeps every level)"
-        );
-        assert_eq!(check(resting(5), json!({"max_book_depth_bps": 0})), Ok(()));
-        let resting_zero = |levels: usize| {
-            excluding(json!({
-                "type": "PriceForRestingQuantity", "levels": levels, "max_depth_bps": 0,
-            }))
-        };
-        assert_eq!(check(resting_zero(5), json!({})), Ok(()));
-        assert!(check(resting_zero(6), json!({})).is_err());
+        assert_eq!(check(resting(5), json!({})), Ok(()));
+        assert!(check(resting(6), json!({})).is_err());
         assert_eq!(
             check(field(5), json!({})).unwrap_err(),
             "signal Signal:x reads the COINBASE.BTCUSD book 21 levels deep (up to 15 of them in \
@@ -272,43 +232,32 @@ mod tests {
         assert_eq!(check(field(5), json!({"max_book_depth_bps": 0})), Ok(()));
     }
 
+    /// Leaving our orders out does not change how far a depth price may read.
     #[test]
-    fn excluding_depth_prices_with_a_limit_need_an_uncapped_feed() {
-        let size = |bps: f64| {
-            json!({
-                "type": "PriceForSize", "instrument": "COINBASE.BTCUSD",
-                "target_qty": 20.0, "metric": "bid", "max_depth_bps": bps,
-                "exclude_own_orders": true,
-            })
-        };
-        assert_eq!(
-            check(size(200.0), json!({})).unwrap_err(),
-            "signal Signal:x leaves out our own orders and reads the COINBASE.BTCUSD book 200 bps \
-             deep, but the feed keeps only 200 bps from the midpoint: leaving our orders out can \
-             move the best price deeper, so set feed_settings.COINBASE.BTCUSD.max_book_depth_bps \
-             (0 keeps every level)"
-        );
-        assert_eq!(check(size(200.0), json!({"max_book_depth_bps": 0})), Ok(()));
-        assert_eq!(check(size(200.0), json!({"caps_book_depth": false})), Ok(()));
-        assert_eq!(check(size(0.0), json!({})), Ok(()));
-        let notional = json!({
-            "type": "PriceForNotional", "instrument": "COINBASE.BTCUSD",
-            "target_notional": 1000.0, "metric": "ask", "max_depth_bps": 25.0,
-            "exclude_own_orders": true,
-        });
-        assert!(check(notional.clone(), json!({})).is_err());
-        assert_eq!(check(notional, json!({"max_book_depth_bps": 0})), Ok(()));
-        let unlimited = json!({
-            "type": "PriceForSize", "instrument": "COINBASE.BTCUSD",
-            "target_qty": 20.0, "exclude_own_orders": true,
-        });
-        assert_eq!(
-            check(unlimited, json!({})).unwrap_err(),
-            "signal Signal:x leaves out our own orders and reads the COINBASE.BTCUSD book with no \
-             depth limit, but the feed keeps only 200 bps from the midpoint: leaving our orders \
-             out can move the best price deeper, so set \
-             feed_settings.COINBASE.BTCUSD.max_book_depth_bps (0 keeps every level)"
-        );
+    fn excluding_our_orders_keeps_the_depth_limit_of_a_depth_price() {
+        for (kind, target) in [
+            ("PriceForSize", "target_qty"),
+            ("PriceForNotional", "target_notional"),
+        ] {
+            for bps in [Some(0.0), Some(25.0), Some(200.0), Some(300.0), None] {
+                let signal = |exclude: bool| {
+                    let mut signal = json!({
+                        "type": kind, "instrument": "COINBASE.BTCUSD",
+                        "exclude_own_orders": exclude,
+                    });
+                    signal[target] = json!(1000.0);
+                    if let Some(bps) = bps {
+                        signal["max_depth_bps"] = json!(bps);
+                    }
+                    signal
+                };
+                let excluding = check(signal(true), json!({}));
+                assert_eq!(excluding, check(signal(false), json!({})));
+                assert_eq!(excluding.is_ok(), bps.is_some_and(|bps| bps <= 200.0));
+                let uncapped = json!({"max_book_depth_bps": 0});
+                assert_eq!(check(signal(true), uncapped), Ok(()));
+            }
+        }
     }
 
     #[test]

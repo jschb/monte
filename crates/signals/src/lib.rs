@@ -151,16 +151,6 @@ impl BookReach {
             ..Self::BEST
         }
     }
-
-    /// Whether this reach needs a feed that keeps every level.
-    ///
-    /// A walk limited by distance in bps measures that distance from the best
-    /// remaining level after our orders are left out. Our orders can move that
-    /// level deeper into the side the feed trimmed from the original midpoint,
-    /// so a capped feed can hide levels the walk still needs.
-    pub fn needs_uncapped_feed(self) -> bool {
-        self.own_levels > 0 && self.bps > 0.0
-    }
 }
 
 pub trait Signal {

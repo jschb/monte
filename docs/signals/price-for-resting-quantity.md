@@ -58,10 +58,13 @@ without hardcoding a fixed clip size.
   and the levels walked leave ours out. Set it when an Actor is valued with the
   book it quotes: live, our own quote moves the price, which moves the quote
   again. However many levels hold only our orders, the walk goes on to the
-  liquidity behind them. With a positive `max_depth_bps`, the feed must keep
-  every level (`max_book_depth_bps: 0`): leaving our orders out can move the
-  best level deeper than a feed capped from the original midpoint. Recorded
-  books never show our orders, so offline both settings give the same value.
+  liquidity behind them. `max_depth_bps` starting deeper can, rarely, reach past
+  the levels a trimmed feed keeps
+  ([`max_book_depth_bps`](../concepts/strategies/config.md#max_book_depth_bps),
+  200 bps from the midpoint by default). With `max_depth_bps=25`, the best price
+  that is not ours would have to be about 175 bps from the midpoint; the rest of
+  the quantity is then priced at the depth cap. Recorded books never show our
+  orders, so offline both settings give the same value.
 - **Invalid when:** the resting side required by `metric` has fewer than
   `levels` levels.
 
