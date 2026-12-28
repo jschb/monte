@@ -7,7 +7,7 @@
 //! never show this strategy's orders.
 
 use monte_core::Side;
-use monte_feed::FeedBookLevel;
+use monte_feed::{CurveRange, CurveTable, FeedBookLevel};
 
 /// Prices within this relative distance are one level: an order's price and
 /// the book's can differ in the last bits after tick rounding.
@@ -17,6 +17,9 @@ const SAME_PRICE_RELATIVE_TOLERANCE: f64 = 1e-9;
 /// Our orders rest on a handful of levels at most; a side whose kept levels
 /// are all ours is treated as empty.
 const KEPT_LEVELS: usize = 16;
+
+/// The depth of a reader that walks a side until it fills its target.
+pub(crate) const WHOLE_SIDE: usize = usize::MAX;
 
 /// Raw levels a reader of `depth` levels without our orders may need: it
 /// passes over each level that is entirely ours.
@@ -93,6 +96,8 @@ pub(crate) fn same_price(a: f64, b: f64) -> bool {
 pub(crate) struct KeptLevel {
     pub(crate) price: f64,
     pub(crate) quantity: f64,
+    /// The curve range an AMM pool's level covers.
+    pub(crate) curve: Option<CurveRange>,
 }
 
 impl From<&FeedBookLevel> for KeptLevel {
@@ -100,6 +105,17 @@ impl From<&FeedBookLevel> for KeptLevel {
         Self {
             price: level.price,
             quantity: level.quantity(),
+            curve: None,
+        }
+    }
+}
+
+impl KeptLevel {
+    #[inline]
+    pub(crate) fn new(level: &FeedBookLevel, curves: &CurveTable) -> Self {
+        Self {
+            curve: curves.get(level.price),
+            ..level.into()
         }
     }
 }
@@ -108,10 +124,12 @@ impl From<&FeedBookLevel> for KeptLevel {
 fn keep_levels<'a>(
     kept: &mut Vec<KeptLevel>,
     levels: impl IntoIterator<Item = &'a FeedBookLevel>,
+    curves: &CurveTable,
     count: usize,
 ) {
     kept.clear();
-    kept.extend(levels.into_iter().take(count).map(KeptLevel::from));
+    let levels = levels.into_iter().take(count);
+    kept.extend(levels.map(|level| KeptLevel::new(level, curves)));
 }
 
 /// Retain enough raw levels to handle an order-only update, but compute
@@ -137,10 +155,7 @@ impl CachedSide {
             let quantity = level.quantity - own.quantity_at(side, level.price);
             // Ignore rounding residue after removing our whole quantity.
             if quantity > level.quantity * 1e-9 {
-                self.adjusted.push(KeptLevel {
-                    price: level.price,
-                    quantity,
-                });
+                self.adjusted.push(KeptLevel { quantity, ..*level });
                 if self.adjusted.len() == self.depth {
                     break;
                 }
@@ -179,6 +194,7 @@ impl AdjustedBook {
             keep_levels(
                 &mut self.bid.raw,
                 feed.buy_book().levels(),
+                feed.buy_book().curves(),
                 raw_depth(self.bid.depth),
             );
         }
@@ -186,6 +202,7 @@ impl AdjustedBook {
             keep_levels(
                 &mut self.ask.raw,
                 feed.sell_book().levels(),
+                feed.sell_book().curves(),
                 raw_depth(self.ask.depth),
             );
         }

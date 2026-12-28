@@ -215,6 +215,13 @@ mod tests {
             assert_eq!(check(excluding(json!({"type": kind})), json!({})), Ok(()));
         }
         assert_eq!(check(field(4), json!({})), Ok(()));
+        let resting = |levels: usize| {
+            excluding(json!({
+                "type": "PriceForRestingQuantity", "levels": levels, "max_depth_bps": 25,
+            }))
+        };
+        assert_eq!(check(resting(5), json!({})), Ok(()));
+        assert!(check(resting(6), json!({})).is_err());
         assert_eq!(
             check(field(5), json!({})).unwrap_err(),
             "signal Signal:x reads the COINBASE.BTCUSD book 21 levels deep (up to 15 of them in \
