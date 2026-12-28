@@ -606,6 +606,7 @@ Applying trades to the local book reduced combined mean absolute midpoint error
 (`0.1446` to `0.1204 bps`) and improved BTC, SOL, and ZEC; `ETH-USD` was
 slightly worse in this 134-trade sample (`0.1348` to `0.1419 bps`). Accordingly,
 `SourceExchange::trades_lead_the_book` is enabled (`true`) for `BULLET`.
+
 ### BULK
 
 BULK publishes `trades` and `l2Delta` on separate streams with no shared

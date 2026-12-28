@@ -382,7 +382,7 @@ impl SourceExchange {
             | Self::Ondo
             | Self::Qfex => true,
             // ATLAS uses sequence-gated cleaning (`trades_lead_the_book_by_sequence`);
-            // Based and Kalshi are not settled yet.
+            // Based and Kalshi are not measured yet.
             // BULK stays off: subtracting trades left the best bid or ask wrong for
             // longer on its one three-hour weekday recording (see leading-trades.md).
             Self::AftermathPerps

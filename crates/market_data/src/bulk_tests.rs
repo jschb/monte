@@ -124,6 +124,18 @@ fn trades_keep_accounts_fees_reason_codes_and_identical_fills() {
 }
 
 #[test]
+fn trade_without_reason_code_is_rejected() {
+    let missing = TRADE.replace(",\"reason_code\":0", "");
+    assert_ne!(missing, TRADE);
+    let err = match parse(&missing) {
+        Ok(_) => panic!("trade without reason_code parsed"),
+        Err(err) => err,
+    };
+    let rendered = format!("{err:#}");
+    assert!(rendered.contains("missing field `reason_code`"), "{rendered}");
+}
+
+#[test]
 fn subscribe_and_resubscribe_use_bulk_topic_format() {
     let sub = Bulk::subscribe_messages("perp", "1000", None, &["BTC-USD".into()], &mut 1);
     assert_eq!(

@@ -91,7 +91,6 @@ struct Trade<'a> {
     taker: &'a str,
     maker_fee: f64,
     taker_fee: f64,
-    #[serde(default)]
     reason_code: i64,
 }
 
