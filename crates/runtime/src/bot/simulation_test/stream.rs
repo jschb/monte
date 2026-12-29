@@ -85,7 +85,6 @@ impl RecorderStream {
                 | SourceExchange::PendleLob
                 | SourceExchange::Ondo
                 | SourceExchange::Gum
-                | SourceExchange::Bulk
                 | SourceExchange::Qfex
                 | SourceExchange::Upbit
                 | SourceExchange::Other(_)
