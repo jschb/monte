@@ -557,16 +557,29 @@ pub(crate) async fn peek_hour_first_orderbook(
     hour: DateTime<Utc>,
     symbol: &str,
 ) -> Result<Option<OrderbookMessage>> {
-    match client
+    let peeked = peek_hour_orderbook(client, exchange, hour, symbol).await?;
+    Ok(peeked.first_msg)
+}
+
+/// [`peek_hour_first_orderbook`] with the reader, for a caller that needs the
+/// message after it too.
+pub(crate) async fn peek_hour_orderbook(
+    client: &mut CryptoHftDataClient,
+    exchange: &str,
+    hour: DateTime<Utc>,
+    symbol: &str,
+) -> Result<PrefetchedOrderbook> {
+    let path = client
         .fetch_parquet(exchange, hour, symbol, "orderbook")
-        .await?
-    {
-        Some(path) => {
-            let mut reader = OrderbookMessageReader::open(&path, symbol)?;
-            reader.next_message()
-        }
-        None => Ok(None),
-    }
+        .await?;
+    let mut reader = path
+        .map(|path| OrderbookMessageReader::open(&path, symbol))
+        .transpose()?;
+    let first_msg = match reader.as_mut() {
+        Some(reader) => reader.next_message()?,
+        None => None,
+    };
+    Ok(PrefetchedOrderbook { reader, first_msg })
 }
 
 /// Run CryptoHFTData backfill for one resolved Aster USD-M perpetual market.

@@ -2886,6 +2886,127 @@ async fn legacy_extra_snapshot_in_unbroken_chain_is_ignored_for_bybit_and_lighte
     }
 }
 
+/// An hour that opens with an extra snapshot continues the book, whether the
+/// import runs into that hour or ends at it. One that the updates follow, or
+/// that already has the book's ID, is not extra.
+#[tokio::test]
+async fn legacy_snapshot_opening_an_hour_is_ignored_only_when_extra() {
+    for case in SHARED_CASES
+        .iter()
+        .filter(|case| matches!(case.spec.chd_exchange, "bybit" | "lighter"))
+    {
+        let h0 = hour_ns(2026, 10, 4, 12);
+        let h1 = h0 + NS_PER_HOUR;
+        let step = if case.bybit_mode { 1 } else { 5 };
+        let last_good = h1 - 90 * NS_PER_SEC;
+        // The opening snapshot's ID, the ID the next update follows, and
+        // whether the snapshot is extra.
+        for (snapshot_id, follows, extra) in [
+            (999, 100 + step, true),
+            (999, 999, false),
+            (100 + step, 100 + step, false),
+        ] {
+            let label = format!("{} {snapshot_id} {follows}", case.spec.chd_exchange);
+            let tmp = TempDir::new(&format!("hour_snap_{snapshot_id}_{follows}"));
+            let src = tmp.path().join("src");
+            let path = |hour| shared_parquet_path_on(&src, case, "2026-10-04", hour, "orderbook");
+            let snapshot = |at, id| {
+                shared_snap_rows(case.symbol, at, id, &[("100.0", "5.0")], &[("101.0", "5.0")])
+            };
+            let update = |at, follows, size| {
+                shared_upd_rows(case, at, follows + step, follows, &[("100.0", size)], &[])
+            };
+            let mut ob = snapshot(h0, 100);
+            ob.extend(update(last_good, 100, "6.0"));
+            write_orderbook_parquet(&path(12), &ob);
+            let mut ob = snapshot(h1, snapshot_id);
+            ob.extend(update(h1 + NS_PER_SEC, follows, "7.0"));
+            ob.extend(update(h1 + 2 * NS_PER_SEC, follows + step, "8.0"));
+            write_orderbook_parquet(&path(13), &ob);
+            write_orderbook_parquet(
+                &path(14),
+                &snapshot(h1 + NS_PER_HOUR, follows + 2 * step),
+            );
+
+            let breaks = usize::from(!extra && snapshot_id == 999);
+            for (end_ns, updates, skipped) in [
+                (h1 + 30 * NS_PER_SEC, 3, usize::from(extra)),
+                (h1, 1, 0),
+            ] {
+                let out = tmp.path().join(format!("archive_{updates}"));
+                let summary = run_local_shared(&src, &out, case.spec, case.symbol, h0, end_ns)
+                    .await
+                    .unwrap();
+                assert_eq!(summary.extra_snapshots_ignored, skipped, "{label}");
+                assert_eq!(summary.l2_updates_written, updates, "{label}");
+                assert_eq!(summary.chain_breaks, breaks, "{label}");
+                assert_eq!(summary.outages, breaks, "{label}");
+                assert_eq!(
+                    summary.total_outage_ns,
+                    breaks as i64 * (h1 - last_good),
+                    "{label}"
+                );
+            }
+        }
+    }
+}
+
+/// An image of the book has the venue time of the last message in it, so a
+/// replay on venue time doesn't hold the next events until the collector's
+/// clock.
+#[tokio::test]
+async fn shared_venue_book_images_keep_the_last_message_s_venue_time() {
+    for case in SHARED_CASES {
+        let tmp = TempDir::new(&format!("image_time_{}", case.spec.chd_exchange));
+        let src = tmp.path().join("src");
+        let out = tmp.path().join("archive");
+        let h0 = hour_ns(2026, 12, 20, 10);
+        let id = if case.bybit_mode { 101 } else { 105 };
+        let mut ob = shared_snap_rows(case.symbol, h0, 100, &[("100.0", "5.0")], &[("101.0", "5.0")]);
+        let minute = 60 * NS_PER_SEC;
+        ob.extend(shared_upd_rows(case, h0 + 90 * NS_PER_SEC, id, 100, &[("100.0", "6.0")], &[]));
+        write_orderbook_parquet(&shared_parquet_path(&src, case, 10, "orderbook"), &ob);
+        write_orderbook_parquet(
+            &shared_parquet_path(&src, case, 11, "orderbook"),
+            &shared_snap_rows(case.symbol, h0 + NS_PER_HOUR, id, &[("100.0", "6.0")], &[("101.0", "5.0")]),
+        );
+        // Starting inside the hour opens with a seed: the book as of the snapshot.
+        let start = h0 + 30 * NS_PER_SEC;
+        run_local_shared(&src, &out, case.spec, case.symbol, start, h0 + 3 * minute)
+            .await
+            .unwrap();
+        let packets = HistoricalMarketDataReader::new(Some(out))
+            .unwrap()
+            .load_packets(
+                &InstrumentId::new(case.instrument),
+                start as u64,
+                (h0 + 3 * minute) as u64,
+            )
+            .unwrap();
+        let times: Vec<(i64, i64)> = packets
+            .iter()
+            .flat_map(|packet| packet.updates())
+            .map(|update| {
+                let venue_ns = update.header.venue_timestamp_ns.unwrap() as i64;
+                (update.header.timestamp_ns as i64 - h0, venue_ns - h0)
+            })
+            .collect();
+        let sent = 50 * NS_PER_MS;
+        let update = 90 * NS_PER_SEC;
+        assert_eq!(
+            times,
+            [
+                (30 * NS_PER_SEC, -sent),
+                (minute, -sent),
+                (update, update - sent),
+                (2 * minute, update - sent),
+            ],
+            "{}",
+            case.spec.chd_exchange
+        );
+    }
+}
+
 #[tokio::test]
 async fn legacy_reconnect_snapshot_is_not_ignored_for_bybit_and_lighter() {
     for case in SHARED_CASES.iter().filter(|case| {

@@ -7,13 +7,16 @@
 
 use crate::backfill::{
     BackfillConfig, DATA_GAPS_DOC_URL, MarketBackfillSummary, NS_PER_MINUTE, ms_to_ns,
-    next_utc_minute_after, open_hour_orderbook, peek_hour_first_orderbook, utc_hours_covering,
+    next_utc_minute_after, open_hour_orderbook, peek_hour_first_orderbook, peek_hour_orderbook,
+    utc_hours_covering,
 };
 use crate::client::CryptoHftDataClient;
 use crate::parquet_reader::{
-    OrderbookMessage, SnapshotMessage, TradeRow, TradeRowReader, UpdateMessage,
+    OrderbookMessage, OrderbookMessageReader, SnapshotMessage, TradeRow, TradeRowReader,
+    UpdateMessage,
 };
 use anyhow::{Context, Result, ensure};
+use chrono::{DateTime, Utc};
 use monte_core::Side;
 use monte_market_data::level_events::{Level, LevelChange};
 use monte_market_data::local_book::LocalBook;
@@ -231,6 +234,9 @@ struct SharedVenueState {
     emitted_opening_seed: bool,
     next_image_ns: i64,
     min_book_received_ns: Option<i64>,
+    /// Venue time of the last message in `book`. Images of the book carry it,
+    /// so they don't move venue-time replay ahead to the collector's clock.
+    last_book_venue_ns: i64,
     active_outage_start_ns: Option<i64>,
     summary: MarketBackfillSummary,
 }
@@ -283,6 +289,7 @@ impl SharedVenueState {
             emitted_opening_seed: false,
             next_image_ns: next_utc_minute_after(config.write_start_ns),
             min_book_received_ns: None,
+            last_book_venue_ns: 0,
             active_outage_start_ns: None,
             summary: MarketBackfillSummary {
                 exchange: spec.chd_exchange.to_owned(),
@@ -340,9 +347,14 @@ impl SharedVenueState {
         }
     }
 
-    fn current_image_payload(&self) -> TardisPayload {
+    fn write_book_image(&mut self, received_ns: i64, is_minute_image: bool) -> Result<()> {
         let (bids, asks) = self.book.image();
-        TardisPayload::Snapshot { bids, asks }
+        self.write_event(
+            self.last_book_venue_ns,
+            received_ns,
+            TardisPayload::Snapshot { bids, asks },
+            is_minute_image,
+        )
     }
 
     fn ensure_opening_seed(
@@ -360,12 +372,15 @@ impl SharedVenueState {
         if !self.seeded && self.active_outage_start_ns.is_none() {
             self.active_outage_start_ns = Some(self.write_start_ns);
         }
-        let payload = if self.seeded {
-            self.current_image_payload()
-        } else {
-            Self::empty_snapshot_payload()
-        };
-        self.write_event(self.write_start_ns, self.write_start_ns, payload, false)
+        if self.seeded {
+            return self.write_book_image(self.write_start_ns, false);
+        }
+        self.write_event(
+            self.write_start_ns,
+            self.write_start_ns,
+            Self::empty_snapshot_payload(),
+            false,
+        )
     }
 
     fn emit_due_minute_images(
@@ -378,8 +393,7 @@ impl SharedVenueState {
             let image_ns = self.next_image_ns;
             self.next_image_ns += NS_PER_MINUTE;
             if self.seeded && skip_exact_snapshot_at != Some(image_ns) {
-                let payload = self.current_image_payload();
-                self.write_event(image_ns, image_ns, payload, true)?;
+                self.write_book_image(image_ns, true)?;
             }
         }
         Ok(())
@@ -466,6 +480,7 @@ impl SharedVenueState {
     fn might_be_extra_snapshot(&self, snap: &SnapshotMessage) -> bool {
         self.spec.legacy_extra_snapshots
             && self.seeded
+            && self.last_update_id != Some(snap_update_id(snap))
             && snap.received_time_ns < LEGACY_EXTRA_SNAPSHOT_CUTOFF_NS
     }
 
@@ -570,6 +585,7 @@ impl SharedVenueState {
                 self.last_update_id = Some(sid);
                 self.just_seeded = true;
                 self.min_book_received_ns = Some(received_ns);
+                self.last_book_venue_ns = time_ns;
                 if in_window {
                     self.write_event(
                         time_ns,
@@ -604,6 +620,7 @@ impl SharedVenueState {
                         }
                     }
                     self.last_update_id = Some(upd.final_update_id);
+                    self.last_book_venue_ns = time_ns;
                     self.just_seeded = false;
 
                     let valid = match (self.book.best_bid(), self.book.best_ask()) {
@@ -687,8 +704,7 @@ impl SharedVenueState {
     fn finish(mut self) -> Result<MarketBackfillSummary> {
         if !self.emitted_opening_seed && self.seeded {
             self.emitted_opening_seed = true;
-            let payload = self.current_image_payload();
-            self.write_event(self.write_start_ns, self.write_start_ns, payload, false)?;
+            self.write_book_image(self.write_start_ns, false)?;
         }
         self.emit_due_minute_images(self.write_end_ns - 1, None)?;
         self.close_outage_at(self.write_end_ns);
@@ -703,6 +719,57 @@ enum UpdateContinuity {
     Duplicate,
     Apply,
     Gap,
+}
+
+/// `first`, the next book message, or what follows it if it is an extra
+/// snapshot. Also returns a message read ahead from `reader`, if any, which
+/// comes after it. `hour` is the hour `reader` reads.
+async fn skip_extra_snapshot(
+    client: &mut CryptoHftDataClient,
+    state: &SharedVenueState,
+    first: Option<OrderbookMessage>,
+    reader: Option<&mut OrderbookMessageReader>,
+    hour: DateTime<Utc>,
+) -> Result<NextOrderbook> {
+    let next = |message, read_ahead, skipped| NextOrderbook {
+        message,
+        read_ahead,
+        skipped,
+    };
+    let Some(OrderbookMessage::Snapshot(snap)) = &first else {
+        return Ok(next(first, None, false));
+    };
+    if !state.might_be_extra_snapshot(snap) {
+        return Ok(next(first, None, false));
+    }
+    let following = match reader {
+        Some(reader) => reader.next_message()?,
+        None => None,
+    };
+    if following.is_some() {
+        return Ok(if state.snapshot_is_extra(snap, following.as_ref()) {
+            next(following, None, true)
+        } else {
+            next(first, following, false)
+        });
+    }
+    // The snapshot ends its hour. The next one is read again in its turn.
+    let next_hour = hour + chrono::Duration::hours(1);
+    let following =
+        peek_hour_first_orderbook(client, state.spec.chd_exchange, next_hour, &state.symbol)
+            .await?;
+    Ok(if state.snapshot_is_extra(snap, following.as_ref()) {
+        next(None, None, true)
+    } else {
+        next(first, None, false)
+    })
+}
+
+struct NextOrderbook {
+    message: Option<OrderbookMessage>,
+    read_ahead: Option<OrderbookMessage>,
+    /// Whether an extra snapshot was left out.
+    skipped: bool,
 }
 
 /// Run CryptoHFTData backfill for one shared-format venue (Binance, Bybit,
@@ -725,16 +792,22 @@ pub(crate) async fn backfill_shared_market(
             .timestamp_nanos_opt()
             .context("hour timestamp out of range")?;
 
-        let current_ob = match prefetched_ob.take() {
+        let (current_ob, mut buffered_ob) = match prefetched_ob.take() {
             Some(pre) => pre,
             None => {
-                open_hour_orderbook(client, spec.chd_exchange, hour, symbol, &mut state.summary)
-                    .await?
+                let opened = open_hour_orderbook(
+                    client,
+                    spec.chd_exchange,
+                    hour,
+                    symbol,
+                    &mut state.summary,
+                )
+                .await?;
+                (opened, None)
             }
         };
         let mut ob_reader = current_ob.reader;
         let mut next_ob = current_ob.first_msg;
-        let mut buffered_ob: Option<OrderbookMessage> = None;
         if ob_reader.is_none() {
             state.handle_missing_orderbook_hour(hour_start_ns)?;
         }
@@ -789,32 +862,13 @@ pub(crate) async fn backfill_shared_market(
                     },
                 };
                 if let Some(last_good_ns) = seeded_at_ns {
-                    if let Some(OrderbookMessage::Snapshot(snap)) = next_ob.as_ref()
-                        && state.might_be_extra_snapshot(snap)
-                    {
-                        let mut following = match ob_reader.as_mut() {
-                            Some(r) => r.next_message()?,
-                            None => None,
-                        };
-                        let mut following_beyond_hour = false;
-                        if following.is_none() {
-                            let next_hour = hour + chrono::Duration::hours(1);
-                            following = peek_hour_first_orderbook(
-                                client,
-                                spec.chd_exchange,
-                                next_hour,
-                                symbol,
-                            )
-                            .await?;
-                            following_beyond_hour = following.is_some();
-                        }
-                        let is_extra = state.snapshot_is_extra(snap, following.as_ref());
-                        if is_extra {
-                            state.summary.extra_snapshots_ignored += 1;
-                            next_ob = (!following_beyond_hour).then_some(following).flatten();
-                        } else {
-                            buffered_ob = (!following_beyond_hour).then_some(following).flatten();
-                        }
+                    if buffered_ob.is_none() {
+                        let next =
+                            skip_extra_snapshot(client, &state, next_ob, ob_reader.as_mut(), hour)
+                                .await?;
+                        state.summary.extra_snapshots_ignored += usize::from(next.skipped);
+                        next_ob = next.message;
+                        buffered_ob = next.read_ahead;
                     }
                     if let Some(peek) = next_ob.as_ref() {
                         if let Some(is_chain_break) = state.next_ob_breaks_chain(Some(peek)) {
@@ -822,7 +876,7 @@ pub(crate) async fn backfill_shared_market(
                         }
                     } else if hour_idx + 1 < hours.len() {
                         let next_hour = hours[hour_idx + 1];
-                        let pre = open_hour_orderbook(
+                        let mut pre = open_hour_orderbook(
                             client,
                             spec.chd_exchange,
                             next_hour,
@@ -830,23 +884,39 @@ pub(crate) async fn backfill_shared_market(
                             &mut state.summary,
                         )
                         .await?;
+                        let next = skip_extra_snapshot(
+                            client,
+                            &state,
+                            pre.first_msg,
+                            pre.reader.as_mut(),
+                            next_hour,
+                        )
+                        .await?;
+                        state.summary.extra_snapshots_ignored += usize::from(next.skipped);
+                        pre.first_msg = next.message;
                         if let Some(is_chain_break) =
                             state.next_ob_breaks_chain(pre.first_msg.as_ref())
                         {
                             state.begin_outage_at(last_good_ns, is_chain_break)?;
                         }
-                        prefetched_ob = Some(pre);
+                        prefetched_ob = Some((pre, next.read_ahead));
                     } else {
                         let next_hour = hour + chrono::Duration::hours(1);
-                        let peek_msg = peek_hour_first_orderbook(
+                        // Past the requested range, so neither its file nor a
+                        // snapshot skipped in it is counted.
+                        let mut after =
+                            peek_hour_orderbook(client, spec.chd_exchange, next_hour, symbol)
+                                .await?;
+                        let next = skip_extra_snapshot(
                             client,
-                            spec.chd_exchange,
+                            &state,
+                            after.first_msg,
+                            after.reader.as_mut(),
                             next_hour,
-                            symbol,
                         )
                         .await?;
                         if let Some(is_chain_break) =
-                            state.next_ob_breaks_chain(peek_msg.as_ref())
+                            state.next_ob_breaks_chain(next.message.as_ref())
                         {
                             state.begin_outage_at(last_good_ns, is_chain_break)?;
                         }
