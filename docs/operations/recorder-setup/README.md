@@ -36,7 +36,7 @@ Related docs:
 
 | Venues | Missed data |
 | --- | --- |
-| Arcus, ATLAS, Based, Binance, Bitget, Bybit, CDC, Coinbase, EdgeX, Extended, Gate, HelloTrade, Hyperliquid, Kraken, KuCoin, Lighter, OKX, PENDLELOB, Polymarket, QFEX, Travix, Upbit *(live-only)* | Any downtime leaves a permanent gap unless an independent recording covers it. Treat every restart as a data-gap event. |
+| Arcus, ATLAS, Based, Binance, Bitget, BULK, Bullet, Bybit, CDC, Coinbase, EdgeX, Extended, Gate, HelloTrade, Hyperliquid, Kraken, KuCoin, Lighter, OKX, PENDLELOB, Polymarket, QFEX, Travix, Upbit *(live-only)* | Any downtime leaves a permanent gap unless an independent recording covers it. Treat every restart as a data-gap event. |
 | Aftermath Perps, Crystal, KURU2, PENDLE, SLIPSTREAM, UNIV3, UNIV4 *(on-chain)* | Backfillable from chain RPC (blocks on EVM; checkpoints on Sui for Aftermath Perps); see [market data spec](../../reference/market-data-spec/README.md). |
 | Databento | Backfillable from Databento's historical API. |
 | Pyth Pro | Backfillable from Pyth Pro's REST history (`price/range`). |
@@ -75,18 +75,24 @@ disables). The others read it only at startup.
 
 ### Reconnects
 
-Arcus, Binance, Bitget, Bullet, Gate, Gum, Hyperliquid, and KuCoin recover a lost connection
-(closed, reset, or silent past the recorder's limit) in process:
+Arcus, Binance, Bitget, BULK, Bullet, Bybit, Gate, Gum, Hyperliquid, KuCoin,
+Lighter, OKX, and Ondo recover a lost connection (closed, reset, or silent past the recorder's
+limit) in process:
 
 - **No stale book:** each market gets an empty book record at the loss; only
   the new connection's own snapshots (on Binance diff depth, a new REST
   snapshot) seed it again. It subscribes every market, hot-added ones included.
+- **Two connections, one book:** Bybit and OKX read shallow and deep channels
+  over separate connections and merge them. Losing either one replaces both.
+  The pair counts as healthy (below) only if each connection still carried
+  market data 30 s after it opened.
 - **Whole segments:** a reconnect keeps the current 15-minute segment open.
   Rotation and writer error checks continue during backoff and connection attempts.
 - **Backoff:** 250 ms, 500 ms, 1 s, 2 s, 5 s, then 10 s between reconnects in a
   row, starting over after a connection that carried market data (books, book
   changes, tops of book or trades) for 30 s; pings, acknowledgements and empty
-  batches do not count.
+  batches do not count. After Arcus's message rate limit, or a Lighter
+  handshake refused with `429`, the wait is 60 s.
 - **Giving up:** after `WS_RECONNECT_LIMIT` reconnects in a row, on any other
   error, on a handshake refused with a 4xx other than `408` or `429`, or when
   the first connection fails, the recorder exits as before. A shutdown signal
@@ -137,6 +143,7 @@ without a restart; see [Config refresh](#config-refresh).
 | [Based (Atlas)](../../venues/market-data/based.md) | `based_recorder` | `category`, `symbol` | Yes |
 | [Binance](../../venues/market-data/binance.md) | `binance_recorder` | `category`, `symbol` | Yes |
 | [Bitget](../../venues/market-data/bitget.md) | `bitget_recorder` | `category`, `symbol` | Yes |
+| [BULK](../../venues/market-data/bulk.md) | `bulk_recorder` | `symbol` | Yes |
 | [Bullet](../../venues/market-data/bullet.md) | `bullet_recorder` | `symbol` | Yes |
 | [Bybit](../../venues/market-data/bybit.md) | `bybit_recorder` | `category`, `symbol` | Yes |
 | [Coinbase](../../venues/market-data/coinbase.md) | `coinbase_recorder` | `product_id` | Yes |
@@ -222,8 +229,9 @@ HelloTrade uses its own writer and currently requires the
   `<venue>/<category>` exclusively (`usdm` / `linear` / `perp` / `swap` —
   perpetual-futures categories — or Databento's namespace dir), so
   subscriptions run side by side.
-- **Fail-fast disconnects:** exits with an error when the venue closes the
-  websocket so systemd restarts it.
+- **Disconnects:** some recorders [reconnect in process](#reconnects). The
+  others exit with an error when the venue closes the websocket, so systemd
+  restarts them.
 - **Async writers:** rows and rotations queue on bounded writer threads before
   live publishing, keeping the network thread unblocked; write/rotation errors
   stop the recorder, and clean exits flush queued rows.

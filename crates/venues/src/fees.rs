@@ -46,6 +46,12 @@ pub fn default_fee_bps(instrument: &str) -> Option<FeeBps> {
         // indices and metals, pay 1.25 bps taker, and "Group B" coins 10 bps:
         // give those in the simulation spec.
         aster::VENUE => bps(0.0, 4.0),
+        // BULK Growth Mode base tier (docs.bulk.trade/bulk-exchange/fees and
+        // GET /api/v1/feeState, 2026-12-26): 0 bps maker everywhere; 3.5 bps
+        // taker on crypto perps (stocks, ETFs, indices, and commodities pay
+        // 1.5 bps taker — specify in simulation spec). Volume-based maker
+        // rebates are omitted from defaults.
+        crate::bulk::VENUE => bps(0.0, 3.5),
         // docs.based.trade/concepts/fees (U0 base tier, 2026-12): 1.5 bps maker / 4.5 bps taker
         // on perpetuals (matches GET /fapi/v1/commissionRate). Spot is not yet live on Based API.
         based::VENUE if perp => bps(1.5, 4.5),
@@ -223,6 +229,7 @@ mod tests {
             ("BITGET.BTCUSDT", (10.0, 10.0)),
             ("BITGET.BTCUSDTP", (2.0, 6.0)),
             ("BULLET.BTCUSDCP", (0.0, 0.0)),
+            ("BULK.BTCUSDCP", (0.0, 3.5)),
             ("BYBIT.BTCUSDT", (10.0, 10.0)),
             ("CDC.BTCUSD", (25.0, 50.0)),
             ("CDC.BTCUSDP", (2.0, 4.0)),
