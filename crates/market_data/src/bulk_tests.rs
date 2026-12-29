@@ -6,9 +6,11 @@ use crate::sequenced_obu::CategoryApp;
 use crate::test_env::{
     Hangup, Pace, assert_gave_up, assert_live_replay_equivalence, batched_socket,
     captured_envelopes, capturing_nats, frames, parity_signals, reconnect_books,
-    reconnecting_socket, run_until_done, segment_definition, segment_files, serve_json,
-    with_recorder_env,
+    reconnecting_socket, replay_recent, run_until_done, segment_definition, segment_files, serve_json,
+    whole_books, with_recorder_env, write_recorded_instruments,
 };
+use futures_util::{SinkExt, StreamExt};
+use tokio_tungstenite::tungstenite::Message;
 
 const SNAPSHOT: &str = r#"{"type":"l2Delta","data":{"book":{"updateType":"snapshot","symbol":"BTC-USD","levels":[[{"px":85000.0,"sz":1.5,"n":2},{"px":84999.0,"sz":2.0,"n":1}],[{"px":85001.0,"sz":1.0,"n":1},{"px":85002.0,"sz":3.0,"n":2}]],"timestamp":1798077954000000000}},"topic":"l2delta.BTC-USD"}"#;
 const DELTA: &str = r#"{"type":"l2Delta","data":{"book":{"updateType":"delta","symbol":"BTC-USD","levels":[[{"px":85000.0,"sz":0.75,"n":0},{"px":84999.0,"sz":0.0,"n":0}],[{"px":85001.5,"sz":0.5,"n":0}]],"timestamp":1798077954856922173}},"topic":"l2delta.BTC-USD"}"#;
@@ -344,50 +346,159 @@ fn live_and_replay_agree_across_snapshot_deltas_identical_trades_and_reason_code
     );
 }
 
-/// Cutting the connection must clear every book with an empty snapshot, then
-/// reseed from a fresh snapshot, leaving the gap visible in the archive.
+fn book(kind: &str, symbol: &str, bid: f64, timestamp: i64) -> Value {
+    json!({
+        "type": "l2Delta",
+        "data": {"book": {
+            "updateType": kind, "symbol": symbol,
+            "levels": [[{"px": bid, "sz": 1.0, "n": 1}], [{"px": 85005.0, "sz": 1.0, "n": 1}]],
+            "timestamp": timestamp
+        }},
+        "topic": format!("l2delta.{symbol}")
+    })
+}
+
+/// A close, a drop and silence each clear the book in the archive and the live
+/// stream. A delta sent before the new connection's snapshot is ignored.
 #[test]
 fn a_lost_connection_clears_the_book_and_returns_from_a_new_snapshot() {
     let runtime = tokio::runtime::Runtime::new().unwrap();
     let rest = runtime.block_on(serve_json(|_, _| (200, listing())));
-    let base_ns = chrono::Utc::now().timestamp_millis() * 1_000_000;
-    let snap = |bid: f64, ts: i64| {
-        frames([json!({
-            "type": "l2Delta",
-            "data": {"book": {
-                "updateType": "snapshot", "symbol": "BTC-USD",
-                "levels": [[{"px": bid, "sz": 1.0, "n": 1}], [{"px": 85005.0, "sz": 1.0, "n": 1}]],
-                "timestamp": ts
-            }},
-            "topic": "l2delta.BTC-USD"
-        })])
-    };
-    let scripts = vec![
-        (snap(85000.0, base_ns), Hangup::Away),
-        (snap(84995.0, base_ns + 5_000_000), Hangup::Drop),
-    ];
-    let socket = runtime.block_on(reconnecting_socket(1, Pace::Now, scripts));
+    for (first_loss, last_loss, reason) in [
+        (Hangup::Away, Hangup::Drop, "BULK websocket"),
+        (Hangup::Silence, Hangup::Silence, "websocket silent for"),
+    ] {
+        let t = chrono::Utc::now().timestamp_millis() * 1_000_000;
+        let btc = |kind: &str, bid: f64, after: i64| book(kind, "BTC-USD", bid, t + after);
+        let scripts = vec![
+            (
+                frames([btc("snapshot", 85000.0, 0), btc("delta", 85001.0, 1)]),
+                first_loss,
+            ),
+            (
+                frames([
+                    btc("delta", 85002.0, 2),
+                    btc("snapshot", 84995.0, 3),
+                    btc("delta", 84996.0, 4),
+                ]),
+                last_loss,
+            ),
+        ];
+        let socket = runtime.block_on(reconnecting_socket(1, Pace::Now, scripts));
+        let (nats, payloads) = capturing_nats();
+        with_recorder_env(
+            "bulk_reconnect",
+            &[json!({"symbol": "BTC-USD"})],
+            &[
+                ("BULK_REST_URL", Some(&rest)),
+                ("BULK_WS_URL", Some(&socket.url)),
+                ("MARKET_DATA_NATS_URL", Some(&nats)),
+                (RECONNECT_LIMIT_ENV, Some("1")),
+            ],
+            |root| {
+                let result = run_until_done(&runtime, run_from_env);
+                assert_gave_up(result, &socket, 1, reason);
+                let market_data = root.join("market_data");
+                assert_eq!(
+                    reconnect_books(&market_data.join("bulk/perp/events/BTC-USD")),
+                    [
+                        "Snapshot [85000.0]",
+                        "L2Update []",
+                        "Snapshot []",
+                        "Snapshot [84995.0]",
+                        "L2Update []",
+                        "Snapshot []",
+                    ]
+                );
+
+                let name = "BULK.BTCUSDCP";
+                let instrument = monte_core::InstrumentId::from(name);
+                let replay = replay_recent(&market_data, name).unwrap();
+                let live = captured_envelopes(&payloads, name, replay.len());
+                let packets: Vec<_> = live.iter().filter_map(|e| e.packet.clone()).collect();
+                let bids: Vec<_> = whole_books(&packets).into_iter().map(|b| b.0).collect();
+                assert_eq!(bids, [vec![85000.0], vec![], vec![84995.0], vec![]]);
+                assert_live_replay_equivalence(instrument, live, replay, &parity_signals(name));
+            },
+        );
+    }
+}
+
+/// A new connection subscribes every market, including one added after startup.
+#[test]
+fn a_reconnect_subscribes_markets_added_after_startup() {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let mut listed = listing();
+    let mut row = listed[0].clone();
+    row["symbol"] = json!("NVDA-USD");
+    row["baseAsset"] = json!("NVDA");
+    listed.as_array_mut().unwrap().push(row);
+    let rest = runtime.block_on(serve_json(move |_, _| (200, listed.clone())));
+    let listener = runtime
+        .block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))
+        .unwrap();
+    let url = format!("ws://{}", listener.local_addr().unwrap());
+    let markets = [json!({"symbol": "BTC-USD"}), json!({"symbol": "NVDA-USD"})];
     with_recorder_env(
-        "bulk_reconnect",
-        &[json!({"symbol": "BTC-USD"})],
+        "bulk_hot_add",
+        &markets[..1],
         &[
             ("BULK_REST_URL", Some(&rest)),
-            ("BULK_WS_URL", Some(&socket.url)),
+            ("BULK_WS_URL", Some(&url)),
+            ("MARKET_DATA_CONFIG_REFRESH_SECONDS", Some("1")),
             (RECONNECT_LIMIT_ENV, Some("1")),
         ],
         |root| {
-            let result = run_until_done(&runtime, run_from_env);
-            assert_gave_up(result, &socket, 1, "BULK websocket");
-            let rows = reconnect_books(&root.join("market_data/bulk/perp/events/BTC-USD"));
+            let (dir, markets) = (root.to_path_buf(), markets.clone());
+            let venue = runtime.spawn(async move {
+                let t = chrono::Utc::now().timestamp_millis() * 1_000_000;
+                let mut subscribed = Vec::new();
+                for connection in 0..2 {
+                    let (stream, _) = listener.accept().await.unwrap();
+                    let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
+                    subscribed.push(socket.next().await.unwrap().unwrap());
+                    if connection == 0 {
+                        write_recorded_instruments(&dir, &markets);
+                        subscribed.push(socket.next().await.unwrap().unwrap());
+                    } else {
+                        for symbol in ["BTC-USD", "NVDA-USD"] {
+                            let frame = book("snapshot", symbol, 85000.0, t).to_string();
+                            socket.send(Message::Text(frame.into())).await.unwrap();
+                        }
+                    }
+                    let _ = socket.close(None).await;
+                }
+                subscribed
+            });
+            let error = run_until_done(&runtime, run_from_env).expect_err("gave up");
+            assert!(error.to_string().contains("gave up after 1"), "{error:#}");
+
+            let topics = |symbols: &[&str]| -> Value {
+                let pairs: Vec<String> = symbols.iter().map(|s| s.to_string()).collect();
+                Bulk::subscribe_messages("perp", "1000", None, &pairs, &mut 1).remove(0)
+            };
+            let subscribed: Vec<Value> = runtime
+                .block_on(venue)
+                .unwrap()
+                .iter()
+                .map(|m| serde_json::from_str(m.to_text().unwrap()).unwrap())
+                .collect();
             assert_eq!(
-                rows,
+                subscribed,
                 [
-                    "Snapshot [85000.0]",
-                    "Snapshot []",
-                    "Snapshot [84995.0]",
-                    "Snapshot []",
+                    topics(&["BTC-USD"]),
+                    topics(&["NVDA-USD"]),
+                    topics(&["BTC-USD", "NVDA-USD"]),
                 ]
             );
+            for symbol in ["BTC-USD", "NVDA-USD"] {
+                let events = root.join("market_data/bulk/perp/events").join(symbol);
+                assert_eq!(
+                    reconnect_books(&events),
+                    ["Snapshot [85000.0]", "Snapshot []"],
+                    "{symbol}"
+                );
+            }
         },
     );
 }
