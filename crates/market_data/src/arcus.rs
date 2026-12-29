@@ -23,13 +23,16 @@ use monte_core::Side;
 use monte_venues::arcus;
 use serde::Deserialize;
 use serde_json::{Value, json, value::RawValue};
-use std::{future::Future, pin::Pin, time::Duration};
+use std::{borrow::Cow, future::Future, pin::Pin, time::Duration};
 
 /// The most levels a side either book channel sends.
 const DEPTH: u16 = 100;
 /// Arcus allows 100 subscriptions per connection. Each market holds two and
 /// takes a third while its book seeds or refills.
 const MAX_MARKETS: usize = 33;
+/// Arcus allows 1,000 messages a minute per IP address. The rest is for pings,
+/// hot-added markets, and whatever a previous process just sent.
+const MESSAGES_PER_MINUTE: usize = 800;
 
 async fn config() -> Result<ObuConfig> {
     let common = CommonObuEnv::from_env(
@@ -72,6 +75,8 @@ struct Frame<'a> {
     id: Option<&'a str>,
     #[serde(borrow)]
     contents: Option<&'a RawValue>,
+    #[serde(borrow)]
+    message: Option<Cow<'a, str>>,
 }
 
 /// An `OFFLINE` market's subscribe reply has empty contents.
@@ -209,6 +214,30 @@ fn trades(frame: &Frame) -> Result<ParsedMessage<ArcusTradeExtra>> {
     ))
 }
 
+/// A change of the image channel with no book.
+fn images(market: &str, kind: WindowedKind) -> ParsedMessage<ArcusTradeExtra> {
+    ParsedMessage::Windowed(WindowedUpdate {
+        pair: market.into(),
+        kind,
+        market_seq: 0,
+        global_seq: 0,
+        timestamp_ns: 0,
+        bids: Vec::new(),
+        asks: Vec::new(),
+    })
+}
+
+/// The market and state of the image channel, when an error only says that it
+/// already is as requested.
+fn images_unchanged(error: &str) -> Option<(&str, WindowedKind)> {
+    [
+        ("Not subscribed to l2Orderbook:", WindowedKind::ImagesStopped),
+        ("Already subscribed to l2Orderbook:", WindowedKind::ImagesStarted),
+    ]
+    .into_iter()
+    .find_map(|(prefix, kind)| Some((error.strip_prefix(prefix)?, kind)))
+}
+
 fn subject<'a>(frame: &Frame<'a>) -> Result<(&'a str, &'a str)> {
     Ok((
         frame.id.context("Arcus frame without a market")?,
@@ -235,6 +264,7 @@ impl SequencedObuVenue for Arcus {
     // `trades` sends no history on subscribe.
     const FILTER_SUBSCRIPTION_HISTORY: bool = false;
     const MAX_MARKETS: usize = MAX_MARKETS;
+    const MESSAGES_PER_MINUTE: usize = MESSAGES_PER_MINUTE;
     const LABEL: &'static str = "Arcus";
     const VENUE_ID: &'static str = arcus::VENUE;
     const EXCHANGE_KEY: &'static str = "arcus";
@@ -290,6 +320,10 @@ impl SequencedObuVenue for Arcus {
         json!({"type": "ping"})
     }
 
+    fn is_rate_limit(error: &str) -> bool {
+        error.contains("Message rate limit exceeded")
+    }
+
     fn parse_message(text: &str) -> Result<ParsedMessage<ArcusTradeExtra>> {
         let frame: Frame = serde_json::from_str(text)?;
         match (frame.kind, frame.channel) {
@@ -299,17 +333,17 @@ impl SequencedObuVenue for Arcus {
             ("subscribed", Some("l2Orderbook")) => book(&frame, WindowedKind::SubscribeImage),
             // This snapshot can lag the first delta, which `l2Orderbook` covers.
             ("subscribed", Some("l2OrderbookUpdates" | "trades")) => Ok(ParsedMessage::Control),
-            ("unsubscribed", Some("l2Orderbook")) => {
-                Ok(ParsedMessage::Windowed(WindowedUpdate {
-                    pair: frame.id.context("Arcus frame without a market")?.into(),
-                    kind: WindowedKind::ImagesStopped,
-                    market_seq: 0,
-                    global_seq: 0,
-                    timestamp_ns: 0,
-                    bids: Vec::new(),
-                    asks: Vec::new(),
-                }))
-            }
+            ("unsubscribed", Some("l2Orderbook")) => Ok(images(
+                frame.id.context("Arcus frame without a market")?,
+                WindowedKind::ImagesStopped,
+            )),
+            ("error", _) => match frame.message.as_deref().and_then(images_unchanged) {
+                Some((market, kind)) => {
+                    eprintln!("Arcus refused an image request: {text}");
+                    Ok(images(market, kind))
+                }
+                None => Ok(ParsedMessage::Error(text.into())),
+            },
             // The venue keeps retrying and sends `subscribed` once it can.
             ("degraded", _) => {
                 eprintln!("Arcus subscription degraded: {text}");

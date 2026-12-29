@@ -17,16 +17,23 @@
 use crate::level_events::Level;
 use monte_core::Side;
 use std::collections::{BTreeMap, VecDeque};
+use tokio::time::{Duration, Instant};
 
 /// Ask for a new image once a side with levels beyond its known range has
-/// fewer than this many levels.
-const REFILL_BELOW: usize = 80;
+/// fewer than this many levels. Low, so that the deltas do nearly all the work,
+/// but with levels left to last until the images start.
+const REFILL_BELOW: usize = 25;
 /// Deltas held while waiting for an image. At 200 a second this is over a
 /// minute; the oldest are dropped first, so a late image still bridges.
 const MAX_BUFFERED: usize = 16_384;
 /// Images that may fail to bridge before giving up on the connection: 30 s of
 /// them at one every 200 ms.
 const MAX_UNUSABLE_IMAGES: u32 = 150;
+
+/// Least time images stay on once they start. A market whose sides keep thinning
+/// would otherwise send two requests per refill, and a few such markets use up
+/// the venue's message rate limit.
+const MIN_IMAGES_ON: Duration = Duration::from_secs(30);
 
 /// Where a message came from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -36,12 +43,14 @@ pub(crate) enum WindowedKind {
     /// so it never proves that nothing was missed.
     SubscribeImage,
     PeriodicImage,
-    /// The venue has stopped the image channel. Carries no book.
+    /// The image channel is running, or is not. Neither carries a book.
+    ImagesStarted,
     ImagesStopped,
 }
 
 /// The image channel. The venue refuses to stop one it has not started yet, or
-/// to start one it has not stopped yet, so each request waits for the last.
+/// to start one it has not stopped yet, so each request waits for the last. A
+/// refusal says which state the channel is in, and so corrects this one.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Images {
     Off,
@@ -258,6 +267,10 @@ pub(crate) struct WindowedBook {
     /// Levels a refill made known, published with the next delta.
     refilled: (Vec<Level>, Vec<Level>),
     images: Images,
+    /// When images were first seen to be on, since they were last off.
+    images_since: Option<Instant>,
+    /// Whether an image has seeded or refilled the book since they were last off.
+    filled: bool,
     /// The last periodic image's sequence while no delta has arrived.
     quiet_seq: Option<i64>,
     unusable_images: u32,
@@ -272,6 +285,8 @@ impl WindowedBook {
             recent: VecDeque::new(),
             refilled: Default::default(),
             images: Images::Starting,
+            images_since: None,
+            filled: false,
             quiet_seq: None,
             unusable_images: 0,
         }
@@ -291,27 +306,38 @@ impl WindowedBook {
     }
 
     /// Whether to start (`true`) or stop (`false`) the image channel, once per
-    /// change.
-    pub(crate) fn take_image_request(&mut self) -> Option<bool> {
+    /// change. Images stay on for at least [`MIN_IMAGES_ON`], and until one has
+    /// filled the book: new orders alone can take a side back to
+    /// [`REFILL_BELOW`], with nothing to spare.
+    pub(crate) fn take_image_request(&mut self, now: Instant) -> Option<bool> {
         let wanted = self
             .book
             .as_ref()
             .is_none_or(|book| book.bids.thin() || book.asks.thin());
+        let held = self.images == Images::On
+            && now.duration_since(*self.images_since.get_or_insert(now)) >= MIN_IMAGES_ON;
         match (self.images, wanted) {
             (Images::Off, true) => {
                 self.images = Images::Starting;
+                self.images_off();
                 // Deltas buffered for an earlier request need not chain to it.
                 if self.book.is_some() {
                     self.recent.clear();
                 }
                 Some(true)
             }
-            (Images::On, false) => {
+            (Images::On, false) if held && self.filled => {
                 self.images = Images::Stopping;
+                self.images_off();
                 Some(false)
             }
             _ => None,
         }
+    }
+
+    fn images_off(&mut self) {
+        self.images_since = None;
+        self.filled = false;
     }
 
     fn buffers(&self) -> bool {
@@ -320,15 +346,29 @@ impl WindowedBook {
 
     pub(crate) fn apply(&mut self, update: WindowedUpdate) -> WindowedStep {
         match update.kind {
-            WindowedKind::ImagesStopped => {
-                self.images = Images::Off;
+            WindowedKind::ImagesStarted => {
+                // A stop already sent has its own reply to come.
+                if self.images == Images::Starting {
+                    self.images = Images::On;
+                }
                 return WindowedStep::Hold;
             }
-            WindowedKind::SubscribeImage | WindowedKind::PeriodicImage
-                if self.images == Images::Starting =>
-            {
-                self.images = Images::On;
+            WindowedKind::ImagesStopped => {
+                self.images = Images::Off;
+                self.images_off();
+                return WindowedStep::Hold;
             }
+            WindowedKind::SubscribeImage | WindowedKind::PeriodicImage => match self.images {
+                Images::Starting => self.images = Images::On,
+                // A start the venue had not carried out when it refused the stop.
+                // A periodic image is no such sign: it can be one sent before
+                // the stop, and waiting on more would leave the book to run out.
+                Images::Off if update.kind == WindowedKind::SubscribeImage => {
+                    self.recent.clear();
+                    self.images = Images::On;
+                }
+                Images::Off | Images::On | Images::Stopping => {}
+            },
             _ => {}
         }
         match (update.kind, self.book.is_some()) {
@@ -360,6 +400,7 @@ impl WindowedBook {
 
     fn lose(&mut self, reason: String) -> WindowedStep {
         self.book = None;
+        self.filled = false;
         self.recent.clear();
         self.refilled = Default::default();
         self.quiet_seq = None;
@@ -443,6 +484,7 @@ impl WindowedBook {
                     book.asks.ranked(Side::Sell),
                 );
                 self.book = Some(book);
+                self.filled = true;
                 WindowedStep::Image(step)
             }
             _ => {
@@ -488,6 +530,7 @@ impl WindowedBook {
         self.refilled.0.extend(bids);
         self.refilled.1.extend(asks);
         self.book = Some(fresh);
+        self.filled = true;
         self.recent.clear();
         WindowedStep::Hold
     }

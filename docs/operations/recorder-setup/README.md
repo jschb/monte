@@ -75,18 +75,23 @@ disables). The others read it only at startup.
 
 ### Reconnects
 
-Arcus, Binance, Bitget, BULK, Bullet, Gate, Gum, Hyperliquid, and KuCoin recover a lost connection
-(closed, reset, or silent past the recorder's limit) in process:
+Arcus, Binance, Bitget, BULK, Bullet, Bybit, Gate, Gum, Hyperliquid, KuCoin, OKX,
+and Ondo recover a lost connection (closed, reset, or silent past the recorder's
+limit) in process:
 
 - **No stale book:** each market gets an empty book record at the loss; only
   the new connection's own snapshots (on Binance diff depth, a new REST
   snapshot) seed it again. It subscribes every market, hot-added ones included.
+- **Two connections, one book:** Bybit and OKX read shallow and deep channels
+  over separate connections and merge them. Losing either one replaces both.
+  The pair counts as healthy (below) only if each connection still carried
+  market data 30 s after it opened.
 - **Whole segments:** a reconnect keeps the current 15-minute segment open.
   Rotation and writer error checks continue during backoff and connection attempts.
 - **Backoff:** 250 ms, 500 ms, 1 s, 2 s, 5 s, then 10 s between reconnects in a
   row, starting over after a connection that carried market data (books, book
   changes, tops of book or trades) for 30 s; pings, acknowledgements and empty
-  batches do not count.
+  batches do not count. After Arcus's message rate limit, the wait is 60 s.
 - **Giving up:** after `WS_RECONNECT_LIMIT` reconnects in a row, on any other
   error, on a handshake refused with a 4xx other than `408` or `429`, or when
   the first connection fails, the recorder exits as before. A shutdown signal
@@ -223,8 +228,9 @@ HelloTrade uses its own writer and currently requires the
   `<venue>/<category>` exclusively (`usdm` / `linear` / `perp` / `swap` —
   perpetual-futures categories — or Databento's namespace dir), so
   subscriptions run side by side.
-- **Fail-fast disconnects:** exits with an error when the venue closes the
-  websocket so systemd restarts it.
+- **Disconnects:** some recorders [reconnect in process](#reconnects). The
+  others exit with an error when the venue closes the websocket, so systemd
+  restarts them.
 - **Async writers:** rows and rotations queue on bounded writer threads before
   live publishing, keeping the network thread unblocked; write/rotation errors
   stop the recorder, and clean exits flush queued rows.
