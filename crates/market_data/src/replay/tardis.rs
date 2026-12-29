@@ -23,7 +23,7 @@ use super::collect_packets;
 use crate::avro_files::{discover_avro_files, ensure_partition_covers_end};
 use crate::level_events::{Level, LevelChange, is_print};
 use crate::local_book::LocalBook;
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use monte_core::{InstrumentId, Side, Timestamp};
 use monte_engine::{MarketDataPacket, MarketDataUpdate};
 use monte_feed::TradeUpdate;
@@ -39,22 +39,15 @@ use super::{HistoricalReplayProfile, record_replay_avro_read, replay_profile_sta
 /// segment, which Tardis backfill's 1-minute snapshots always reach.
 const SEED_LOOKBACK_NS: i64 = 15 * 60 * 1_000_000_000;
 
-/// Find a Tardis market directory under `<market_data_root>/tardis/<exchange>/events/`
-/// matching `instrument` (by its segment header `market_definition`), or `None` if
-/// no Tardis archive exists for this instrument under `market_data_root`.
-pub(super) fn find_tardis_market_dir(
-    market_data_root: &Path,
-    instrument: &InstrumentId,
-) -> Result<Option<PathBuf>> {
-    let tardis_root = market_data_root.join("tardis");
-    if !tardis_root.is_dir() {
+fn find_market_dir_under(source_root: &Path, instrument: &InstrumentId) -> Result<Option<PathBuf>> {
+    if !source_root.is_dir() {
         return Ok(None);
     }
     let Some((venue, _)) = instrument.as_str().split_once('.') else {
         return Ok(None);
     };
     for ex in TardisExchange::for_monte_venue(venue) {
-        let events_dir = tardis_root.join(ex.as_str()).join("events");
+        let events_dir = source_root.join(ex.as_str()).join("events");
         if !events_dir.is_dir() {
             continue;
         }
@@ -63,6 +56,37 @@ pub(super) fn find_tardis_market_dir(
         }
     }
     Ok(None)
+}
+
+/// Find a Tardis market directory under `<market_data_root>/tardis/<exchange>/events/`
+/// matching `instrument` (by its segment header `market_definition`), or `None` if
+/// no Tardis archive exists for this instrument under `market_data_root`.
+pub(super) fn find_tardis_market_dir(
+    market_data_root: &Path,
+    instrument: &InstrumentId,
+) -> Result<Option<PathBuf>> {
+    find_market_dir_under(&market_data_root.join("tardis"), instrument)
+}
+
+/// Find a shared-format (`tardis_market_event.avsc`) market directory under
+/// either `<market_data_root>/tardis/<exchange>/events/` or
+/// `<market_data_root>/cryptohftdata/<exchange>/events/`. Returns an error if
+/// both sources exist for the same instrument in one archive root.
+pub(super) fn find_shared_market_dir(
+    market_data_root: &Path,
+    instrument: &InstrumentId,
+) -> Result<Option<PathBuf>> {
+    let tardis_dir = find_market_dir_under(&market_data_root.join("tardis"), instrument)?;
+    let chd_dir = find_market_dir_under(&market_data_root.join("cryptohftdata"), instrument)?;
+    match (tardis_dir, chd_dir) {
+        (Some(t), Some(c)) => bail!(
+            "ambiguous archive root for {instrument}: found both {} and {}; keep Tardis and CryptoHFTData archives in separate roots",
+            t.display(),
+            c.display()
+        ),
+        (Some(dir), None) | (None, Some(dir)) => Ok(Some(dir)),
+        (None, None) => Ok(None),
+    }
 }
 
 pub(crate) struct TardisHistoricalSource;

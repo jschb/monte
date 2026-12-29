@@ -16,6 +16,7 @@ Live-only incremental level-book and trade feed for OKX spot and perpetual futur
 | **Units** | Spot in base units; **swaps in contracts** scaled via `instrument-metadata.json` |
 | **Config hot-reload** | Yes — adding instruments to `MARKET_DATA_RECORDED_INSTRUMENTS` takes effect within 60 s |
 | **Tardis support** | [Yes](tardis.md) |
+| **CryptoHFTData support** | [Yes](cryptohftdata.md) (USDT perpetual swaps, separate `chft` archive; contract sizes scaled via `instrument-metadata.json`) |
 
 ::: warning Watch out
 - **Swap sizes are contracts:** replay and live scale `OKX.*P` sizes exclusively via `instrument-metadata.json`. The recorder refuses any swap whose contract value is missing from or differs from `instrument-metadata.json` — add or fix the entry first.

@@ -10,14 +10,14 @@ use std::collections::BTreeMap;
 /// Aggregate levels by price. Prices are positive and finite, so ordering their
 /// IEEE 754 bit patterns orders the prices.
 #[derive(Default)]
-pub(crate) struct LocalBook {
+pub struct LocalBook {
     bids: BTreeMap<u64, f64>,
     asks: BTreeMap<u64, f64>,
 }
 
 impl LocalBook {
     /// Replace the book with a snapshot's levels.
-    pub(crate) fn reset(&mut self, bids: &[Level], asks: &[Level]) {
+    pub fn reset(&mut self, bids: &[Level], asks: &[Level]) {
         self.clear();
         for level in bids {
             set_level(&mut self.bids, level.price, level.size);
@@ -27,14 +27,14 @@ impl LocalBook {
         }
     }
 
-    pub(crate) fn clear(&mut self) {
+    pub fn clear(&mut self) {
         self.bids.clear();
         self.asks.clear();
     }
 
     /// Apply a diff's absolute quantities; zero removes a level, and removing
     /// one the book does not hold is normal.
-    pub(crate) fn apply(&mut self, changes: &[LevelChange]) {
+    pub fn apply(&mut self, changes: &[LevelChange]) {
         for change in changes {
             let side = match change.side {
                 Side::Buy => &mut self.bids,
@@ -45,7 +45,7 @@ impl LocalBook {
     }
 
     /// Every level, best first on each side, as a venue snapshot lists them.
-    pub(crate) fn image(&self) -> (Vec<Level>, Vec<Level>) {
+    pub fn image(&self) -> (Vec<Level>, Vec<Level>) {
         (
             self.bids.iter().rev().map(level).collect(),
             self.asks.iter().map(level).collect(),
@@ -53,17 +53,17 @@ impl LocalBook {
     }
 
     /// Highest bid price currently in the book, if any.
-    pub(crate) fn best_bid(&self) -> Option<f64> {
+    pub fn best_bid(&self) -> Option<f64> {
         self.bids.keys().next_back().copied().map(f64::from_bits)
     }
 
     /// Lowest ask price currently in the book, if any.
-    pub(crate) fn best_ask(&self) -> Option<f64> {
+    pub fn best_ask(&self) -> Option<f64> {
         self.asks.keys().next().copied().map(f64::from_bits)
     }
 
     /// Aggregate quantity at `price` on `side`, or `0.0` when absent.
-    pub(crate) fn size_at(&self, side: Side, price: f64) -> f64 {
+    pub fn size_at(&self, side: Side, price: f64) -> f64 {
         let map = match side {
             Side::Buy => &self.bids,
             Side::Sell => &self.asks,

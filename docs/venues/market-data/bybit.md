@@ -16,6 +16,7 @@ Live-only merged multi-depth level-book and trade feed for Bybit spot and linear
 | **Units** | Base units (no `instrument-metadata.json` entry needed) |
 | **Config hot-reload** | Yes — adding instruments to `MARKET_DATA_RECORDED_INSTRUMENTS` takes effect within 60 s |
 | **Tardis support** | [Yes](tardis.md) |
+| **CryptoHFTData support** | [Yes](cryptohftdata.md) (USDT perpetuals, separate `chft` archive) |
 
 ::: warning Watch out
 - Block and RPI prints reach trade signals in live trading and replay. They leave visible depth unchanged. In simulation, an RPI print [fills only orders priced better than it](../../concepts/simulator-fill-model/level-venues.md#off-book-trades) and clears the queue ahead of them; a block print fills nothing and moves no queue. Prints without either flag retain normal book impact. Every Bybit recording has both flags, except [Tardis backfills](tardis.md#trades-and-book-alignment).

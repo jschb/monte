@@ -116,7 +116,7 @@ day's remote manifest, the list of segments that downloads read:
 | Databento | `backfill.py --exchange db\|xnas\|arcx\|bats\|xnys\|iexg\|edgx` | Timestamps | None for `mbp-1`/`cmbp-1`/`mbp-10`; most recent `20:30 America/New_York` (or `DATABENTO_MBO_SEED_START_NS`) for `mbo` | None |
 | Pyth Pro | `backfill.py --exchange pyth` | Timestamps | None: every fresh quote is a full image | None |
 | Tardis (13 crypto venues, colo `trds`) | `backfill.py --exchange tardis` | Timestamps | Streams `incremental_book_L2` from `00:00 UTC` and writes a seed snapshot at `WRITE_START_NS` + 1-minute periodic snapshots | None |
-| CryptoHFTData (Aster USD-M, colo `chft`) | `backfill.py --exchange cryptohftdata` | Timestamps | Streams hourly `orderbook` Parquet from the start of the opening hour, writes a seed snapshot at `WRITE_START_NS` + 1-minute periodic snapshots | None |
+| CryptoHFTData (Aster, Binance, Bybit, OKX, Bitget USDT perps; Lighter USDC perps; colo `chft`) | `backfill.py --exchange cryptohftdata` | Timestamps | Streams hourly `orderbook` Parquet from the start of the opening hour, writes a seed snapshot at `WRITE_START_NS` + 1-minute periodic snapshots | None |
 | Kuru (retired) | `backfill.py --exchange kuru` | Blocks | See the storage contract in [the market data spec](../../venues/market-data/kuru.md) | None |
 
 - **Kuru (the first protocol) is retired:** nothing records or trades it, and
@@ -226,16 +226,22 @@ PYTHONPATH=src python3 scripts/market_data/backfill.py run \
 
 - **Range:** timestamps. No block, RPC, or checkpoint options.
 - **Data:** CryptoHFTData hourly Parquet files (`orderbook` and `trades`) for
-  Aster USD-M perpetuals (available from midday UTC on September 29, 2025),
-  written in Monte's existing Aster archive format (`aster_market_event.avsc`)
-  under `{MARKET_DATA_ROOT}/aster/events/<SYMBOL>/` with `data_source = cryptohftdata`
-  in each segment header and 1-minute periodic book images. Store in a separate
-  archive (suggested colo `chft`) and never mix with live recordings. Automatic
-  replay fallback is not supported. See [CryptoHFTData](../../venues/market-data/cryptohftdata.md).
+  Aster (`aster_futures`), Binance (`binance_futures`), Bybit (`bybit`),
+  OKX (`okx_futures`), and Bitget (`bitget_futures`) USDT perpetuals, and
+  Lighter (`lighter`) USDC perpetuals. Aster is written in Monte's native Aster
+  format (`aster_market_event.avsc`) under
+  `{MARKET_DATA_ROOT}/aster/events/<SYMBOL>/`; Binance, Bybit, OKX, Bitget, and
+  Lighter are written in Monte's shared format (`tardis_market_event.avsc`)
+  under `{MARKET_DATA_ROOT}/cryptohftdata/<monte_exchange>/events/<SYMBOL>/`,
+  all with `data_source = cryptohftdata` in each segment header and 1-minute
+  periodic book images. Store in a separate archive (suggested colo `chft`) and
+  never mix with live or Tardis recordings in the same root. Automatic replay
+  fallback is not supported. See
+  [CryptoHFTData](../../venues/market-data/cryptohftdata.md).
 - **License:** personal and internal company use only; redistribution is
   prohibited ([terms](https://www.cryptohftdata.com/terms)). Each user downloads
   their own files.
-- **Recorded instruments entry shape:** `{"instruments": [{"exchange": "aster_futures", "symbol": "BTCUSDT"}]}`.
+- **Recorded instruments entry shape:** `{"instruments": [{"exchange": "binance_futures", "symbol": "SOLUSDT"}, {"exchange": "lighter", "symbol": "SOL"}]}` (supports `aster_futures`, `binance_futures`, `bybit`, `okx_futures`, `bitget_futures`, `lighter`).
 
 ```bash
 MARKET_DATA_RECORDED_INSTRUMENTS=/path/to/cryptohftdata-instruments.json \

@@ -1,13 +1,16 @@
 //! CryptoHFTData historical Parquet backfill (`cryptohftdata_backfill`).
 //!
-//! Downloads hourly CryptoHFTData Parquet files for Aster USD-M perpetuals and
-//! writes Monte's existing Aster archive format (`aster_market_event.avsc`)
-//! into a separate archive root (e.g. colo `chft`) with 15-minute segments and
-//! 1-minute book images.
+//! Downloads hourly CryptoHFTData Parquet files for Aster USD-M perpetuals
+//! (written in Monte's existing Aster archive format,
+//! `aster_market_event.avsc`) and Binance, Bybit, OKX, Bitget USDT perpetuals
+//! and Lighter USDC perpetuals (written in Monte's shared format,
+//! `tardis_market_event.avsc`) into a separate archive root (e.g. colo `chft`)
+//! with 15-minute segments and 1-minute book images.
 
 mod backfill;
 mod client;
 mod parquet_reader;
+mod shared_venues;
 #[cfg(test)]
 mod tests;
 
@@ -22,6 +25,7 @@ use monte_market_data::recorder_common::{
     AvroCodecChoice, env_var_any, market_data_root_env, parse_segment_duration_env,
 };
 use monte_venues::aster::{self, MarketId as AsterMarketId};
+use shared_venues::backfill_shared_market;
 use std::env;
 use std::fs;
 use std::path::PathBuf;
@@ -152,11 +156,14 @@ async fn main() -> Result<()> {
     };
 
     let mut aster_ids = Vec::new();
+    let mut shared_entries = Vec::new();
     for entry in &instruments {
-        match SupportedExchange::parse(&entry.exchange)? {
-            SupportedExchange::AsterFutures => aster_ids.push(AsterMarketId {
+        let exchange = SupportedExchange::parse(&entry.exchange)?;
+        match exchange.shared_spec() {
+            None => aster_ids.push(AsterMarketId {
                 symbol: entry.symbol.clone(),
             }),
+            Some(spec) => shared_entries.push((spec, entry.symbol.clone())),
         }
     }
 
@@ -179,6 +186,34 @@ async fn main() -> Result<()> {
                 summary.missing_orderbook_files.len(),
                 summary.missing_trade_files.len(),
                 summary.chain_breaks,
+                summary.outages,
+                summary.total_outage_ns as f64 / 1e9,
+                summary.crossed_books,
+                summary.clamped_book_updates,
+                summary.snapshots_written,
+                summary.minute_images_written,
+                summary.l2_updates_written,
+                summary.trades_written,
+                summary.non_market_trades_dropped,
+            );
+            summaries.push(summary);
+        }
+    }
+
+    if !shared_entries.is_empty() {
+        monte_market_data::archive_lock::claim(&market_data_root.join("cryptohftdata"))?;
+        for (spec, symbol) in &shared_entries {
+            let summary = backfill_shared_market(&mut client, *spec, symbol, &config).await?;
+            eprintln!(
+                "CryptoHFTData backfill {}: hours={}, ob_files={}, tr_files={}, missing_ob={}, missing_tr={}, chain_breaks={}, extra_snapshots_ignored={}, outages={}, total_outage_s={:.3}, crossed_books={}, clamped_book_updates={}, snapshots={}, minute_images={}, l2_updates={}, trades={}, skipped_trades={}",
+                summary.instrument,
+                summary.hours_requested,
+                summary.orderbook_files_loaded,
+                summary.trade_files_loaded,
+                summary.missing_orderbook_files.len(),
+                summary.missing_trade_files.len(),
+                summary.chain_breaks,
+                summary.extra_snapshots_ignored,
                 summary.outages,
                 summary.total_outage_ns as f64 / 1e9,
                 summary.crossed_books,

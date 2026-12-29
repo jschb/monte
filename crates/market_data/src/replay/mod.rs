@@ -858,7 +858,7 @@ impl HistoricalMarketDataReader {
             return result;
         }
         if let Some(partition_root) =
-            tardis::find_tardis_market_dir(&self.market_data_root, instrument)?
+            tardis::find_shared_market_dir(&self.market_data_root, instrument)?
         {
             TardisHistoricalSource.load_packets(
                 &partition_root,

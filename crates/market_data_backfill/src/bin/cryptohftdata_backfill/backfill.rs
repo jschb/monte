@@ -1,9 +1,11 @@
 //! Core CryptoHFTData -> Monte Avro backfill engine.
 //!
-//! Currently supports `aster_futures` (writing Monte's existing Aster archive
-//! format `aster_market_event.avsc` with `data_source = "cryptohftdata"` so
-//! Monte's existing Aster replay reads it with no new reader). Structured via
-//! [`SupportedExchange`] so a second exchange can be added cleanly later.
+//! Supports `aster_futures` (writing Monte's existing Aster archive format
+//! `aster_market_event.avsc`) and the shared-format venues (Binance, Bybit,
+//! OKX, Bitget, Lighter), which write `tardis_market_event.avsc` in
+//! [`crate::shared_venues`]. Every segment carries `data_source =
+//! "cryptohftdata"` so Monte's existing replay readers read it with no new
+//! reader.
 
 use crate::client::CryptoHftDataClient;
 use crate::parquet_reader::{OrderbookMessage, OrderbookMessageReader, TradeRow, TradeRowReader};
@@ -22,22 +24,34 @@ use std::time::Duration;
 
 const NS_PER_MS: i64 = 1_000_000;
 const NS_PER_SECOND: i64 = 1_000_000_000;
-const NS_PER_MINUTE: i64 = 60 * NS_PER_SECOND;
+pub(crate) const NS_PER_MINUTE: i64 = 60 * NS_PER_SECOND;
 const NS_PER_HOUR: i64 = 3_600 * NS_PER_SECOND;
-const DATA_GAPS_DOC_URL: &str = "https://www.cryptohftdata.com/docs/data-gaps-and-corrections";
+pub(crate) const DATA_GAPS_DOC_URL: &str =
+    "https://www.cryptohftdata.com/docs/data-gaps-and-corrections";
 
 /// CryptoHFTData exchanges supported by this backfill binary.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum SupportedExchange {
     AsterFutures,
+    BinanceFutures,
+    Bybit,
+    OkxFutures,
+    BitgetFutures,
+    Lighter,
 }
 
 impl SupportedExchange {
     pub(crate) fn parse(raw: &str) -> Result<Self> {
         match raw {
             "aster_futures" => Ok(Self::AsterFutures),
+            "binance_futures" => Ok(Self::BinanceFutures),
+            "bybit" => Ok(Self::Bybit),
+            "okx_futures" => Ok(Self::OkxFutures),
+            "bitget_futures" => Ok(Self::BitgetFutures),
+            "lighter" => Ok(Self::Lighter),
             other => bail!(
-                "unsupported CryptoHFTData exchange {other:?}; only \"aster_futures\" is supported"
+                "unsupported CryptoHFTData exchange {other:?}; expected one of \
+                 \"aster_futures\", \"binance_futures\", \"bybit\", \"okx_futures\", \"bitget_futures\", \"lighter\""
             ),
         }
     }
@@ -45,12 +59,30 @@ impl SupportedExchange {
     pub(crate) fn as_str(self) -> &'static str {
         match self {
             Self::AsterFutures => "aster_futures",
+            Self::BinanceFutures => "binance_futures",
+            Self::Bybit => "bybit",
+            Self::OkxFutures => "okx_futures",
+            Self::BitgetFutures => "bitget_futures",
+            Self::Lighter => "lighter",
+        }
+    }
+
+    pub(crate) fn shared_spec(self) -> Option<crate::shared_venues::SharedVenueSpec> {
+        use crate::shared_venues::*;
+        match self {
+            Self::AsterFutures => None,
+            Self::BinanceFutures => Some(BINANCE_FUTURES_SPEC),
+            Self::Bybit => Some(BYBIT_SPEC),
+            Self::OkxFutures => Some(OKX_FUTURES_SPEC),
+            Self::BitgetFutures => Some(BITGET_FUTURES_SPEC),
+            Self::Lighter => Some(LIGHTER_SPEC),
         }
     }
 }
 
 /// Entry shape in `MARKET_DATA_RECORDED_INSTRUMENTS`:
-/// `{"instruments": [{"exchange": "aster_futures", "symbol": "BTCUSDT"}]}`.
+/// `{"instruments": [{"exchange": "aster_futures", "symbol": "BTCUSDT"}]}` or
+/// `{"instruments": [{"exchange": "lighter", "symbol": "SOL"}]}`.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct RecordedInstrument {
@@ -67,6 +99,10 @@ pub(crate) struct BackfillConfig {
     pub codec: Codec,
 }
 
+fn is_zero(value: &usize) -> bool {
+    *value == 0
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
 pub(crate) struct MarketBackfillSummary {
     pub exchange: String,
@@ -78,6 +114,8 @@ pub(crate) struct MarketBackfillSummary {
     pub missing_orderbook_files: Vec<String>,
     pub missing_trade_files: Vec<String>,
     pub chain_breaks: usize,
+    #[serde(skip_serializing_if = "is_zero")]
+    pub extra_snapshots_ignored: usize,
     pub outages: usize,
     pub total_outage_ns: i64,
     pub crossed_books: usize,
@@ -107,11 +145,11 @@ pub(crate) fn utc_hours_covering(start_ns: i64, end_ns: i64) -> Result<Vec<DateT
     Ok(hours)
 }
 
-fn next_utc_minute_after(ts_ns: i64) -> i64 {
+pub(crate) fn next_utc_minute_after(ts_ns: i64) -> i64 {
     (ts_ns.div_euclid(NS_PER_MINUTE) + 1) * NS_PER_MINUTE
 }
 
-fn ms_to_ns(ms: i64, label: &str) -> Result<i64> {
+pub(crate) fn ms_to_ns(ms: i64, label: &str) -> Result<i64> {
     ensure!(ms > 0, "non-positive {label} timestamp {ms}ms");
     ms.checked_mul(NS_PER_MS)
         .ok_or_else(|| anyhow::anyhow!("{label} timestamp overflow: {ms}ms"))
@@ -302,10 +340,11 @@ impl AsterMarketState {
                 }
             }
             Some(OrderbookMessage::Update(u)) => {
-                if self
-                    .book
-                    .would_gap(u.first_update_id, u.final_update_id, u.prev_final_update_id)
-                {
+                let (Some(first_id), Some(prev_id)) = (u.first_update_id, u.prev_final_update_id)
+                else {
+                    return Some(true);
+                };
+                if self.book.would_gap(first_id, u.final_update_id, prev_id) {
                     Some(true)
                 } else {
                     None
@@ -387,13 +426,19 @@ impl AsterMarketState {
                     .iter()
                     .map(|[p, q]| [p.as_str(), q.as_str()])
                     .collect();
+                let first_id = upd
+                    .first_update_id
+                    .ok_or_else(|| anyhow::anyhow!("Aster update row missing first_update_id"))?;
+                let prev_id = upd.prev_final_update_id.ok_or_else(|| {
+                    anyhow::anyhow!("Aster update row missing prev_final_update_id")
+                })?;
                 let event = AsterEvent::depth(
                     &upd.symbol,
                     upd.event_time_ms,
                     upd.transaction_time_ms,
-                    upd.first_update_id,
+                    first_id,
                     upd.final_update_id,
-                    upd.prev_final_update_id,
+                    prev_id,
                     bids,
                     asks,
                 );
@@ -466,12 +511,12 @@ impl AsterMarketState {
     }
 }
 
-struct PrefetchedOrderbook {
-    reader: Option<OrderbookMessageReader>,
-    first_msg: Option<OrderbookMessage>,
+pub(crate) struct PrefetchedOrderbook {
+    pub(crate) reader: Option<OrderbookMessageReader>,
+    pub(crate) first_msg: Option<OrderbookMessage>,
 }
 
-async fn open_hour_orderbook(
+pub(crate) async fn open_hour_orderbook(
     client: &mut CryptoHftDataClient,
     exchange: &str,
     hour: DateTime<Utc>,
@@ -506,7 +551,7 @@ async fn open_hour_orderbook(
 /// Peek at only the first orderbook message of `hour` (used past the end of the
 /// requested range to detect an outage crossing the final hour boundary) without
 /// writing anything or counting the file in `MarketBackfillSummary`.
-async fn peek_hour_first_orderbook(
+pub(crate) async fn peek_hour_first_orderbook(
     client: &mut CryptoHftDataClient,
     exchange: &str,
     hour: DateTime<Utc>,

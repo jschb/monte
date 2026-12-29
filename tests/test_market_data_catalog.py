@@ -767,6 +767,64 @@ class MarketDataCatalogTests(unittest.TestCase):
                     f"missing manifest for {venue}.{symbol}",
                 )
 
+    def test_cryptohftdata_shared_format_partitions_catalog_all_venues(self) -> None:
+        cases = [
+            ("binance-futures", "SOLUSDT", "BINANCE", "SOLUSDTP"),
+            ("bybit", "SOLUSDT", "BYBIT", "SOLUSDTP"),
+            ("okex-swap", "SOL-USDT-SWAP", "OKX", "SOLUSDTP"),
+            ("bitget-futures", "SOLUSDT", "BITGET", "SOLUSDTP"),
+            ("lighter", "SOL", "LIGHTER", "SOLUSDCP"),
+        ]
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            market_data_root = root / "market_data"
+            catalog_root = root / "catalog"
+            for monte_exchange, raw_symbol, venue, symbol in cases:
+                definition = json.dumps(
+                    {
+                        "schema_version": 1,
+                        "instrument": f"{venue}.{symbol}",
+                        "tardis_exchange": monte_exchange,
+                        "tardis_symbol": raw_symbol,
+                        "kind": "perp",
+                    }
+                ).encode("utf-8")
+                write_file(
+                    market_data_root
+                    / "cryptohftdata"
+                    / monte_exchange
+                    / "events"
+                    / raw_symbol
+                    / "2026"
+                    / "12"
+                    / "01"
+                    / "100_200.avro",
+                    _avro_header(
+                        {
+                            "market_definition": definition,
+                            "data_source": b"cryptohftdata",
+                        }
+                    ),
+                )
+
+            summary = build_catalog(
+                market_data_root=market_data_root,
+                catalog_root=catalog_root,
+            )
+            self.assertEqual(summary.cataloged_segments, len(cases))
+            for _, _, venue, symbol in cases:
+                self.assertTrue(
+                    (
+                        catalog_root
+                        / venue
+                        / symbol
+                        / "default"
+                        / "2026-12-01"
+                        / "manifest.json"
+                    ).exists(),
+                    f"missing manifest for {venue}.{symbol}",
+                )
+
     def test_slipstream_depth3_partition_returns_none(self) -> None:
         with TemporaryDirectory() as tmp:
             segment = write_file(

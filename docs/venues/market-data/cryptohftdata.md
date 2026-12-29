@@ -1,15 +1,32 @@
-# CryptoHFTData Backfill (Aster)
+# CryptoHFTData Backfill
 
 Use [CryptoHFTData](https://www.cryptohftdata.com/) to download free historical
-Aster USD-M perpetual futures market data (available from midday UTC on
-September 29, 2025) and replay it through Monte's existing Aster reader.
+USDT perpetual futures market data for **Aster**, **Binance**, **Bybit**,
+**OKX**, and **Bitget**, and USDC perpetuals for **Lighter**, and replay it
+through Monte's existing readers without a new schema.
 
-`cryptohftdata_backfill` writes Monte's standard Aster archive format
-([`aster_market_event.avsc`](../../../crates/market_data/schemas/aster_market_event.avsc))
-into a **separate archive** (suggested colo name: `chft`, analogous to `trds`
-for [Tardis](tardis.md)). Never mix CryptoHFTData files with live Aster
-recordings. Automatic replay fallback (`fallback_colos`) is not supported for
-CryptoHFTData; Monte's fallback path currently supports `trds` only.
+| CryptoHFTData `exchange` | Symbol format | Monte instrument | Archive path under `MARKET_DATA_ROOT` | Continuity rule | Snapshot |
+| --- | --- | --- | --- | --- | --- |
+| `aster_futures` | `<BASE>USDT` | `ASTER.<BASE>USDTP` | `aster/events/<SYMBOL>/` | `prev_final_update_id == prev` | 500 levels/side on reconnect; ~1,000–2,170 total hourly |
+| `binance_futures` | `<BASE>USDT` | `BINANCE.<BASE>USDTP` | `cryptohftdata/binance-futures/events/<SYMBOL>/` | `prev_final_update_id == prev` | Varies; may include scattered far prices |
+| `bybit` | `<BASE>USDT` | `BYBIT.<BASE>USDTP` | `cryptohftdata/bybit/events/<SYMBOL>/` | `final_update_id == prev + 1` | Up to 50 levels/side |
+| `okx_futures` | `<BASE>-USDT-SWAP` | `OKX.<BASE>USDTP` | `cryptohftdata/okex-swap/events/<SYMBOL>/` | `prev_final_update_id == prev` | Up to 400 levels/side |
+| `bitget_futures` | `<BASE>USDT` | `BITGET.<BASE>USDTP` | `cryptohftdata/bitget-futures/events/<SYMBOL>/` | `prev_final_update_id == prev` | Up to 200 levels/side |
+| `lighter` | `<BASE>` | `LIGHTER.<BASE>USDCP` | `cryptohftdata/lighter/events/<SYMBOL>/` | `prev_final_update_id == prev` | Whole book |
+
+- **Aster** is written in Monte's native Aster format
+  ([`aster_market_event.avsc`](../../../crates/market_data/schemas/aster_market_event.avsc))
+  (data available from midday UTC on September 29, 2025).
+- **Binance, Bybit, OKX, Bitget, and Lighter** are written in Monte's shared
+  format ([`tardis_market_event.avsc`](../../../crates/market_data/schemas/tardis_market_event.avsc))
+  under `cryptohftdata/<monte_exchange>/events/<SYMBOL>/`, and replayed by the
+  existing shared reader (`crates/market_data/src/replay/tardis.rs`).
+- Store all CryptoHFTData files in a **separate archive** (suggested colo name:
+  `chft`, analogous to `trds` for [Tardis](tardis.md)). Never mix CryptoHFTData
+  files with live recordings or Tardis files in the same archive root; replay
+  stops with an error if both `tardis/` and `cryptohftdata/` exist for the same
+  market in one root. Automatic replay fallback (`fallback_colos`) is not
+  supported for CryptoHFTData (`trds` only).
 
 ::: warning License and redistribution
 CryptoHFTData allows personal and internal company use only. Its
@@ -18,6 +35,41 @@ republishing, or redistributing the data, with no exception for small samples.
 Each user must download their own files; Monte provides only the importer.
 Never commit CryptoHFTData files or excerpts to git, fixtures, docs, or PRs.
 :::
+
+## What This Data Is Good For — and What It Isn't
+
+CryptoHFTData is useful for mid-price, spread, and trade-flow research,
+multi-venue signal prototyping, and coarse backtests when live or Tardis
+archives are unavailable. Keep original receive timestamps as recorded —
+`cryptohftdata_backfill` does not reorder them (aside from the narrow
+post-reconnect clamping rule below).
+
+**Do not rely on CryptoHFTData archives for:**
+
+1. **Exact queue position:** CryptoHFTData's collector sits about 120 ms from
+   the Tokyo matching engines (~117–136 ms median book delay) and receives
+   trades and books over separate connections. By receive time, the book update
+   arrived before its matching trade in 3.4%–4.6% of matched Aster trades,
+   6%–35% of matched Binance/Bybit/OKX/Bitget trades (highest on Bybit), and
+   15.4% of matched Lighter SOL trades on Dec 23 (17.5% on DOGE). In addition,
+   CryptoHFTData does not include the separate fast best-price (`book_ticker` /
+   `bbo-tbt` / Lighter `ticker`) streams present in live and Tardis archives.
+2. **Comparing arrival times with recordings made elsewhere:** Receive
+   timestamps (`receivedTimestampNs`) reflect CryptoHFTData's collector
+   location in Europe. Data reaches it about 120 ms after it reaches Tokyo, and
+   those receive timestamps cannot be compared with Tokyo or US recordings for
+   cross-venue lead–lag studies.
+3. **Fast reactions:** Because events arrive about 120 ms after they reach the
+   Tokyo matching engines, a strategy reacting to these timestamps is about
+   120 ms behind colocated participants. Archives are not suitable for studying
+   colocated or sub-120 ms reactions, and simulated orders run on receive time
+   inherit that delay.
+4. **Depth beyond what each snapshot covers:** Each exchange's snapshot depth
+   is bounded (up to 50 levels/side on Bybit, 200 on Bitget, 400 on OKX).
+   Binance and Aster snapshots vary and include scattered far prices, leaving
+   Aster `BTCUSDT` complete only to roughly 140 bps from mid on Dec 23; see
+   [Depth Far from the Price](#depth-far-from-the-price). Signals or strategies
+   that depend on deeper book levels should not rely on CryptoHFTData archives.
 
 ## How CryptoHFTData Differs from Monte's Live Aster Recorder
 
@@ -80,13 +132,87 @@ mid price. Within 100 basis points, the book had 310 ask levels against 394 in t
 new snapshot, but only 3% less total value. No reconnect that day happened while
 the price was outside the range, so that case is not measured.
 
+## Shared-Venue Notes
+
+- **Symbol mapping:** Binance, Bybit, and Bitget accept `<BASE>USDT` and map it
+  to `<VENUE>.<BASE>USDTP`; OKX accepts `<BASE>-USDT-SWAP` and maps it to
+  `OKX.<BASE>USDTP`; Lighter accepts the bare base symbol `<BASE>` and maps it
+  to `LIGHTER.<BASE>USDCP` (USDC perpetual). All mapping is offline with no
+  exchange REST calls. Spot names such as `ETH_USDC`, lowercase or malformed
+  bases, and Lighter names with a quote suffix are rejected. Like Aster, book
+  updates are accepted at any price; the book is cleared only if a side is empty
+  or the best bid crosses the best ask, never by an outer-price limit.
+- **Binance non-`MARKET` trades:** Every Binance trade whose `order_type` is
+  not `MARKET` (including `0`/`0`/`NA` placeholder rows, `RPI`, `ADL`, and
+  `INSURANCE_FUND`) is skipped and counted in `non_market_trades_dropped`,
+  matching `binance_recorder`.
+- **Bybit continuity:** Bybit continuity checks `final_update_id == prev + 1`;
+  `last_update_id` is a separate counter and is not used. Its hourly snapshot
+  carries both counters; the importer takes the chain ID from `final_update_id`.
+- **Lighter continuity and book:** Lighter continuity checks
+  `prev_final_update_id == previous final_update_id`; `last_update_id` is a
+  different counter and is ignored. Its snapshot is the whole book. In the
+  files checked, each hour's opening snapshot continued from the previous
+  hour's last update, so hour boundaries join without a gap.
+- **Lighter trades:** `liquidation` rows are kept. Zero-price `deleveraging`
+  rows are archived too, matching `lighter_recorder`, and replay drops trades
+  without a positive price and size. The aggressor side comes from
+  `is_buyer_maker` (a maker ask means a buy), as in the live recorder.
+- **Empty snapshots (`side = noop`):** CryptoHFTData publishes an empty snapshot
+  as one row with `side = noop` and zero price and quantity for Binance, OKX,
+  and Aster futures (not for Bybit or Lighter). The importer clears the book
+  and starts an outage until the next real snapshot, just as for any other
+  reconnect. Before October 5, 2026, 16:00 UTC, those files left empty snapshots
+  out completely, so an old book can stay in place too long.
+- **OKX contract sizes (`quantity_multiplier`):** CryptoHFTData stores OKX
+  perpetual swap order book and trade quantities in **contracts**, and
+  `cryptohftdata_backfill` archives them unchanged. Replay automatically scales
+  them to base units using `quantity_multiplier` in
+  `crates/market_data/config/instrument-metadata.json` (for example,
+  `OKX.MONUSDTP` has `quantity_multiplier: 10` so `1` archived contract replays
+  as `10` MON; `OKX.SOLUSDTP` has `quantity_multiplier: 1`). Ensure any OKX
+  swap you replay has an accurate entry there; see
+  [OKX Market Data — Units](okx.md#instruments).
+- **OKX sequence resets:** If `final_update_id` moves backward without a new
+  snapshot, the importer treats it as an outage and clears the book until the
+  next snapshot.
+
+### Files from Before October 5, 2026, 16:00 UTC
+
+CryptoHFTData changed its files at that hour; see their
+[data gaps and corrections](https://www.cryptohftdata.com/docs/data-gaps-and-corrections).
+Older files need these caveats:
+
+- **Extra snapshots on Bybit and Lighter:** Older Bybit and Lighter files can
+  contain snapshots that are not part of the update chain. When the update after
+  such a snapshot continues from the update before it, the importer ignores the
+  snapshot, counts it in `extra_snapshots_ignored`, and keeps the book. If the
+  next update does not continue from before the snapshot, the snapshot is
+  treated as a real reconnect (chain break and outage) as usual. This check
+  applies only to snapshots received before the cutoff.
+- **Lighter book `event_time` was the collector's clock:** Before the cutoff,
+  Lighter's book `event_time` was the collector's clock, not Lighter's. Those
+  files cannot be used on venue time (including `clock = "venue"` and
+  venue-time simulation); receive timestamps remain the collector's receive
+  time.
+- **Lighter liquidation trades were missing:** Older Lighter files do not
+  contain liquidation trades.
+
 ## Populate a `chft` Archive
 
-Create a recorded-instruments JSON file naming each Aster USD-M perpetual to
-import (`exchange` must be `"aster_futures"`):
+Create a recorded-instruments JSON file naming each perpetual to import:
 
 ```json
-{"instruments": [{"exchange": "aster_futures", "symbol": "BTCUSDT"}]}
+{
+  "instruments": [
+    {"exchange": "aster_futures", "symbol": "BTCUSDT"},
+    {"exchange": "binance_futures", "symbol": "SOLUSDT"},
+    {"exchange": "bybit", "symbol": "SOLUSDT"},
+    {"exchange": "okx_futures", "symbol": "SOL-USDT-SWAP"},
+    {"exchange": "bitget_futures", "symbol": "SOLUSDT"},
+    {"exchange": "lighter", "symbol": "SOL"}
+  ]
+}
 ```
 
 Run the standard [backfill workflow](../../operations/data-backfill/README.md#cryptohftdata)
@@ -96,8 +222,8 @@ into a dedicated archive root (for example `/data/market_data/chft`):
 MARKET_DATA_RECORDED_INSTRUMENTS=./cryptohftdata-instruments.json \
 PYTHONPATH=src python3 scripts/market_data/backfill.py run \
   --exchange cryptohftdata \
-  --start 2026-12-23T03:00:00Z \
-  --end 2026-12-23T04:00:00Z \
+  --start 2026-12-01T00:00:00Z \
+  --end 2026-12-01T01:00:00Z \
   --market-data-root /data/market_data/chft \
   --segment-seconds 900
 ```
@@ -108,11 +234,14 @@ Each finalized Avro segment is written to:
 MARKET_DATA_ROOT/   # e.g. /data/market_data/chft
   aster/
     events/<SYMBOL>/YYYY/MM/DD/<segment_start_ns>_<segment_end_ns>.avro
+  cryptohftdata/
+    <binance-futures|bybit|okex-swap|bitget-futures|lighter>/
+      events/<SYMBOL>/YYYY/MM/DD/<segment_start_ns>_<segment_end_ns>.avro
 ```
 
-Every segment header embeds `data_source = cryptohftdata` alongside the standard
-Aster `market_definition` and `exchange = aster` headers so replay and catalog
-tools identify the instrument without extra configuration.
+Every segment header embeds `data_source = cryptohftdata` alongside
+`market_definition` so replay and catalog tools identify the instrument without
+extra configuration.
 
 ## Gaps, Chain Checks, and Rate Limits
 
@@ -121,18 +250,22 @@ tools identify the instrument without extra configuration.
   logged and counted in the summary. Check
   [CryptoHFTData Data Gaps and Corrections](https://www.cryptohftdata.com/docs/data-gaps-and-corrections)
   for known outages.
-- **Visible book gaps & outage lookahead:** The importer looks ahead in the
-  orderbook stream (including across hour boundaries within the requested
-  window). Whenever a reconnect/chain-break snapshot, update gap, or missing
-  hourly `orderbook` file follows, it emits an empty `Snapshot` invalidation row
-  immediately after the last good update — before any 1-minute images during the
-  silence — so an old book is never carried forward through an outage. The
-  summary reports `outages` and `total_outage_ns`.
-- **Update chain continuity:** The importer reuses Aster's `Book` and USD-M
-  sequence checks (`pu == previous u`) within and across hour boundaries. A
-  sequence break clears the book until the next `snapshot` reseeds it.
+- **Update chain continuity (Aster):** The importer reuses Aster's `Book` and
+  USD-M sequence checks (`pu == previous u`) within and across hour boundaries.
+  A sequence break clears the book until the next `snapshot` reseeds it.
   Non-`MARKET` trades (such as liquidations or ADL) are dropped, matching
   `aster_recorder`.
+- **Visible book gaps & outage lookahead:** The importer looks ahead in the
+  orderbook stream (including across hour boundaries, and peeking at the first
+  message of the hour after the requested range without writing from it or
+  counting it in file totals). Whenever a reconnect/chain-break snapshot,
+  update gap, or missing hourly `orderbook` file follows, it emits an empty
+  `Snapshot` invalidation row immediately after the last good update — before
+  any 1-minute images during the silence — so an old book is never carried
+  forward through an outage. The summary reports `outages` and
+  `total_outage_ns`. When a range ends at the newest available hour, the next
+  hour's file does not exist yet, so the import records a very short outage at
+  the end; re-importing that same range later may need `--overwrite`.
 - **Re-running into an existing archive:** Repeated runs produce identical
   segment filenames, decoded Avro metadata, and decoded records, but
   `apache_avro::Writer` serializes Avro header metadata from a `HashMap` whose
@@ -142,20 +275,52 @@ tools identify the instrument without extra configuration.
   `--overwrite` to `backfill.py run` to replace the segments in the archive.
 - **Rate limits and caching:** Without an account, CryptoHFTData allows 60 file
   downloads per minute. `cryptohftdata_backfill` defaults to 50 requests/minute,
-  honors `Retry-After` on HTTP 429, stops immediately on HTTP 403/418/451,
-  validates each downloaded Parquet file in a temporary path before moving it
-  into the local cache, and never logs or saves temporary signed redirect URLs.
+  honors `Retry-After` on HTTP 429 (capped at 300 s), stops immediately on HTTP
+  403/418/451, validates each downloaded Parquet file in a temporary path before
+  moving it into the local cache, and never logs or saves temporary signed
+  redirect URLs.
 
 ## Simulation
 
-Execution simulation is **not supported** for Aster on either receive time or
-venue time. See [Aster Market Data — Simulation](aster.md#simulation).
+- **Aster:** execution simulation is **not supported** on either receive time
+  or venue time. See [Aster Market Data — Simulation](aster.md#simulation).
+- **Binance, Bybit, OKX, Bitget, and Lighter:** replay through Monte's standard
+  `Levels` simulator, subject to the collector latency, trade-order, and
+  missing-BBO caveats above. For Lighter, the CryptoHFTData files contain only
+  Lighter's batched `order_book` stream; the faster per-nonce `ticker` BBO feed
+  present in Monte's live recordings since 2026-12-13 is not included.
+  - **Use `ConstantReceive` (`clock = "receive"`, the default):** because
+    CryptoHFTData's collector sits about 120 ms from the exchanges,
+    `ConstantVenue` adds that ~120 ms collector transit to every order's
+    effective submit/cancel delay. Choose `ConstantReceive` unless you
+    specifically want to model a strategy running ~120 ms from the exchanges.
+  - **`trades_lead_the_book`:** CryptoHFTData archives do not include Binance's
+    `bookTicker` or Bitget's `books1` BBO stream, so trades can still arrive
+    ahead of the conflated depth updates even though Monte's live-recording
+    defaults leave `trades_lead_the_book` off on those two venues. In one hour
+    of `SOLUSDT` on Dec 1 (`14:00` UTC), setting `trades_lead_the_book: true`
+    reduced average mid-price error against the next book update by **11.9%**
+    on Binance (`$0.00771` → `$0.00680`, 141,534 trades) and **22.0%** on
+    Bitget (`$0.01002` → `$0.00781`, 18,693 trades). That is one hour of one
+    market; test the setting on your own market. Bybit and OKX keep
+    `trades_lead_the_book` enabled by default.
+  - **Lighter:** We have not measured whether subtracting trades helps. By
+    receive time, the batched `order_book` update arrived before its matching
+    trade in 15.4% of matched SOL trades on Dec 23 (17.5% on DOGE); in the rest
+    the trade arrived first. CryptoHFTData files include only Lighter's
+    `order_book` stream, not its faster per-nonce `ticker` BBO feed.
+  - **Lighter tick size and minimum size:** the shared-format Lighter
+    definition does not carry Lighter's tick size or order minimums. Set
+    `tick_sizes`, `size_steps`, and `min_order_notionals` in the simulation
+    config from Lighter's `orderBooks` metadata (for SOL: tick and size step
+    `0.001`, minimum notional `10` USDC, minimum base `0.055` SOL); otherwise
+    the simulator falls back to `default_tick_size` and applies no minimum.
 
 ## Configuration
 
 | Variable | Required | Default | Notes |
 | --- | --- | --- | --- |
-| `MARKET_DATA_RECORDED_INSTRUMENTS` | Yes | *(none)* | Path to JSON listing `{"exchange": "aster_futures", "symbol": "..."}` entries |
+| `MARKET_DATA_RECORDED_INSTRUMENTS` | Yes | *(none)* | Path to JSON listing `{"exchange": "...", "symbol": "..."}` entries |
 | `MARKET_DATA_SEGMENT_SPOOL` | Yes | *(none)* | Segment spool path, or `none` for local/unregistered runs |
 | `WRITE_START_NS` / `WRITE_END_NS` | Yes | *(none)* | Inclusive start and exclusive end in Unix epoch nanoseconds (set by `backfill.py`) |
 | `SEGMENT_SECONDS` | No | `900` | UTC-aligned segment window in seconds |
@@ -163,5 +328,5 @@ venue time. See [Aster Market Data — Simulation](aster.md#simulation).
 | `CRYPTOHFTDATA_API_URL` | No | `https://api.cryptohftdata.com/download` | Download endpoint (also accepts `file:///path` for local files) |
 | `CRYPTOHFTDATA_CACHE_DIR` | No | `$XDG_CACHE_HOME/monte/cryptohftdata` | Directory for validated hourly Parquet cache |
 | `CRYPTOHFTDATA_RATE_LIMIT_PER_MIN` | No | `50` | Must be `< 60` (unauthenticated API limit is 60/min) |
-| `ASTER_REST_URL` | No | `https://fapi.asterdex.com` | Used to resolve Aster `exchangeInfo` market definitions |
-| `CRYPTOHFTDATA_EXCHANGE_INFO_PATH` | No | *(none)* | Optional local `exchangeInfo` JSON file for offline runs |
+| `ASTER_REST_URL` | No | `https://fapi.asterdex.com` | Used only for `aster_futures` `exchangeInfo` market definitions |
+| `CRYPTOHFTDATA_EXCHANGE_INFO_PATH` | No | *(none)* | Optional local `exchangeInfo` JSON file for offline `aster_futures` runs |

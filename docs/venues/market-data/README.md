@@ -20,11 +20,11 @@ recorder.
 | [Aster](aster.md) | Off-chain | Unknown | Levels (diffs) | No local cleaning | Yes ([CryptoHFTData](cryptohftdata.md)) | Signals only | No |
 | [ATLAS](atlas.md) | Off-chain (Zero) | Tokyo | Levels (diffs + BBO) | Sequence-gated | Live-only | Yes (Levels) | [Yes](../order-entry/atlas.md) |
 | [Based (Atlas)](based.md) | Off-chain (Zero) | Tokyo | Levels (diffs) | No local cleaning | Live-only | Yes (Levels) | [Yes](../order-entry/based.md) |
-| [Binance](binance.md) | CEX | Tokyo (AWS `ap-northeast-1`) | Levels (diffs + BBO) | Book leads | Yes ([Tardis](tardis.md)) | Yes (Levels) | [Yes](../order-entry/binance.md) |
-| [Bitget](bitget.md) | CEX | Tokyo (AWS `ap-northeast-1`) | Levels (diffs + BBO) | No local cleaning | Yes ([Tardis](tardis.md)) | Yes (Levels) | No |
+| [Binance](binance.md) | CEX | Tokyo (AWS `ap-northeast-1`) | Levels (diffs + BBO) | Book leads | Yes ([Tardis](tardis.md), [CryptoHFTData](cryptohftdata.md) perps) | Yes (Levels) | [Yes](../order-entry/binance.md) |
+| [Bitget](bitget.md) | CEX | Tokyo (AWS `ap-northeast-1`) | Levels (diffs + BBO) | No local cleaning | Yes ([Tardis](tardis.md), [CryptoHFTData](cryptohftdata.md) perps) | Yes (Levels) | No |
 | [Bullet](bullet.md) | Bullet (Solana rollup) | Tokyo | Levels (top 100 diffs + snapshots) | Trades lead | Yes (`data.bullet.xyz`) | Yes (Levels) | No |
 | [BULK](bulk.md) | BULK | Unknown | Levels (`l2Delta`, no sequence) | No local cleaning | Live-only | Signals only | No |
-| [Bybit](bybit.md) | CEX | Tokyo (AWS `ap-northeast-1`) | Levels (diffs) | Trades lead | Yes ([Tardis](tardis.md)) | Yes (Levels) | [Yes](../order-entry/bybit.md) |
+| [Bybit](bybit.md) | CEX | Tokyo (AWS `ap-northeast-1`) | Levels (diffs) | Trades lead | Yes ([Tardis](tardis.md), [CryptoHFTData](cryptohftdata.md) perps) | Yes (Levels) | [Yes](../order-entry/bybit.md) |
 | [Coinbase](coinbase.md) | CEX | N. Virginia (AWS `us-east-1`) | Levels (diffs) | No local cleaning | Yes ([Tardis](tardis.md)) | Yes (Levels) | [Yes](../order-entry/coinbase.md) |
 | [Crypto.com (CDC)](cdc.md) | CEX | Tokyo (AWS `ap-northeast-1`) | Levels (diffs) | Trades lead | Yes ([Tardis](tardis.md)) | Yes (Levels) | No |
 | [EdgeX](edgex.md) | Off-chain | Unknown | Levels (depth 200) | Trades lead | Live-only | Yes (Levels) | [Yes](../order-entry/edgex.md) |
@@ -36,8 +36,8 @@ recorder.
 | [Kraken](kraken.md) | CEX | London (Equinix) | Levels (diffs) | Trades lead | Yes ([Tardis](tardis.md)) | Yes (Levels) | [Yes](../order-entry/kraken.md) |
 | [Kraken Futures](kraken-futures.md) | CEX | Unverified | Levels (diffs) | Mixed | No | Yes (Levels) | [Yes](../order-entry/kraken-futures.md) |
 | [KuCoin](kucoin.md) | CEX | Tokyo (AWS `ap-northeast-1`) | Levels (diffs) | No local cleaning | Yes ([Tardis](tardis.md)) | Yes (Levels) | No |
-| [Lighter](lighter.md) | Lighter | Tokyo | Levels (diffs + BBO) | Book leads | Yes ([Tardis](tardis.md)) | Yes (Levels) | [Yes](../order-entry/lighter.md) |
-| [OKX](okx.md) | CEX | Tokyo (AWS `ap-northeast-1`) | Levels (diffs) | Trades lead | Yes ([Tardis](tardis.md)) | Yes (Levels) | [Yes](../order-entry/okx.md) |
+| [Lighter](lighter.md) | Lighter | Tokyo | Levels (diffs + BBO) | Book leads | Yes ([Tardis](tardis.md), [CryptoHFTData](cryptohftdata.md) perps) | Yes (Levels) | [Yes](../order-entry/lighter.md) |
+| [OKX](okx.md) | CEX | Tokyo (AWS `ap-northeast-1`) | Levels (diffs) | Trades lead | Yes ([Tardis](tardis.md), [CryptoHFTData](cryptohftdata.md) perps) | Yes (Levels) | [Yes](../order-entry/okx.md) |
 | [Pendle V2 AMM (PENDLE)](pendle.md) | many | N/A | Levels (AMM curve) | Atomic | Yes (RPC) | Yes (PendleAmm, IOC only) | No |
 | [Pendle LOB](pendle-lob.md) | Off-chain (many) | N/A | Levels (images) | No local cleaning | Live-only | Yes (PendleLob) | No |
 | [Phoenix Eternal (PHOENIX)](phoenix.md) | Solana | N/A | Levels (end-of-slot L2 images) | No local cleaning | Yes (`history/v1/`) | Yes (Levels) | [Yes](../order-entry/phoenix.md) |
@@ -58,7 +58,7 @@ recorder.
 | [Pyth Pro](pyth.md) *(price feed)* | Off-chain | N/A | Top of book (aggregate, no sizes) | No trades | Yes (Pyth Pro) | Signals only | No |
 | [Kuru](kuru.md) *(retired; archived data only)* | Monad | N/A | Order by order | Atomic | Archived only | Yes (OrderByOrder) | No |
 
-[Tardis.dev](tardis.md) provides historical backfills for 13 crypto venues. Replay can use its archive to fill gaps in primary recordings for 11 of them. [CryptoHFTData](cryptohftdata.md) provides separate historical backfills for Aster USD-M perpetuals (no automatic fallback).
+[Tardis.dev](tardis.md) provides historical backfills for 13 crypto venues. Replay can use its archive to fill gaps in primary recordings for 11 of them. [CryptoHFTData](cryptohftdata.md) provides separate historical backfills for Aster, Binance, Bitget, Bybit, Lighter, and OKX perpetuals (no automatic fallback).
 
 *Matching engine locations reflect public venue documentation, AWS IP ranges, or latency probes and can change when venues migrate infrastructure. `N/A` marks on-chain venues, multi-venue composites, and price-feed aggregators.*
 

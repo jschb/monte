@@ -51,6 +51,7 @@ class ExchangeBackfillDefinition:
     # The variable that tells the writer which archive a staged run will be
     # promoted into, so it can check what is recorded there.
     archive_root_env: str | None = None
+    extra_data_subdirs: tuple[str, ...] = ()
 
 
 EXCHANGES: dict[str, ExchangeBackfillDefinition] = {
@@ -168,8 +169,11 @@ EXCHANGES: dict[str, ExchangeBackfillDefinition] = {
         writer_finalizes_segments=True,
         package=BACKFILL_PACKAGE,
     ),
-    # CryptoHFTData historical hourly Parquet files (Aster USD-M perpetuals),
-    # written in Monte's Aster archive format under a separate colo (e.g. `chft`).
+    # CryptoHFTData historical hourly Parquet files (Aster USD-M perpetuals in
+    # native `aster/` format, plus Binance, Bybit, OKX, and Bitget USDT
+    # perpetuals and Lighter USDC perpetuals in shared `tardis_market_event.avsc`
+    # format under `cryptohftdata/<exchange>/`), archived under a separate colo
+    # (e.g. `chft`).
     "cryptohftdata": ExchangeBackfillDefinition(
         exchange="cryptohftdata",
         binary="cryptohftdata_backfill",
@@ -178,6 +182,7 @@ EXCHANGES: dict[str, ExchangeBackfillDefinition] = {
         block_based=False,
         writer_finalizes_segments=True,
         package=BACKFILL_PACKAGE,
+        extra_data_subdirs=("cryptohftdata",),
     ),
     "kuru": ExchangeBackfillDefinition(
         exchange="kuru",
@@ -541,12 +546,22 @@ def execute_backfill_plan(
 
     promotion = None
     if not plan.request.skip_promote:
-        promotion = promote_closed_segments(
-            staging_market_data_root=plan.staging_market_data_root,
-            target_market_data_root=plan.request.market_data_root,
-            exchange_subdir=plan.definition.data_subdir,
-            overwrite=plan.request.overwrite,
-        )
+        subdirs = (plan.definition.data_subdir, *plan.definition.extra_data_subdirs)
+        active = [
+            s for s in subdirs if (plan.staging_market_data_root / s).exists()
+        ] or [plan.definition.data_subdir]
+        copied_all: list[str] = []
+        skipped_all: list[str] = []
+        for subdir in active:
+            part = promote_closed_segments(
+                staging_market_data_root=plan.staging_market_data_root,
+                target_market_data_root=plan.request.market_data_root,
+                exchange_subdir=subdir,
+                overwrite=plan.request.overwrite,
+            )
+            copied_all.extend(part.copied)
+            skipped_all.extend(part.skipped_existing)
+        promotion = PromotionResult(copied=tuple(copied_all), skipped_existing=tuple(skipped_all))
 
     catalog = None
     uploaded_actions = None

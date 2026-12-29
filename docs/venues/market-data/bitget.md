@@ -16,6 +16,7 @@ Live-only incremental level-book and trade feed for Bitget spot and USDT-settled
 | **Units** | Base units (`BASE_UNIT_VENUES`; no `instrument-metadata.json` entry needed) |
 | **Config hot-reload** | Yes — adding instruments to `MARKET_DATA_RECORDED_INSTRUMENTS` takes effect within 60 s |
 | **Tardis support** | [Yes](tardis.md) |
+| **CryptoHFTData support** | [Yes](cryptohftdata.md) (USDT perpetuals, separate `chft` archive) |
 
 ::: warning Watch out
 - **Reverse-chronological trade batches:** Both SBE and JSON send `publicTrade` arrays newest first. Avro and NATS retain this order. Live and replay parsers reverse each marked batch before the Engine applies it.

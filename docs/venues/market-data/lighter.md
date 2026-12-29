@@ -11,11 +11,12 @@ Live-only full-book delta and trade feed for Lighter perpetual and spot markets.
 | **Same-event correlation** | **Yes for trade vs. trade and book vs. book; no for book vs. trade** — trades archive `askOrderId`, `bidOrderId`, `askAccountId`, `bidAccountId`, and `txHash` (linking fills from the same aggressive taker order); `ticker` and `order_book` share `nonce` in `sourceSequence` (with `beginNonce` archived on `order_book`); Lighter also sends the `nonce` on each trade message, but the recorder does not archive it yet. |
 | **Venue time ⇒ distinct event** | **No** — 50 ms `order_book` deltas (`last_updated_at`) lag trades (`transaction_time`), both can fall back to message/receive time, and some trades carry timestamps seconds before arrival. |
 | **Clock** | Replay on receive time; venue timestamps and `nonce`/trade ID preserved (`supports_venue_time`: **yes**) |
-| **Seeding & backfill** | No minute book snapshots — late joiners seed after 30 level updates; **live-only** (no backfill) |
+| **Seeding & backfill** | No minute book snapshots — late joiners seed after 30 level updates; the live recorder has no backfill, but perpetuals can be imported from [CryptoHFTData](cryptohftdata.md) into a separate `chft` archive |
 | **Simulation & trading** | `Levels` queue model (level changes, 15 ms book lead) · [Lighter Order Entry](../order-entry/lighter.md) *(perps only)* |
 | **Units** | Base units (markets with size `multiplier != 1` are refused; no `instrument-metadata.json` entry needed) |
 | **Config hot-reload** | Yes — editing `MARKET_DATA_RECORDED_INSTRUMENTS` adds new markets without a restart |
 | **Tardis support** | [Yes](tardis.md) |
+| **CryptoHFTData support** | [Yes](cryptohftdata.md) (perpetuals only, separate `chft` archive; whole-book snapshots, no `ticker` BBO stream) |
 
 ::: warning Watch out
 - **No minute book snapshots (late joiners never get a full image):** Lighter sends a snapshot only on subscribe, so a consumer that joins later seeds from 30 level updates and never holds a book it can prove complete (slower and shallower in quiet markets).
@@ -58,13 +59,21 @@ Live-only full-book delta and trade feed for Lighter perpetual and spot markets.
 
 ## Gaps and Validity
 
-- **Live-only:** a stopped recorder leaves a gap; only an independent recording can fill it.
+- **Live-only:** a stopped recorder leaves a gap; only an independent recording can fill it. For perpetuals, [CryptoHFTData](cryptohftdata.md) is a separate historical source (own `chft` archive, no automatic fallback).
 - **Nonce continuity check:** on each `update/order_book`, the recorder verifies that `begin_nonce` equals the previous book message's `nonce` (ignoring stale or duplicate updates with `nonce <= previous nonce`). On a mismatch it logs a warning, emits an empty-snapshot unseed marker, drops further updates until a fresh venue snapshot arrives, and unsubscribes and resubscribes `order_book/{market_index}`. Three consecutive gaps on one market without a contiguous update exit the recorder with an error so systemd restarts it.
 - **Disconnects:** when the websocket closes, errors, or is silent for 60 s, the recorder [reconnects in process](../../operations/recorder-setup/README.md#reconnects): it unseeds every book with an empty `Snapshot`, resubscribes every market, and writes on into the open segments. If a reconnect's handshake is refused with HTTP 429, it waits 60 s before the next attempt, so the one-minute rate-limit window clears. A 429 on the first connection, or an error frame at any time, exits instead, and the service waits 65 s before restarting.
 - **Trades across a reconnect:** Lighter sends each market's last 50 trades and last 50 liquidations on every subscribe. The recorder keeps only those with a trade ID above the last one it received, so trades missed while disconnected are recovered without repeats. They carry their original venue time but a later receive time. A market with more trades than that before its `trade` subscription is sent still loses the oldest. On 2026-12-29, 50 trades covered about 8 s on BTC and 36 minutes on MON.
 - **Request pacing:** Lighter [allows 200 client messages per minute](https://docs.lighter.xyz/developers/reference/rate-limits) from one address, not counting websocket ping frames. The recorder sends at most 150 subscription requests per minute, counted across reconnects. It subscribes each market's `order_book` and `trade` in market index order, then every `ticker`. With 20 markets, the last book and trades are requested after about 16 s and the last `ticker` after about 24 s.
 - **No re-seed for late joiners:** because Lighter sends a snapshot only on subscribe and the recorder publishes no minute image, a consumer that joins later seeds from level updates and never holds a book it can prove complete; see [Feed Validity](../../architecture/feed-validity.md) and [Market Data Feeds](../../architecture/market-data-feeds.md).
 - **Feed validity:** a feed goes stale after 30 s without data.
+
+### CryptoHFTData Backfill
+
+- **Separate archive:** `cryptohftdata_backfill` imports Lighter perpetuals (`lighter`, bare base symbol such as `SOL` to `LIGHTER.SOLUSDCP`) into Monte's shared format under a separate archive; see [CryptoHFTData Backfill](cryptohftdata.md). Its snapshots are the whole book and continuity checks `prev_final_update_id == previous final_update_id`, ignoring `last_update_id`.
+- **Not for exact queue position, comparing arrival times with recordings made elsewhere, or fast reactions:** CryptoHFTData's collector sits in Europe, about 120 ms from the Tokyo matching engines, and its Lighter files contain only the batched `order_book` stream, not the per-nonce `ticker` BBO stream. Use receive time (`ConstantReceive`); do not compare its arrival times with Tokyo recordings.
+- **Files before 2026-10-05 16:00 UTC:** Lighter's book `event_time` was the collector's clock, not Lighter's, so those files cannot be used on venue time; liquidation trades were missing. Older files can also contain extra snapshots that are not part of the update chain; the importer ignores and counts them when the next update continues from before the snapshot.
+- **Trades:** `liquidation` rows are kept. Zero-price `deleveraging` rows are archived as in the live recorder, and replay drops trades without a positive price and size.
+- **Simulation configuration:** the shared-format definition does not carry tick size or order minimums. Set `tick_sizes`, `size_steps`, and `min_order_notionals` in the simulation config from Lighter's `orderBooks` metadata (for SOL: tick and size step `0.001`, minimum notional `10` USDC; minimum base `0.055` SOL).
 
 ## Simulation
 
@@ -130,7 +139,7 @@ MARKET_DATA_ROOT/lighter/<market_type>/events/<symbol>/YYYY/MM/DD/START_STOP.avr
 - `<market_type>` is `perp` or `spot`. `<symbol>` is a perp's base (`MON`) or a spot market's instrument symbol (`WEETHUSDC`).
 - **Schema:** [lighter_market_event.avsc](../../../crates/market_data/schemas/lighter_market_event.avsc) (one event stream per market, no minute book snapshots).
 - **Rows:** `Snapshot` (the subscribe image, or an empty unseed marker on a sequence gap), `L2Update` (changed levels), and `Trade` (trades and liquidation trades). Book rows keep the book `nonce`, `offset`, and `begin_nonce` where the venue sent them; trade rows keep the trade ID and, when present, the ask/bid account and order IDs (`askAccountId`, `bidAccountId`, `askOrderId`, `bidOrderId`).
-- **Backfill:** none; Lighter is live-only.
+- **Backfill:** the live recorder has none; Lighter perpetuals can be imported from [CryptoHFTData](cryptohftdata.md) into a separate `chft` archive.
 
 ### Venue documentation
 

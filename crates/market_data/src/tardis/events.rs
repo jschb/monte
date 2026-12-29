@@ -5,7 +5,7 @@ use apache_avro::types::Value;
 use monte_core::Side;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum TardisSide {
+pub enum TardisSide {
     Buy,
     Sell,
     Unknown,
@@ -38,7 +38,7 @@ impl TardisSide {
 }
 
 #[derive(Clone, Debug)]
-pub(crate) enum TardisPayload {
+pub enum TardisPayload {
     Snapshot {
         bids: Vec<Level>,
         asks: Vec<Level>,
@@ -61,12 +61,12 @@ pub(crate) enum TardisPayload {
 }
 
 #[derive(Clone, Debug)]
-pub(crate) struct TardisEvent {
-    pub(crate) timestamp_ns: i64,
-    pub(crate) received_timestamp_ns: i64,
-    pub(crate) exchange: String,
-    pub(crate) symbol: String,
-    pub(crate) payload: TardisPayload,
+pub struct TardisEvent {
+    pub timestamp_ns: i64,
+    pub received_timestamp_ns: i64,
+    pub exchange: String,
+    pub symbol: String,
+    pub payload: TardisPayload,
 }
 
 impl TardisEvent {
@@ -81,7 +81,7 @@ impl TardisEvent {
         }
     }
 
-    pub(crate) fn to_avro(&self, sequence_number: i64) -> Value {
+    pub fn to_avro(&self, sequence_number: i64) -> Value {
         let (event_type, payload) = match &self.payload {
             TardisPayload::Snapshot { bids, asks } => (
                 Value::Enum(1, "Snapshot".to_owned()),

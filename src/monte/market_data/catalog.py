@@ -244,6 +244,7 @@ MARKET_DIR_LAYOUTS: dict[str, tuple[frozenset[str], int, int]] = {
     "atlas": (frozenset({"events", "funding"}), 2, 4),
     "kalshi": (frozenset({"events", "funding"}), 2, 4),
     "tardis": (frozenset({"events"}), 2, 4),
+    "cryptohftdata": (frozenset({"events"}), 2, 4),
 }
 
 # Tardis archives live under `tardis/<tardis_exchange>/events/<symbol>/...`
@@ -301,7 +302,7 @@ def classify_partition(
         matched_depth = 3
     else:
         return None
-    if exchange == "tardis":
+    if exchange in ("tardis", "cryptohftdata"):
         venue = TARDIS_EXCHANGE_VENUES.get(prefix[1].lower())
         if venue is None:
             return None

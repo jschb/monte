@@ -8,7 +8,7 @@
 mod backfill;
 pub(crate) mod config;
 mod csv;
-pub(crate) mod events;
+pub mod events;
 #[cfg(test)]
 mod tests;
 
@@ -24,7 +24,7 @@ use std::time::Duration;
 const EVENT_SCHEMA_JSON: &str = include_str!("../../schemas/tardis_market_event.avsc");
 static EVENT_SCHEMA: OnceLock<AvroSchema> = OnceLock::new();
 
-pub(crate) fn parse_event_schema() -> Result<&'static AvroSchema> {
+pub fn parse_event_schema() -> Result<&'static AvroSchema> {
     if let Some(schema) = EVENT_SCHEMA.get() {
         return Ok(schema);
     }

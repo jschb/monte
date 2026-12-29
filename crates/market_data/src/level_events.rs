@@ -12,13 +12,13 @@ use apache_avro::types::Value;
 use monte_core::Side;
 
 #[derive(Clone, Debug, PartialEq)]
-pub(crate) struct Level {
+pub struct Level {
     pub price: f64,
     pub size: f64,
 }
 
 #[derive(Clone, Debug, PartialEq)]
-pub(crate) struct LevelChange {
+pub struct LevelChange {
     pub side: Side,
     pub price: f64,
     pub size: f64,

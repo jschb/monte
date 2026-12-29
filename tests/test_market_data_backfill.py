@@ -745,6 +745,70 @@ class MarketDataBackfillTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "timestamp-based"):
                 build_backfill_plan(bad_request)
 
+    def test_cryptohftdata_promotes_both_aster_and_shared_venue_subdirs(self) -> None:
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            request = BackfillRequest(
+                exchange="cryptohftdata",
+                write_start_ns=100,
+                write_end_ns=200,
+                market_data_root=root / "chft",
+                staging_root=root / "staging",
+                repo_root=Path("/repo"),
+                binary_dir=Path("/repo/target/release"),
+                skip_catalog=True,
+            )
+            plan = build_backfill_plan(request)
+
+            def fake_runner(
+                argv: list[str],
+            ) -> subprocess.CompletedProcess[str]:
+                del argv
+                staging_root = plan.staging_market_data_root
+                aster_seg = (
+                    staging_root
+                    / "aster"
+                    / "perp"
+                    / "events"
+                    / "BTCUSDT"
+                    / "2026"
+                    / "12"
+                    / "01"
+                    / "100_200.avro"
+                )
+                shared_seg = (
+                    staging_root
+                    / "cryptohftdata"
+                    / "binance-futures"
+                    / "events"
+                    / "SOLUSDT"
+                    / "2026"
+                    / "12"
+                    / "01"
+                    / "100_200.avro"
+                )
+                aster_seg.parent.mkdir(parents=True, exist_ok=True)
+                shared_seg.parent.mkdir(parents=True, exist_ok=True)
+                aster_seg.write_bytes(b"aster")
+                shared_seg.write_bytes(b"binance")
+                return subprocess.CompletedProcess(args=[], returncode=0, stdout="", stderr="")
+
+            result = execute_backfill_plan(plan, runner=fake_runner)
+            assert result.promotion is not None
+            self.assertEqual(len(result.promotion.copied), 2)
+            self.assertTrue(
+                (
+                    root
+                    / "chft/aster/perp/events/BTCUSDT/2026/12/01/100_200.avro"
+                ).exists()
+            )
+            self.assertTrue(
+                (
+                    root
+                    / "chft/cryptohftdata/binance-futures/events/SOLUSDT/2026/12/01/100_200.avro"
+                ).exists()
+            )
+
 
 if __name__ == "__main__":
     unittest.main()
