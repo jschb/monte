@@ -1565,7 +1565,19 @@ fn build_actor_slot(
                 .with_levels(num_levels, level_spacing),
             )
         }
-        ActorConfig::Aggressor(_) => Box::new(monte_actors::Aggressor::new(params)),
+        ActorConfig::Aggressor(aggressor) => {
+            if aggressor.global_reduce_only && params.global_skew.is_none() {
+                return Err(StrategyBuildError::InvalidField {
+                    owner,
+                    field: "global_reduce_only",
+                    message: "requires global_position_projector".to_owned(),
+                });
+            }
+            Box::new(
+                monte_actors::Aggressor::new(params)
+                    .with_global_reduce_only(aggressor.global_reduce_only),
+            )
+        }
     };
 
     let mut slot = ActorSlot::new(actor, valuation, instrument, tick_size)

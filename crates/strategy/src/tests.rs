@@ -5029,12 +5029,13 @@ fn builder_refuses_invalid_iteration_limits_without_validation() {
     }
 }
 
-/// Checks that the build refuses `iterations_max_with_inflights` below `iterations_max`.
+/// Checks that the build refuses `iterations_max_with_inflights` below
+/// `iterations_max`, and `global_reduce_only` without a global position.
 ///
 /// A config can be built without validation, so the build checks it too.
 #[test]
-fn runtime_refuses_aggressor_iterations_max_with_inflights_below_iterations_max() {
-    let aggressor = |with_inflights: &str| {
+fn runtime_refuses_invalid_aggressor_params() {
+    let aggressor = |param: &str| {
         let json = format!(
             r#"{{
               "actors": [{{
@@ -5044,7 +5045,7 @@ fn runtime_refuses_aggressor_iterations_max_with_inflights_below_iterations_max(
                 "instrument": "KURU1.MONUSDC",
                 "quantity": 1000,
                 "iterations_max": 100,
-                {with_inflights}
+                {param}
                 "baseline_edge_bps": 10,
                 "prop_skew_entry": 0,
                 "prop_skew_exit": 0
@@ -5064,6 +5065,12 @@ fn runtime_refuses_aggressor_iterations_max_with_inflights_below_iterations_max(
     assert_eq!(aggressor(r#""iterations_max_with_inflights": 120,"#), None);
     let error = aggressor(r#""iterations_max_with_inflights": 90,"#).expect("must be refused");
     assert!(error.contains("iterations_max_with_inflights"), "{error}");
+    assert_eq!(aggressor(r#""global_reduce_only": false,"#), None);
+    let error = aggressor(r#""global_reduce_only": true,"#).expect("must be refused");
+    assert!(
+        error.contains("requires global_position_projector"),
+        "{error}"
+    );
 }
 
 #[test]
