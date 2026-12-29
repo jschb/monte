@@ -4307,6 +4307,50 @@ class StrategySimulationTests(unittest.TestCase):
             with self.assertRaisesRegex(Exception, f"no complete pyIndex history for {yt}"):
                 single.run(self.REPO_ROOT, cargo=cargo or "cargo")
 
+    def test_aster_simulates_on_receive_and_venue_time(self) -> None:
+        """A Quoter fills on 30 seconds of recorded BTCUSDTP, with the tick size
+        and fees Monte knows for Aster."""
+        cargo = shutil.which("cargo")
+        if cargo is None and not os.environ.get("MONTE_STRATEGY_SIMULATION_BINARY"):
+            self.skipTest("cargo is required to run the Rust simulation backend")
+        instrument = "ASTER.BTCUSDTP"
+        mid = Midpoint(instrument)
+        strategy = Strategy(
+            actors=[
+                Quoter(
+                    instrument=instrument,
+                    valuation=mid,
+                    quantity=0.01,
+                    baseline_edge_bps=0,
+                    iterations_widen=5,
+                    iterations_max=10,
+                    prop_skew_entry=0,
+                    prop_skew_exit=0,
+                    prop_maintain=0,
+                ),
+            ],
+            pnl_mark_signal=mid,
+            pnl_monitor_params={"drawdown_reduce": 500, "drawdown_shutdown": 1000},
+        )
+        latency = {"alo_submit_ms": 10, "non_alo_submit_ms": 10, "cancel_ms": 10}
+        for latency_model in (
+            ConstantReceive(**latency),
+            ConstantVenue(**latency, response_ms=10),
+        ):
+            with self.subTest(type(latency_model).__name__), TemporaryDirectory() as tmp:
+                result = StrategySimulation(
+                    strategy=strategy,
+                    market_data_root=self.FIXTURES / "market_data",
+                    start_ns=1_797_998_085_000_000_000,
+                    end_ns=1_797_998_118_000_000_000,
+                    output=SimulationOutput(Path(tmp)),
+                    simulator=SimulatorConfig(instrument, latency_model),
+                    instruments=[instrument],
+                ).run(self.REPO_ROOT, cargo=cargo or "cargo")
+                stats = result.summary["instr_stats"][instrument]
+                self.assertGreater(stats["num_submit_successes"], 0)
+                self.assertGreater(stats["num_fills"], 0)
+
     def test_bullet_btcusdcp_simulation_receive_and_venue_time(self) -> None:
         """BULLET.BTCUSDCP runs end-to-end on its synthetic recording under
         both receive time (ConstantReceive) and venue time (ConstantVenue)."""

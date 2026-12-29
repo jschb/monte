@@ -21,6 +21,7 @@ than deeper prices. See `QueueModel::for_instrument` in
 
 | Venue | Book messages | Order | Book lead |
 | --- | --- | --- | --- |
+| Aster | Changes every 100 ms | Trades first | none |
 | ATLAS (spot, perpetual) | Real-time BBO and 50 ms depth changes | Mixed | 15 ms |
 | Based | Changes or partial images | Trades usually first | none (provisional) |
 | CDC | Changes every 10 ms | Trades first | none |
@@ -295,6 +296,37 @@ cancel risk came from the busiest hour, 14:00 UTC.
   12,644 in the perpetual fixture's minute. The simulator ignores them rather
   than read one as a print through everything better, which is a whole side
   of the book.
+
+### Aster
+
+We recorded `@trade` and `@depth@100ms` on one connection in Tokyo for all of
+2026-12-28 UTC, on BTC, ETH, HYPE, MON, XAU, QQQ, SPY and EWY (132,089 trades).
+
+- **Trades first.** 92,397 trades explained an exact level drop, and **92,348
+  (99.95%)** arrived before the update showing it (median 68 ms, p90 98 ms,
+  p99 119 ms). The other 49 came up to 100 ms after it. With the trades moved by
+  one second, 0.4% explained a drop instead of 70%, so the matches are not
+  chance.
+- **No book lead.** Any wait adds more possible cancels taken for trades than it
+  saves late trades (0 ms: 49 late + 0 cancel = 49; 5 ms: 43 + 583 = 626;
+  20 ms: 17 + 2,757 = 2,774; 100 ms: 1 + 7,401 = 7,402). Before recording, we
+  had decided to use 0 ms unless another wait cut the total by at least 0.5% of
+  the matched trades. No market did better with a wait.
+- **Updates include the trades received before them.** Times move in 50 ms
+  steps, and 43,789 of the matched trades had the same time as an update. The
+  update showed the trade if it arrived after it, and the next one did if not,
+  in 99.4% of them. An update older than a trade can also arrive after it, as
+  308 did, and does not include it.
+- **Updates leave out refilled levels.** Of 125,159 trades at a visible level,
+  the first update to include the trade did not name the level for 9,021
+  (7.2%), nearly all on BTC, ETH and HYPE. So an update
+  [ends the deduction](level-venues.md#trades-and-the-levels-they-took) of every
+  trade it includes, named or not, as on Bullet.
+- **Book crosses make most of a Quoter's fills.** We quoted 0.5 bps from the
+  midpoint with 50 ms delays in the first hour of the recording. With
+  `fill_on_book_cross=False`, its volume fell from 9.0 to 0.5 BTC on BTC and from
+  5,306 to 300 HYPE on HYPE. Run both ways, as
+  [on Bullet](level-venues.md#turning-book-cross-fills-off).
 
 ### Bullet
 

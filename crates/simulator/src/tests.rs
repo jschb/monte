@@ -9110,6 +9110,7 @@ fn shared_level_books_match_independent_replay() {
         "KUCOIN.BTCUSDT",
         "KRAKEN.BTCUSD",
         "OKX.BTCUSDT",
+        "ASTER.BTCUSDTP",
         "BULLET.BTCUSDCP",
         BYBIT,
         "CDC.BTCUSDP",
@@ -10195,4 +10196,86 @@ fn bullet_feed_gap_does_not_create_fill() {
     sim.advance_to(30 * MS);
     assert_eq!(ahead(&sim, "bid"), Some(4.));
     assert!(filled_quantities(&sim.poll_events()).is_empty());
+}
+
+const ASTER: &str = "ASTER.BTCUSDTP";
+
+/// 10 at each of two levels a side, from venue time 1 ms.
+fn aster_book() -> OrderBookExchangeSimulator {
+    let mut sim = level_simulator(ASTER);
+    let levels = |prices: [f64; 2]| prices.map(|p| FeedBookLevel::aggregate(p, 10.)).to_vec();
+    sim.on_market_data_update(&MarketDataUpdate::book_snapshot(BookSnapshot::new(
+        MS,
+        ASTER,
+        levels([100., 99.]),
+        levels([105., 106.]),
+    )));
+    sim
+}
+
+/// Aster stamps trades and updates on the same 50 ms steps, so an update and a
+/// trade often share a time. Which came first then says whether the update
+/// includes the trade.
+#[test]
+fn aster_trade_at_an_updates_time_counts_once_in_either_arrival_order() {
+    let step = 100 * MS;
+    // The update came second and includes the trade.
+    let mut sim = aster_book();
+    assert_eq!(
+        bullet_joins_behind(&mut sim, 10 * MS, "bid", 100.),
+        Some(10.)
+    );
+    bullet_trade(&mut sim, 150 * MS, step, Side::Sell, 100., 4.);
+    assert_eq!(ahead(&sim, "bid"), Some(6.));
+    bullet_delta(&mut sim, 200 * MS, step, &[(Side::Buy, 100., 6.)]);
+    assert_eq!(ahead(&sim, "bid"), Some(6.));
+    assert_eq!(
+        bullet_joins_behind(&mut sim, 210 * MS, "new", 100.),
+        Some(6.)
+    );
+
+    // The update came first. Only the next one shows the trade.
+    let mut sim = aster_book();
+    assert_eq!(
+        bullet_joins_behind(&mut sim, 10 * MS, "bid", 100.),
+        Some(10.)
+    );
+    bullet_delta(&mut sim, 140 * MS, step, &[(Side::Sell, 106., 6.)]);
+    bullet_trade(&mut sim, 150 * MS, step, Side::Sell, 100., 4.);
+    assert_eq!(ahead(&sim, "bid"), Some(6.));
+    assert_eq!(
+        bullet_joins_behind(&mut sim, 160 * MS, "mid", 100.),
+        Some(6.)
+    );
+    bullet_delta(&mut sim, 250 * MS, 2 * step, &[(Side::Buy, 100., 6.)]);
+    assert_eq!(ahead(&sim, "bid"), Some(6.));
+    assert_eq!(
+        bullet_joins_behind(&mut sim, 260 * MS, "new", 100.),
+        Some(6.)
+    );
+    assert!(filled_quantities(&sim.poll_events()).is_empty());
+
+    // The queue ahead trades, then ours.
+    bullet_trade(&mut sim, 270 * MS, 5 * step / 2, Side::Sell, 100., 6.5);
+    assert_eq!(filled_quantities(&sim.poll_events()), [("bid".into(), 0.5)]);
+}
+
+/// A level traded and refilled between two updates has no net change, so the
+/// next update leaves it out.
+#[test]
+fn aster_new_order_joins_behind_a_refill_the_update_leaves_out() {
+    let mut sim = aster_book();
+    bullet_trade(&mut sim, 150 * MS, 100 * MS, Side::Sell, 100., 10.);
+    // An update from before the trade can still arrive after it.
+    bullet_delta(&mut sim, 155 * MS, 50 * MS, &[(Side::Sell, 106., 5.)]);
+    assert_eq!(
+        bullet_joins_behind(&mut sim, 160 * MS, "before", 100.),
+        Some(0.)
+    );
+    bullet_delta(&mut sim, 250 * MS, 200 * MS, &[(Side::Sell, 106., 6.)]);
+    assert_eq!(
+        bullet_joins_behind(&mut sim, 260 * MS, "after", 100.),
+        Some(10.)
+    );
+    assert_eq!(ahead(&sim, "before"), Some(0.));
 }

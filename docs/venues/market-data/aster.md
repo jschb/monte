@@ -10,9 +10,9 @@ Level-book and per-fill trade feed for Aster USD-M perpetual futures.
 | **Per-event updates** | **No** for book (`@depth@100ms` conflates changes over 100 ms intervals into `[U, u]` batches); **Yes** for trades (`@trade` emits one row per fill with consecutive trade ID `t` and execution type `X`) |
 | **Same-event correlation** | **Book only** — wire diffs chain via `pu == previous u`. Archived depth rows can skip IDs when a diff produces no visible change. Trade IDs (`t`) are independent. |
 | **Venue time ⇒ distinct event** | **No** — both `@depth@100ms` and `@trade` carry millisecond transaction time `T` that repeats across matching-engine batches and can regress across streams; synthetic minute images use `receivedTimestampNs` |
-| **Clock** | Replay on `receivedTimestampNs`; venue `T` (`timestampNs`) and `E` (`eventTimestampNs`) preserved (`supports_venue_time`: **no**, simulator disabled) |
+| **Clock** | Replay on `receivedTimestampNs`; venue `T` (`timestampNs`) and `E` (`eventTimestampNs`) preserved (`supports_venue_time`: **yes**, in [50 ms steps](#simulation)) |
 | **Seeding & backfill** | Seeds from 1-minute book images (live ≤ 60 s, replay ≤ 15 min lookback); historical backfill available via [CryptoHFTData](cryptohftdata.md) into a separate archive (e.g. colo `chft`, no automatic fallback) |
-| **Simulation & trading** | Signals only — no simulator queue model (`QueueModel` is `None`) and no order entry |
+| **Simulation & trading** | [Simulated](#simulation) with the level fill model; no order entry |
 | **Units** | Base units (no `instrument-metadata.json` entry needed) |
 | **Config hot-reload** | No — changing `MARKET_DATA_RECORDED_INSTRUMENTS` requires a recorder restart |
 | **Tardis support** | No |
@@ -67,9 +67,14 @@ Level-book and per-fill trade feed for Aster USD-M perpetual futures.
 
 ## Simulation
 
-Execution simulation is **not supported** for Aster on either receive time or [venue time](../../concepts/execution-and-simulator-semantics.md#venue-time) (`QueueModel` returns `None`, `supports_venue_time` is `false`, and `default_fee_bps` returns `None`).
+Aster simulates with the [level fill model](../../concepts/simulator-fill-model/level-venues.md), on receive time or [venue time](../../concepts/execution-and-simulator-semantics.md#venue-time). Monte cannot send live orders to Aster yet.
 
-Aster has no calibrated queue model yet. It is enabled for market-data recording, replay, and Signal research only.
+- **Trades first, no book lead.** Over 24 hours on 8 markets, 99.95% of matched trades arrived before the update that shows them; see the [measurements](../../concepts/simulator-fill-model/level-venue-measurements.md#aster).
+- **Trades are matched to updates by transaction time**, as [on Bullet](../../concepts/simulator-fill-model/level-venues.md#trades-and-the-levels-they-took), because an update leaves out a level that was traded and refilled. A trade often has the same time as an update: an update received after the trade includes it, and one received before does not.
+- **Fees:** the default is 0 bps maker and 4 bps taker, [Aster's](https://docs.asterdex.com/trading/perpetuals/fees-and-specs/fees) lowest tier for general crypto. Other markets need `fees_bps`: 1.25 bps taker on RWA perpetuals (stocks, indices, metals) and 10 bps on the coins Aster lists as Group B.
+- **Venue time moves in 50 ms steps**, for trades and updates alike. On venue time, latencies closer together than that can give the same result.
+- **[Hidden orders](https://docs.asterdex.com/trading/perpetuals/order-types/hidden-order-and-hidden-position) are not modeled.** Their trades look like any other, so one at our price counts against the visible queue ahead of us and can fill us too early. On BTC, ETH and HYPE, 1.2% of trades were at a price where the book showed nothing before or after; more may have traded alongside visible orders.
+- **CryptoHFTData archives are less exact.** They receive trades and book updates on separate connections, so more trades arrive after the update that shows them (3–5% in three sampled days) and are counted twice until the next update.
 
 ## Recording and Development
 

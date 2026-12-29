@@ -63,7 +63,7 @@ impl QueueModel {
                     SourceExchange::Atlas => Matching::Sequence,
                     SourceExchange::Upbit => Matching::SnapshotInterval,
                     SourceExchange::Hyperliquid if book_lead_ns > 0 => Matching::Exact,
-                    SourceExchange::Bullet => Matching::NetChanges,
+                    SourceExchange::Aster | SourceExchange::Bullet => Matching::NetChanges,
                     _ => Matching::ReceiveTime,
                 },
                 is_kraken_futures: false,
@@ -173,8 +173,11 @@ impl QueueModel {
                 },
             )
             .map(Self::PendleLob),
-            // Aggregate trades may already be reflected in Aster depth.
-            SourceExchange::Aster => None,
+            // Measured 2026-12-28 from Tokyo, 24 hours on 8 markets: 92,348 of
+            // 92,397 matched trades (99.95%) arrived before the 100 ms update
+            // that shows them, and any wait adds more errors than it removes.
+            // See level-venue-measurements.md.
+            SourceExchange::Aster => levels(false, 0),
             // Measured 2026-12-26 on live wss://tradingapi.bullet.xyz/ws:
             // 98.4% (1,314/1,336, 5 markets) and 98.7% (863/874, 3 markets) of
             // exact-drop matches arrived trade-first (median 49-54 ms before the

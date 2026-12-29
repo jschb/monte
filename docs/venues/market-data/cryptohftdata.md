@@ -148,8 +148,8 @@ tools identify the instrument without extra configuration.
 
 ## Simulation
 
-Execution simulation is **not supported** for Aster on either receive time or
-venue time. See [Aster Market Data — Simulation](aster.md#simulation).
+Aster archives simulate like live recordings, but match some trades less
+exactly. See [Aster Market Data — Simulation](aster.md#simulation).
 
 ## Configuration
 
