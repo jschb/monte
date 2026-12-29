@@ -151,6 +151,7 @@ struct Bulk;
 
 impl SequencedObuVenue for Bulk {
     const CLEAR_BOOK_BEFORE_FIRST_TRADE: bool = true;
+    const BOOK_SEQUENCE_IS_TIME: bool = true;
     const BOOK_SILENCE_WARNING: Option<Duration> = Some(Duration::from_secs(60));
     // Public trades stream sends no historical replay on subscribe.
     const FILTER_SUBSCRIPTION_HISTORY: bool = false;
@@ -227,8 +228,9 @@ impl SequencedObuVenue for Bulk {
                     incremental: true,
                     full,
                     first_update_id: None,
-                    // No sequence number: never triggers a false gap, and
-                    // nanosecond timestamps order updates.
+                    // No sequence number: never triggers a false gap. The
+                    // timestamp stands in for one; the recorder raises it when
+                    // it repeats or steps back.
                     first_seq: 0,
                     last_seq: book.timestamp,
                     timestamp_ns: book.timestamp,

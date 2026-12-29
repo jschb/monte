@@ -13,7 +13,7 @@ Use these recordings for replay, signal sampling, and live Signals. Monte cannot
 | **Trades vs. book** | **No local cleaning** (`trades_lead_the_book = false`). On one three-hour weekday recording (2026-12-28), 835 of 901 trades matched an exact book reduction; subtracting trades left the best bid or ask wrong for longer (5.69 s vs 5.09 s). Off-book prints (`reason_code` `1 = liquidation`, confirmed live, `2 = adl`, and `4 = market_closed`) reach trade Signals with `is_book_trade = false`. [RPI trades](../../checklists/new-market-data-source.md#rpi-trades): none documented or flagged |
 | **Per-event updates** | **Yes** for book deltas (one atomic message per instrument update batch) and **yes** for trades (one fill record per match) |
 | **Same-event correlation** | **None across streams**. Public trades carry no `tradeId` and no shared sequence with `l2Delta` |
-| **Venue time ⇒ distinct event** | **No** for trades (millisecond resolution; multiple fills can share a millisecond). Book deltas carry nanosecond timestamps, which were strictly monotonic in our live samples, but are not guaranteed to be a sequence number |
+| **Venue time ⇒ distinct event** | **No** for trades (millisecond resolution; multiple fills can share a millisecond). Book deltas carry nanosecond timestamps, which were strictly monotonic in our live samples, but are not guaranteed to be a sequence number; the recorder [handles repeats](#gaps-and-validity) |
 | **Clock** | Replay on `receivedTimestampNs`. Book `timestamp` (ns) and trade `time` (whole ms → ns) are preserved in `timestampNs`; trade and book times cannot be ordered against each other. `supports_venue_time`: **no** |
 | **Seeding & backfill** | Live consumers seed from the initial venue snapshot or the recorder's minute image; replay seeds from the newest archived snapshot at or before the start. Live-only, no backfill |
 | **Simulation & trading** | Signals only. No simulator queue model and no order entry |
@@ -82,6 +82,7 @@ On one three-hour weekday recording (2026-12-28), 835 of 901 trades matched an e
 - **Quiet markets vs. stale connections.** Because BULK's 30-second transport `Ping` keeps the socket alive even when no orders move, a quiet equity or commodity perpetual never triggers reconnect loops. The recorder logs `no book update` once when a market has had no depth for 60 s, while keeping the last book and continuing to write minute images, because a quiet market looks the same as a stalled one. To distinguish them, compare the local top of book against `GET /api/v1/l2book?type=l2book&coin=<symbol>&nlevels=20` (respecting the 5 req/s HTTP limit). On live strategies, `live_feed_health` independently marks a silent feed stale after its silence limit (30 s default), and trades cannot clear that hold.
 - **Recorder restart.** If a market's first row after a restart is a trade, the recorder writes an empty `Snapshot` marker just before it, so neither live nor replay applies the trade to the previous process's book.
 - **Market closing while recording.** If a market transitions to `CLOSED` while the recorder is running, BULK settles positions (`reason_code = 4`) and clears resting orders via zero-size deltas; the market then goes quiet without disturbing other markets on the same socket. On the next restart or config reload, `bulk::definitions()` refuses the `CLOSED` market so it can be removed from the instruments list.
+- **Repeated or backward book timestamps.** We have not seen one. If a delta's `timestamp` is not later than the last sequence, the recorder still applies it in arrival order, stores the previous sequence + 1 in `sourceSequence`, and logs `applying in arrival order` once per run of them. `timestampNs` keeps BULK's own time, so archived delta rows where the two fields differ show where it happened.
 - **Lost messages between recorder and strategy.** A NATS sequence gap holds the Feed invalid for at least 10 seconds and until a nonempty full snapshot arrives.
 
 ## Simulation
@@ -166,7 +167,7 @@ We also ran `bulk_recorder` live for 60.5 minutes on 2026-12-26 (07:16–08:16 U
 | `data.trades[].maker_fee`, `taker_fee` | `payload.makerFee`, `payload.takerFee` | USDC (positive = rebate, negative = fee) |
 | `data.trades[].reason_code` | `payload.reasonCode` | `0` normal, `1` liquidation, `2` ADL, `3` liquidation sweep, `4` market closed |
 | — | `eventTimestampNs` | Always `null` |
-| — | `sourceSequence` | Book nanosecond timestamp on book rows; `null` on trades |
+| — | `sourceSequence` | Book nanosecond timestamp on book rows, raised to the previous sequence + 1 if it repeats or steps back; `null` on trades |
 :::
 
 ### Venue documentation

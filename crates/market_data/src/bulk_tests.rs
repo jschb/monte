@@ -511,8 +511,70 @@ fn only_applied_depth_resets_the_quiet_market_warning() {
             let stale = DELTA.replace("1798077954856922173", "1798077954000000000");
             assert!(quiet_after(DELTA), "delta before any snapshot");
             assert!(!quiet_after(SNAPSHOT), "applied snapshot");
-            assert!(quiet_after(&stale), "stale delta");
+            assert!(!quiet_after(&stale), "repeated timestamp still applies");
             assert!(!quiet_after(DELTA), "applied delta");
+        },
+    );
+}
+
+/// Deltas whose timestamp repeats or steps back all apply, in arrival order.
+/// The archive keeps the venue's timestamp beside a unique sequence.
+#[test]
+fn repeated_and_backward_timestamps_apply_in_arrival_order() {
+    const T: i64 = 1_798_077_954_000_000_000;
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let rest = runtime.block_on(serve_json(|_, _| (200, listing())));
+    with_recorder_env(
+        "bulk_repeated_timestamps",
+        &[json!({"symbol": "BTC-USD"})],
+        &[("BULK_REST_URL", Some(&rest))],
+        |root| {
+            let mut app = recorder_app(&runtime);
+            let mut send = |kind: &str, bid: f64, size: f64, timestamp: i64| {
+                let frame = json!({"type": "l2Delta", "data": {"book": {
+                    "updateType": kind, "symbol": "BTC-USD",
+                    "levels": [[{"px": bid, "sz": size}], []],
+                    "timestamp": timestamp
+                }}});
+                let ParsedMessage::Obu(obu) = parse(&frame.to_string()).unwrap() else {
+                    panic!("not depth")
+                };
+                app.handle_obu(obu, T, None).unwrap();
+            };
+            send("snapshot", 100.0, 1.0, T);
+            send("delta", 101.0, 1.0, T + 10);
+            send("delta", 101.0, 0.0, T + 10); // removes the best bid
+            send("delta", 102.0, 1.0, T + 10);
+            send("delta", 103.0, 1.0, T + 5);
+            send("delta", 104.0, 1.0, T + 20);
+            send("snapshot", 100.0, 1.0, T + 1); // a snapshot restarts the sequence
+            send("delta", 101.0, 1.0, T + 2);
+            app.close_writers().unwrap();
+
+            let mut rows = Vec::new();
+            for path in segment_files(&root.join("market_data/bulk/perp/events/BTC-USD")) {
+                let file = std::fs::File::open(path).unwrap();
+                for row in apache_avro::Reader::new(file).unwrap() {
+                    let row: Value = apache_avro::from_value(&row.unwrap()).unwrap();
+                    rows.push((
+                        row["timestampNs"].as_i64().unwrap() - T,
+                        row["sourceSequence"].as_i64().unwrap() - T,
+                    ));
+                }
+            }
+            assert_eq!(
+                rows,
+                [
+                    (0, 0),
+                    (10, 10),
+                    (10, 11),
+                    (10, 12),
+                    (5, 13),
+                    (20, 20),
+                    (1, 1),
+                    (2, 2)
+                ]
+            );
         },
     );
 }
