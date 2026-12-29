@@ -34,6 +34,7 @@ from monte.strategy import (
     PowerQueue,
     Quoter,
     RecordedVenue,
+    RequestLimit,
     RiskAverseQueue,
     SimulationCase,
     SIMULATION_CSVS,
@@ -447,6 +448,103 @@ class StrategySimulationTests(unittest.TestCase):
         self.assertGreater(traded_only["num_fills"], 0)
         self.assertEqual(traded_only["num_book_cross_fills"], 0)
         self.assertEqual(traded_only["book_cross_volume"], 0)
+
+    def test_a_request_limit_is_written_with_its_window_in_ms(self) -> None:
+        def payload(limit: RequestLimit | None) -> dict:
+            return SimulatorConfig(
+                "LIGHTER.BTCUSDCP", receive_latency(0), request_limit=limit
+            ).to_dict()
+
+        self.assertNotIn("request_limit", payload(None))
+        self.assertEqual(
+            payload(RequestLimit(40, 60))["request_limit"],
+            {"max_requests": 40, "window_ms": 60_000, "unit": "send"},
+        )
+        self.assertEqual(
+            payload(RequestLimit(5, 0.5, unit="order"))["request_limit"],
+            {"max_requests": 5, "window_ms": 500, "unit": "order"},
+        )
+        with self.assertRaisesRegex(TypeError, "request_limit must be a RequestLimit"):
+            payload(40)  # type: ignore[arg-type]
+        for requests, window, message in (
+            (0, 60, "max_requests"),
+            (True, 60, "max_requests"),
+            (1.5, 60, "max_requests"),
+            (40, 0, "window_s"),
+            (40, 0.0001, "window_s"),
+            (40, float("inf"), "window_s"),
+        ):
+            with self.assertRaisesRegex(ValueError, message):
+                RequestLimit(requests, window)  # type: ignore[arg-type]
+        with self.assertRaisesRegex(ValueError, "unit"):
+            RequestLimit(40, 60, unit="batch")  # type: ignore[arg-type]
+
+    def test_a_quoter_over_the_request_limit_backs_off_then_stops(self) -> None:
+        """Lighter's free accounts get 40 sends a minute. A Quoter that needs
+        more waits longer after each refusal and then stops, in simulation as
+        live. A limit it never reaches changes nothing."""
+        cargo = shutil.which("cargo")
+        if cargo is None:
+            self.skipTest("cargo is required to run the Rust simulation backend")
+        traded = "LIGHTER.BTCUSDCP"
+        fixture = self.FIXTURES / "simulations/lighter_btcusdcp_2026-10-26_023020_023120"
+        window = json.loads((fixture / "simulation.json").read_text())
+        midpoint = Midpoint(traded)
+        strategy = Strategy(
+            actors=[
+                Quoter(
+                    valuation=midpoint,
+                    instrument=traded,
+                    quantity=0.001,
+                    iterations_widen=5,
+                    iterations_max=10,
+                    baseline_edge_bps=0,
+                    prop_skew_entry=0,
+                    prop_skew_exit=0,
+                    prop_maintain=0,
+                )
+            ],
+            pnl_mark_signal=midpoint,
+            pnl_monitor_params={"drawdown_reduce": 500, "drawdown_shutdown": 1000},
+        )
+        unlimited = SimulatorConfig(traded, receive_latency(50))
+        simulators = {
+            "unlimited": unlimited,
+            "never_reached": replace(unlimited, request_limit=RequestLimit(1_000_000, 60)),
+            "free_account": replace(unlimited, request_limit=RequestLimit(40, 60)),
+        }
+        with TemporaryDirectory() as tmp:
+            batch = StrategySimulationBatch(
+                cases=[
+                    SimulationCase(
+                        name,
+                        strategy,
+                        SimulationOutput(Path(tmp, name), {"states"}),
+                        simulator=simulator,
+                    )
+                    for name, simulator in simulators.items()
+                ],
+                market_data_root=self.FIXTURES / "market_data",
+                start_ns=window["start_ns"],
+                end_ns=window["end_ns"],
+                simulator=unlimited,
+                instruments=[traded],
+                tick_sizes=window["tick_sizes"],
+                config_json=Path(tmp, "simulation.json"),
+            )
+            strategies = batch.run(self.REPO_ROOT, cargo=cargo).summary["strategies"]
+            modes = {name: Path(tmp, name, "states.csv").read_text() for name in simulators}
+        stats = {name: strategies[name]["instr_stats"][traded] for name in simulators}
+        self.assertNotIn("num_rate_limited_requests", stats["unlimited"])
+        self.assertEqual(stats["never_reached"].pop("num_rate_limited_requests"), 0)
+        self.assertEqual(strategies["never_reached"], strategies["unlimited"])
+        self.assertGreater(stats["free_account"]["num_rate_limited_requests"], 0)
+        self.assertLess(
+            stats["free_account"]["num_submit_successes"],
+            stats["unlimited"]["num_submit_successes"],
+        )
+        self.assertNotIn(",stopped,", modes["never_reached"])
+        self.assertIn(",stopped,", modes["free_account"])
 
     def test_level_queue_models_change_when_a_quote_fills(self) -> None:
         """The more cancels a model takes from ahead of our quotes, the sooner

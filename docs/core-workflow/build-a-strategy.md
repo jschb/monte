@@ -494,6 +494,8 @@ as a scenario: for example `RiskAverseQueue()` alongside the default
 When many fills come from the book crossing a quote before any trade reaches it
 (`num_book_cross_fills`), add a scenario with
 [`fill_on_book_cross=False`](../concepts/simulator-fill-model/level-venues.md#turning-book-cross-fills-off).
+To see whether a strategy fits a venue's rate limit, add one with
+[`request_limit`](../concepts/execution-and-simulator-semantics.md#request-limits).
 
 The report prints each Strategy's PnL in the `base` scenario, its lowest and
 highest PnL across scenarios, whether the sign flips, how many scenarios it

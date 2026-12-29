@@ -1,7 +1,7 @@
 use crate::{
     BookCrossFills, LatencyTrace, OrderBookExchangeSimulator, OrderBookExchangeSimulatorConfig,
-    RewardRanges, RewardSample, SimulatedFillLogRecord, SimulatedOrderLogRecord, SimulatorClock,
-    SimulatorTimeline, supports_venue_time,
+    RequestUnit, RewardRanges, RewardSample, SimulatedFillLogRecord, SimulatedOrderLogRecord,
+    SimulatorClock, SimulatorTimeline, request_budget::RequestBudget, supports_venue_time,
 };
 use monte_core::{InstrumentId, Timestamp};
 use monte_engine::{MarketDataPacket, SourceExchange};
@@ -26,6 +26,17 @@ pub struct MultiInstrumentOrderBookExchangeSimulator {
     simulators: BTreeMap<InstrumentId, OrderBookExchangeSimulator>,
     gas_limits: BTreeMap<InstrumentId, GasLimits>,
     gas: BTreeMap<InstrumentId, SimulatedGas>,
+    /// What is left of the request limit of each venue that has one, by the
+    /// venue's instrument prefix.
+    request_budgets: BTreeMap<String, RequestBudget>,
+}
+
+/// The venue an instrument trades on: its prefix, as in `LIGHTER`.
+fn venue_of(instrument: &InstrumentId) -> &str {
+    let instrument = instrument.as_str();
+    instrument
+        .split_once('.')
+        .map_or(instrument, |(venue, _)| venue)
 }
 
 impl MultiInstrumentOrderBookExchangeSimulator {
@@ -33,6 +44,7 @@ impl MultiInstrumentOrderBookExchangeSimulator {
         configs: impl IntoIterator<Item = (InstrumentId, OrderBookExchangeSimulatorConfig)>,
     ) -> Result<Self, ExecutionError> {
         let mut simulators = BTreeMap::new();
+        let mut request_limits = BTreeMap::new();
         for (instrument, config) in configs {
             config.validate().map_err(|error| {
                 ExecutionError::new(format!(
@@ -50,6 +62,17 @@ impl MultiInstrumentOrderBookExchangeSimulator {
                 return Err(ExecutionError::new(format!(
                     "simulator for instrument {instrument} cannot set account_type, which \
                      is only supported on Lighter"
+                )));
+            }
+            let venue = venue_of(&instrument);
+            if *request_limits
+                .entry(venue.to_owned())
+                .or_insert(config.request_limit)
+                != config.request_limit
+            {
+                return Err(ExecutionError::new(format!(
+                    "simulators for {venue} have different request limits; set the same \
+                     request_limit on each, since the venue's instruments share it"
                 )));
             }
             if simulators
@@ -73,6 +96,10 @@ impl MultiInstrumentOrderBookExchangeSimulator {
             simulators,
             gas_limits: BTreeMap::new(),
             gas: BTreeMap::new(),
+            request_budgets: request_limits
+                .into_iter()
+                .filter_map(|(venue, limit)| Some((venue, RequestBudget::new(limit?))))
+                .collect(),
         })
     }
 
@@ -108,6 +135,50 @@ impl MultiInstrumentOrderBookExchangeSimulator {
     /// The gas each metered instrument's sends have paid so far.
     pub fn gas(&self) -> &BTreeMap<InstrumentId, SimulatedGas> {
         &self.gas
+    }
+
+    /// See [`OrderBookExchangeSimulator::rate_limited_requests`].
+    pub fn rate_limited_requests(&self, instrument: &InstrumentId) -> Option<usize> {
+        self.simulators.get(instrument)?.rate_limited_requests()
+    }
+
+    /// Whether the venue takes a request for `instrument` sent at `sent`. A
+    /// venue whose limit counts sends decides once for a whole batch, and
+    /// `batch` holds the decisions made so far for this one.
+    fn takes_request<'a>(
+        &mut self,
+        instrument: &'a InstrumentId,
+        sent: Timestamp,
+        batch: &mut Vec<(&'a str, bool)>,
+    ) -> bool {
+        let venue = venue_of(instrument);
+        let Some(budget) = self.request_budgets.get_mut(venue) else {
+            return true;
+        };
+        if budget.limit().unit == RequestUnit::Order {
+            return budget.take(sent);
+        }
+        if let Some(&(_, takes)) = batch.iter().find(|(decided, _)| *decided == venue) {
+            return takes;
+        }
+        let takes = budget.take(sent);
+        batch.push((venue, takes));
+        takes
+    }
+
+    fn send_request<'a>(
+        &mut self,
+        request: &'a OrderRequest,
+        batch: &mut Vec<(&'a str, bool)>,
+    ) -> Result<(), ExecutionError> {
+        let sent = match request {
+            OrderRequest::Submit(request) => request.timestamp,
+            OrderRequest::Replace(request) => request.submit.timestamp,
+            OrderRequest::Cancel(request) => request.timestamp,
+        };
+        let takes = self.takes_request(request.instrument(), sent, batch);
+        self.simulator_for_mut(request.instrument())?
+            .send_rate_limited(!takes, |simulator| simulator.send(request.clone()))
     }
 
     /// Sample `instrument`'s orders at each of `ranges`, oldest first, to work
@@ -379,16 +450,15 @@ impl MultiInstrumentOrderBookExchangeSimulator {
 
 impl ExecutionVenue for MultiInstrumentOrderBookExchangeSimulator {
     fn submit(&mut self, request: SubmitOrderRequest) -> Result<(), ExecutionError> {
-        self.simulator_for_mut(&request.instrument)?.submit(request)
+        self.send_request(&OrderRequest::Submit(request), &mut Vec::new())
     }
 
     fn replace(&mut self, request: ReplaceOrderRequest) -> Result<(), ExecutionError> {
-        self.simulator_for_mut(&request.submit.instrument)?
-            .replace(request)
+        self.send_request(&OrderRequest::Replace(request), &mut Vec::new())
     }
 
     fn cancel(&mut self, request: CancelOrderRequest) -> Result<(), ExecutionError> {
-        self.simulator_for_mut(&request.instrument)?.cancel(request)
+        self.send_request(&OrderRequest::Cancel(request), &mut Vec::new())
     }
 
     /// Every simulator's pending events, in time order. Polled on every
@@ -417,8 +487,9 @@ impl ExecutionVenue for MultiInstrumentOrderBookExchangeSimulator {
     fn send_batch(&mut self, requests: &[OrderRequest]) -> Result<(), BatchSendError> {
         let mut sent_internal_order_ids = Vec::new();
         let mut failed = None;
+        let mut batch = Vec::new();
         for request in requests {
-            if let Err(error) = self.send(request.clone()) {
+            if let Err(error) = self.send_request(request, &mut batch) {
                 failed = Some(error);
                 break;
             }
@@ -440,9 +511,10 @@ impl ExecutionVenue for MultiInstrumentOrderBookExchangeSimulator {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::LevelQueueModel;
+    use crate::{RequestLimit, config::LevelQueueModel};
     use monte_core::{ActorId, InternalOrderId, OrderType, Side, TimeInForce};
     use monte_engine::{BookSnapshot, MarketDataUpdate};
+    use monte_execution::RejectReason;
     use monte_feed::{FeedBookLevel, TradeUpdate};
 
     fn single_level_sim(model: LevelQueueModel) -> MultiInstrumentOrderBookExchangeSimulator {
@@ -592,5 +664,267 @@ mod tests {
             })
             .collect();
         assert_eq!(fills, [(1, 1), (0, 0), (1, 1)]);
+    }
+
+    const BTC: &str = "LIGHTER.BTCUSDCP";
+    const ETH: &str = "LIGHTER.ETHUSDCP";
+    const HYPE: &str = "HYPERLIQUID.BTCUSDCP";
+
+    fn limited(max_requests: u32, unit: RequestUnit) -> MultiInstrumentOrderBookExchangeSimulator {
+        let limit = RequestLimit {
+            max_requests,
+            window_ns: 1_000,
+            unit,
+        };
+        let config = |limit| OrderBookExchangeSimulatorConfig::new(0, 0).with_request_limit(limit);
+        let mut sim = MultiInstrumentOrderBookExchangeSimulator::new([
+            (InstrumentId::from(BTC), config(Some(limit))),
+            (InstrumentId::from(ETH), config(Some(limit))),
+            (InstrumentId::from(HYPE), config(None)),
+        ])
+        .unwrap();
+        for instrument in [BTC, ETH, HYPE] {
+            sim.on_market_data_packet(&MarketDataPacket::new(vec![
+                MarketDataUpdate::book_snapshot(BookSnapshot::new(
+                    1,
+                    InstrumentId::from(instrument),
+                    vec![FeedBookLevel::aggregate(100.0, 50.0)],
+                    vec![FeedBookLevel::aggregate(101.0, 50.0)],
+                )),
+            ]));
+        }
+        sim
+    }
+
+    fn bid(timestamp: Timestamp, instrument: &str, id: &str) -> SubmitOrderRequest {
+        SubmitOrderRequest {
+            timestamp,
+            internal_order_id: InternalOrderId::from(id),
+            actor_id: ActorId::from("Actor:test"),
+            instrument: InstrumentId::from(instrument),
+            side: Side::Buy,
+            order_type: OrderType::Limit,
+            time_in_force: TimeInForce::Gtc,
+            price: 99.0,
+            quantity: 1.0,
+            post_only: true,
+            reference_price: None,
+        }
+    }
+
+    fn cancel(timestamp: Timestamp, instrument: &str, id: &str) -> CancelOrderRequest {
+        CancelOrderRequest {
+            timestamp,
+            internal_order_id: InternalOrderId::from(id),
+            venue_order_id: None,
+            actor_id: ActorId::from("Actor:test"),
+            instrument: InstrumentId::from(instrument),
+            side: Side::Buy,
+        }
+    }
+
+    /// Each answer as its order's ID and what became of it.
+    fn answers(
+        sim: &mut MultiInstrumentOrderBookExchangeSimulator,
+        now: Timestamp,
+    ) -> BTreeMap<String, &'static str> {
+        sim.advance_to(now);
+        sim.poll()
+            .iter()
+            .map(|event| {
+                let answer = match event {
+                    OrderEvent::Accepted { .. } => "accepted",
+                    OrderEvent::CancelAccepted { .. } => "canceled",
+                    OrderEvent::Rejected {
+                        reason: RejectReason::RateLimited(_),
+                        ..
+                    } => "submit limited",
+                    OrderEvent::CancelRejected {
+                        reason: RejectReason::RateLimited(_),
+                        ..
+                    } => "cancel limited",
+                    OrderEvent::CancelRejected {
+                        reason: RejectReason::BatchRolledBack,
+                        ..
+                    } => "kept",
+                    _ => "other",
+                };
+                (event.internal_order_id().to_string(), answer)
+            })
+            .collect()
+    }
+
+    fn expected(answers: &[(&str, &'static str)]) -> BTreeMap<String, &'static str> {
+        answers
+            .iter()
+            .map(|&(id, answer)| (id.to_owned(), answer))
+            .collect()
+    }
+
+    #[test]
+    fn a_request_limit_covers_every_instrument_of_its_venue() {
+        for unit in [RequestUnit::Send, RequestUnit::Order] {
+            let mut sim = limited(2, unit);
+            sim.submit(bid(10, BTC, "a")).unwrap();
+            sim.submit(bid(20, ETH, "b")).unwrap();
+            sim.submit(bid(30, BTC, "c")).unwrap();
+            sim.submit(bid(40, HYPE, "other venue")).unwrap();
+            // `a` leaves the window 1,000 ns after it was sent, and no refused
+            // request took its place.
+            sim.submit(bid(1_009, BTC, "d")).unwrap();
+            sim.submit(bid(1_010, ETH, "e")).unwrap();
+            sim.submit(bid(1_011, BTC, "f")).unwrap();
+            assert_eq!(
+                answers(&mut sim, 1_011),
+                expected(&[
+                    ("a", "accepted"),
+                    ("b", "accepted"),
+                    ("c", "submit limited"),
+                    ("other venue", "accepted"),
+                    ("d", "submit limited"),
+                    ("e", "accepted"),
+                    ("f", "submit limited"),
+                ])
+            );
+            let refused = |instrument| sim.rate_limited_requests(&InstrumentId::from(instrument));
+            assert_eq!(refused(BTC), Some(3));
+            assert_eq!(refused(ETH), Some(0));
+            assert_eq!(refused(HYPE), None);
+        }
+    }
+
+    #[test]
+    fn a_batch_uses_up_one_send_or_one_per_order() {
+        let batch = |timestamp| {
+            [
+                OrderRequest::Submit(bid(timestamp, BTC, &format!("{timestamp} btc"))),
+                OrderRequest::Submit(bid(timestamp, HYPE, &format!("{timestamp} hype"))),
+                OrderRequest::Submit(bid(timestamp, ETH, &format!("{timestamp} eth"))),
+            ]
+        };
+        let run = |max_requests, unit| {
+            let mut sim = limited(max_requests, unit);
+            sim.send_batch(&batch(10)).unwrap();
+            sim.send_batch(&batch(20)).unwrap();
+            answers(&mut sim, 20)
+        };
+        assert_eq!(
+            run(1, RequestUnit::Send),
+            expected(&[
+                ("10 btc", "accepted"),
+                ("10 hype", "accepted"),
+                ("10 eth", "accepted"),
+                ("20 btc", "submit limited"),
+                ("20 hype", "accepted"),
+                ("20 eth", "submit limited"),
+            ])
+        );
+        // The limit can run out in the middle of a batch.
+        assert_eq!(
+            run(3, RequestUnit::Order),
+            expected(&[
+                ("10 btc", "accepted"),
+                ("10 hype", "accepted"),
+                ("10 eth", "accepted"),
+                ("20 btc", "accepted"),
+                ("20 hype", "accepted"),
+                ("20 eth", "submit limited"),
+            ])
+        );
+    }
+
+    #[test]
+    fn a_rate_limited_cancel_or_modify_leaves_the_order_resting() {
+        // Hyperliquid cancels the old order of a modify it refuses, but one
+        // over the limit never reached it.
+        let limit = RequestLimit {
+            max_requests: 1,
+            window_ns: 1_000,
+            unit: RequestUnit::Send,
+        };
+        let config = OrderBookExchangeSimulatorConfig::new(5, 5).with_request_limit(Some(limit));
+        let mut sim =
+            MultiInstrumentOrderBookExchangeSimulator::new([(InstrumentId::from(HYPE), config)])
+                .unwrap();
+        let ms = 1_000_000;
+        sim.submit(bid(10, HYPE, "old")).unwrap();
+        assert_eq!(
+            answers(&mut sim, 5 * ms + 10),
+            expected(&[("old", "accepted")])
+        );
+
+        let sent = 5 * ms + 20;
+        sim.submit(bid(sent, HYPE, "uses up the limit")).unwrap();
+        sim.cancel(cancel(sent + 1, HYPE, "old")).unwrap();
+        // Refused when it would have arrived, not when it is sent.
+        assert_eq!(answers(&mut sim, sent + 5 * ms - 1), expected(&[]));
+        assert_eq!(
+            answers(&mut sim, sent + 5 * ms + 1),
+            expected(&[("uses up the limit", "accepted"), ("old", "cancel limited")])
+        );
+
+        let sent = 20 * ms;
+        sim.submit(bid(sent, HYPE, "uses it up again")).unwrap();
+        sim.replace(ReplaceOrderRequest {
+            cancel: cancel(sent + 1, HYPE, "old"),
+            submit: SubmitOrderRequest {
+                price: 98.0,
+                ..bid(sent + 1, HYPE, "new")
+            },
+        })
+        .unwrap();
+        assert_eq!(
+            answers(&mut sim, sent + 5 * ms + 1),
+            expected(&[
+                ("uses it up again", "accepted"),
+                ("old", "kept"),
+                ("new", "submit limited"),
+            ])
+        );
+        assert_eq!(
+            sim.rate_limited_requests(&InstrumentId::from(HYPE)),
+            Some(2)
+        );
+
+        // The old order still rests, at its old price.
+        let sent = 40 * ms;
+        sim.cancel(cancel(sent, HYPE, "old")).unwrap();
+        assert_eq!(
+            answers(&mut sim, sent + 5 * ms),
+            expected(&[("old", "canceled")])
+        );
+    }
+
+    #[test]
+    fn a_venue_has_one_request_limit() {
+        let limit = |max_requests, window_ns| RequestLimit {
+            max_requests,
+            window_ns,
+            unit: RequestUnit::Send,
+        };
+        let build = |btc, eth| {
+            let config = OrderBookExchangeSimulatorConfig::new(0, 0);
+            MultiInstrumentOrderBookExchangeSimulator::new([
+                (InstrumentId::from(BTC), config.with_request_limit(btc)),
+                (InstrumentId::from(ETH), config.with_request_limit(eth)),
+            ])
+            .err()
+            .map(|error| error.to_string())
+        };
+        assert_eq!(build(Some(limit(1, 1)), Some(limit(1, 1))), None);
+        for (btc, eth, message) in [
+            (Some(limit(1, 1)), None, "different request limits"),
+            (None, Some(limit(1, 1)), "different request limits"),
+            (
+                Some(limit(1, 1)),
+                Some(limit(2, 1)),
+                "different request limits",
+            ),
+            (Some(limit(0, 1)), Some(limit(0, 1)), "at least one request"),
+            (Some(limit(1, 0)), Some(limit(1, 0)), "longer than zero"),
+        ] {
+            let error = build(btc, eth).unwrap();
+            assert!(error.contains(message), "{error}");
+        }
     }
 }

@@ -54,8 +54,10 @@ Venue-neutral steps: [Running Live Strategies](../../operations/live-strategies.
 - **Fees:** computed from each trade's maker/taker rate (in millionths) × notional (`maker_fee_bps` / `taker_fee_bps` refused).
 - **Simulation tiers (`account_type`):**
 
-  `account_type` sets the simulated fees. Monte does not add the tier's speed
-  bump, so include it in the
+  `account_type` sets the simulated fees. It does not set the rate limit: for
+  Standard's, add `request_limit=RequestLimit(40, 60)`
+  ([Request limits](../../concepts/execution-and-simulator-semantics.md#request-limits)).
+  Monte does not add the tier's speed bump, so include it in the
   [latency model](../../concepts/execution-and-simulator-semantics.md#latency-parameters).
 
   | `account_type` | Maker / Taker bps | Speed bump |

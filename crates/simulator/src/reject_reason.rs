@@ -21,6 +21,8 @@ pub enum RejectReason {
     PriceOutOfRange,
     /// A passive or resting order on an AMM venue that only accepts IOC swaps.
     PassiveOrderUnsupported,
+    /// Over the config's `request_limit`: the venue took nothing.
+    RateLimited,
 }
 
 impl RejectReason {
@@ -40,6 +42,7 @@ impl RejectReason {
             Self::ReplacedOrderGone => REPLACED_ORDER_GONE_REASON,
             Self::PriceOutOfRange => "price_out_of_range",
             Self::PassiveOrderUnsupported => "passive_order_unsupported",
+            Self::RateLimited => "rate_limited",
         }
     }
 }
@@ -62,6 +65,7 @@ impl RejectReason {
             Self::UnknownSimulatedOrder => Execution::OrderNotLive(id),
             Self::OrderAlreadyFilled => Execution::OrderAlreadyFilled,
             Self::ReplacedOrderGone => Execution::ReplacedOrderGone,
+            Self::RateLimited => Execution::RateLimited(id),
         }
     }
 }

@@ -723,6 +723,7 @@ fn summarize_case(
         let fills = runner.venue.book_cross_fills(instrument);
         stats.num_book_cross_fills = fills.map(|fills| fills.count);
         stats.book_cross_volume = fills.map(|fills| fills.quantity);
+        stats.num_rate_limited_requests = runner.venue.rate_limited_requests(instrument);
     }
     #[cfg(feature = "profiling")]
     record_profile_counter(&mut profile.summary_generation, summary_start);

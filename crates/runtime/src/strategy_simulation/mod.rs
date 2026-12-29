@@ -24,8 +24,8 @@ mod summary;
 mod venue_stream;
 
 pub(crate) use spec::{
-    FeeBpsSpec, LevelQueueModelSpec, build_order_rules, resolve_fees_for_instruments,
-    validate_order_size_inputs,
+    FeeBpsSpec, LevelQueueModelSpec, RequestLimitSpec, build_order_rules,
+    resolve_fees_for_instruments, validate_order_size_inputs,
 };
 
 use anyhow::Result;

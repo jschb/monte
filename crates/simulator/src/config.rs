@@ -143,6 +143,26 @@ impl LatencyModel {
     }
 }
 
+/// What uses up a [`RequestLimit`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum RequestUnit {
+    /// Everything a strategy cycle sends to the venue, as one batch.
+    #[default]
+    Send,
+    /// Each submit, modify and cancel.
+    Order,
+}
+
+/// How many requests a venue takes from an account in any `window_ns`. It
+/// refuses the rest as rate limited, and a refused request does not use up
+/// the limit. The limit covers every instrument of the venue.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RequestLimit {
+    pub max_requests: u32,
+    pub window_ns: Timestamp,
+    pub unit: RequestUnit,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct OrderBookExchangeSimulatorConfig {
     pub kraken_futures: Option<KrakenFuturesRules>,
@@ -166,6 +186,10 @@ pub struct OrderBookExchangeSimulatorConfig {
     pub lighter_account_type: Option<LighterAccountType>,
     /// Independent transaction ordering for Premium maker-only and unrestricted keys.
     pub split_maker_taker: bool,
+    /// The venue's request limit, if any. A
+    /// [`MultiInstrumentOrderBookExchangeSimulator`](crate::MultiInstrumentOrderBookExchangeSimulator)
+    /// applies it, and needs the same one on each of the venue's instruments.
+    pub request_limit: Option<RequestLimit>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -176,6 +200,7 @@ pub struct OrderBookExchangeSimulatorConfigError {
 #[derive(Clone, Debug, PartialEq)]
 enum ConfigErrorKind {
     NotPremium,
+    RequestLimit(RequestLimit),
     LatencyBelowLookahead {
         field: &'static str,
         latency_ms: u64,
@@ -194,6 +219,12 @@ impl fmt::Display for OrderBookExchangeSimulatorConfigError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self.kind {
             ConfigErrorKind::NotPremium => write!(f, "split_maker_taker requires Lighter Premium"),
+            ConfigErrorKind::RequestLimit(limit) => write!(
+                f,
+                "request_limit must allow at least one request in a window longer than zero; got \
+                 {} in {} ns",
+                limit.max_requests, limit.window_ns
+            ),
             ConfigErrorKind::LatencyBelowLookahead {
                 field,
                 latency_ms,
@@ -247,6 +278,7 @@ impl OrderBookExchangeSimulatorConfig {
             split_maker_taker: false,
             lighter_account_type: None,
             kraken_futures: None,
+            request_limit: None,
         }
     }
 
@@ -272,6 +304,11 @@ impl OrderBookExchangeSimulatorConfig {
 
     pub fn with_fill_on_book_cross(mut self, fill: bool) -> Self {
         self.fill_on_book_cross = fill;
+        self
+    }
+
+    pub fn with_request_limit(mut self, limit: Option<RequestLimit>) -> Self {
+        self.request_limit = limit;
         self
     }
 
@@ -302,6 +339,13 @@ impl OrderBookExchangeSimulatorConfig {
         {
             return Err(OrderBookExchangeSimulatorConfigError {
                 kind: ConfigErrorKind::NotPremium,
+            });
+        }
+        if let Some(limit) = self.request_limit
+            && (limit.max_requests == 0 || limit.window_ns == 0)
+        {
+            return Err(OrderBookExchangeSimulatorConfigError {
+                kind: ConfigErrorKind::RequestLimit(limit),
             });
         }
         if let LevelQueueModel::Power {

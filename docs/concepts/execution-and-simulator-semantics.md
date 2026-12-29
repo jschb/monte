@@ -185,6 +185,7 @@ The other simulator settings are:
 | --- | --- | --- |
 | `level_queue_model` | `PowerQueue()` | On a level venue, how much of a level is ahead of a simulated order. `PowerQueue` and `RiskAverseQueue` join behind the quantity shown and split unexplained cancellations; see [Cancels](simulator-fill-model/level-venues.md#cancels). `PendleFrontQueue`, on PENDLELOB only, joins in front of it; see [Pendle LOB](simulator-fill-model/level-venues.md#pendle-lob-apy-keyed-levels). |
 | `fill_on_book_cross` | `True` | On a level venue, whether a book message showing the other side at or through a resting order fills it before any trade reaches it. See [Turning book cross fills off](simulator-fill-model/level-venues.md#turning-book-cross-fills-off). |
+| `request_limit` | `None` | How many requests the venue takes before it refuses more. See [Request limits](#request-limits). |
 | `account_type` | `"premium"` (Lighter only) | Sets the default fee tier. It does not change latency. |
 | `order_entry_mode` | `"single_key"` | Use `"split_maker_taker"` on Lighter Premium to simulate separate API keys. |
 
@@ -194,6 +195,35 @@ IOC. Cancels of non-ALO orders still queue behind them.
 Default fees also follow the tier (`0.4 bps maker / 2.8 bps taker`
 for `"premium"`, `0 / 0 bps` for `"standard"`, `1.5 / 1.5 bps` for `"plus"`)
 unless `fees_bps` overrides them.
+
+#### Request limits
+
+Venues limit how many requests an account can send. By default the simulator
+takes any number, so a strategy that sends too many looks fine in a simulation
+and is refused live. `request_limit` makes the simulator refuse them too:
+
+```python
+SimulatorConfig(
+    "LIGHTER.BTCUSDCP",
+    latency_model,
+    request_limit=RequestLimit(40, 60),  # 40 sends in any 60 seconds
+)
+```
+
+- **What counts:** with `unit="send"`, the default, everything a strategy cycle
+  sends to the venue counts once, as on a venue that takes batches. With
+  `unit="order"`, each submit, modify and cancel counts. Live, a venue can
+  split a large batch into several sends, which the simulator does not.
+- **Who shares it:** all the venue's instruments, as its account does. Set the
+  same `request_limit` on each, or the simulator refuses the config.
+- **Over the limit:** the request is refused as `rate_limited`, at the time it
+  would have arrived, and changes no order. The strategy then follows the same
+  [backoff](../architecture/prod-strategy-architecture.md#rate-limits) as live,
+  which waits longer after each refusal and in the end stops it. The summary
+  counts refusals in `num_rate_limited_requests`.
+- **The window** slides, and follows the times requests are sent. A refused
+  request does not use up the limit. A venue may count differently, so leave
+  some room.
 
 Choosing values:
 

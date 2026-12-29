@@ -91,6 +91,9 @@ pub(crate) struct InstrumentStats {
     pub(crate) num_cancel_attempts: usize,
     pub(crate) num_cancel_rejects: usize,
     pub(crate) num_cancel_successes: usize,
+    /// With a `request_limit`, the requests refused for being over it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) num_rate_limited_requests: Option<usize>,
     pub(crate) min_position: f64,
     pub(crate) max_position: f64,
     pub(crate) ending_mark_price: f64,
@@ -255,6 +258,7 @@ fn finish_summary(
                 num_fills: builder.num_fills,
                 num_book_cross_fills: None,
                 book_cross_volume: None,
+                num_rate_limited_requests: None,
                 volume: builder.volume,
                 pass_volume: builder.pass_volume,
                 aggr_volume: builder.aggr_volume,

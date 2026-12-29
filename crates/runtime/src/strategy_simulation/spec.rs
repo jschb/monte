@@ -14,8 +14,8 @@ use monte_market_data::replay::{
 use monte_simulator::{
     DEFAULT_CANCEL_AHEAD_EXPONENT, KrakenFuturesRules, LatencyLeg, LatencyModel, LatencySample,
     LatencyTrace, LevelQueueModel, LighterAccountType, MAX_PENDLE_TAKER_FEE_PER_YEAR_BPS,
-    OrderBookExchangeSimulator, OrderBookExchangeSimulatorConfig, RequestLatency, SimulatorClock,
-    supports_venue_time,
+    OrderBookExchangeSimulator, OrderBookExchangeSimulatorConfig, RequestLatency, RequestLimit,
+    RequestUnit, SimulatorClock, supports_venue_time,
 };
 use monte_strategy::OrderSizeRules;
 use monte_venues::fees::{
@@ -1016,6 +1016,9 @@ struct RawSimulatorSpec {
     /// See `OrderBookExchangeSimulatorConfig::fill_on_book_cross`.
     #[serde(default)]
     fill_on_book_cross: Option<bool>,
+    /// See `OrderBookExchangeSimulatorConfig::request_limit`.
+    #[serde(default)]
+    request_limit: Option<RequestLimitSpec>,
     /// Lighter only: `"premium"` (default), `"standard"`, or `"plus"`.
     #[serde(default)]
     account_type: Option<AccountTypeSpec>,
@@ -1035,11 +1038,43 @@ impl TryFrom<RawSimulatorSpec> for SimulatorSpec {
             instrument: raw.instrument,
             timing: OrderBookExchangeSimulatorConfig::with_latency_model(latency_model)
                 .with_level_queue_model(raw.level_queue_model.0)
-                .with_fill_on_book_cross(raw.fill_on_book_cross.unwrap_or(true)),
+                .with_fill_on_book_cross(raw.fill_on_book_cross.unwrap_or(true))
+                .with_request_limit(raw.request_limit.map(Into::into)),
             account_type: raw.account_type,
             order_entry_mode: raw.order_entry_mode,
             latency_trace: latency_trace.map(Arc::new),
         })
+    }
+}
+
+/// A `monte_simulator::RequestLimit` as configs write it.
+#[derive(Clone, Copy, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct RequestLimitSpec {
+    max_requests: u32,
+    window_ms: u64,
+    #[serde(default)]
+    unit: RequestUnitSpec,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum RequestUnitSpec {
+    #[default]
+    Send,
+    Order,
+}
+
+impl From<RequestLimitSpec> for RequestLimit {
+    fn from(spec: RequestLimitSpec) -> Self {
+        Self {
+            max_requests: spec.max_requests,
+            window_ns: spec.window_ms.saturating_mul(1_000_000),
+            unit: match spec.unit {
+                RequestUnitSpec::Send => RequestUnit::Send,
+                RequestUnitSpec::Order => RequestUnit::Order,
+            },
+        }
     }
 }
 
@@ -1223,6 +1258,35 @@ mod tests {
             .unwrap();
             assert_eq!(spec.timing.fill_on_book_cross, expected);
         }
+    }
+
+    #[test]
+    fn a_request_limit_counts_sends_unless_the_spec_says_orders() {
+        let limit = |field: &str| {
+            serde_json::from_str::<SimulatorSpec>(&format!(
+                r#"{{"instrument": "LIGHTER.BTCUSDCP", "latency_model": {{"type": "constant_receive",
+                "alo_submit_ms": 0, "non_alo_submit_ms": 0, "cancel_ms": 0}}{field}}}"#
+            ))
+            .map(|spec| spec.timing.request_limit)
+        };
+        let expected = |unit| {
+            Some(RequestLimit {
+                max_requests: 40,
+                window_ns: 60_000_000_000,
+                unit,
+            })
+        };
+        assert_eq!(limit("").unwrap(), None);
+        for (unit, parsed) in [
+            ("", RequestUnit::Send),
+            (r#", "unit": "send""#, RequestUnit::Send),
+            (r#", "unit": "order""#, RequestUnit::Order),
+        ] {
+            let field =
+                format!(r#", "request_limit": {{"max_requests": 40, "window_ms": 60000{unit}}}"#);
+            assert_eq!(limit(&field).unwrap(), expected(parsed));
+        }
+        assert!(limit(r#", "request_limit": {"max_requests": 40}"#).is_err());
     }
 
     /// From text, as a config is read: a parsed `Value` hides numbers that

@@ -17,6 +17,7 @@ from monte._cargo import (
 from monte.market_data.venue_names import canonicalize_payload
 from .latency_model import LatencyModel
 from .queue_model import LevelQueueModel
+from .request_limit import RequestLimit
 from .strategies import Strategy
 
 JsonObject = dict[str, Any]
@@ -36,6 +37,9 @@ class SimulatorConfig:
     # Level venues only: whether a book message showing the other side at or
     # through a resting order fills it before any trade reaches it.
     fill_on_book_cross: bool = True
+    # How many requests the venue takes before it refuses more, or None for no
+    # limit. The venue's instruments share it, so set the same one on each.
+    request_limit: RequestLimit | None = None
     # Lighter only: "premium" (default), "standard", or "plus". Sets the fee tier.
     account_type: Literal["premium", "standard", "plus"] | None = None
 
@@ -57,6 +61,11 @@ class SimulatorConfig:
 
         if not isinstance(self.fill_on_book_cross, bool):
             raise TypeError(f"{self.instrument}: fill_on_book_cross must be a bool")
+        if self.request_limit is not None and not isinstance(self.request_limit, RequestLimit):
+            raise TypeError(
+                f"{self.instrument}: request_limit must be a RequestLimit, "
+                f"not {self.request_limit!r}"
+            )
 
     def to_dict(self) -> JsonObject:
         payload: JsonObject = {
@@ -67,6 +76,8 @@ class SimulatorConfig:
             payload["level_queue_model"] = self.level_queue_model.to_dict()
         if not self.fill_on_book_cross:
             payload["fill_on_book_cross"] = False
+        if self.request_limit is not None:
+            payload["request_limit"] = self.request_limit.to_dict()
         if self.order_entry_mode is not None:
             payload["order_entry_mode"] = self.order_entry_mode
         if self.account_type is not None:

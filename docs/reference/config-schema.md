@@ -531,6 +531,7 @@ Each simulator stands in for the venue of one instrument:
 | `latency_model` | required | How long requests and responses take. See [Simulator Timing](#simulator-timing). |
 | `level_queue_model` | `{"type": "power"}` | Level venues only. How much of a price level is assumed to be ahead of your order: see below. |
 | `fill_on_book_cross` | `true` | Level venues only. Whether your resting order fills when the book shows the other side at or through its price, before any trade reaches it. See [Turning book cross fills off](../concepts/simulator-fill-model/level-venues.md#turning-book-cross-fills-off). |
+| `request_limit` | none | How many requests the venue takes before it refuses more, as `{"max_requests": 40, "window_ms": 60000, "unit": "send"}`. `unit` is `"send"` (default), which counts each strategy cycle's requests once, or `"order"`, which counts each request. All of a venue's instruments share it and must set the same one. See [Request limits](../concepts/execution-and-simulator-semantics.md#request-limits). |
 | `account_type` | `"premium"` | Lighter only: `"premium"`, `"standard"` or `"plus"`. Sets the default fees, not the latency. |
 | `order_entry_mode` | `"single_key"` | `"split_maker_taker"` simulates separate maker and taker keys, on Lighter Premium only. |
 
@@ -659,7 +660,9 @@ Each instrument in `instr_stats` has:
   upper bound on the fills no trade explains.
 - **Requests:** `num_submit_attempts`, `num_submit_successes` and
   `num_submit_rejects`, and the same three for cancels. A modify counts as one
-  submit attempt and one cancel attempt.
+  submit attempt and one cancel attempt. With a `request_limit`,
+  `num_rate_limited_requests` is how many the venue refused for being over it,
+  a modify counting as one.
 - **When asked for:** `gas` (`calls`, `gas`, `gas_mon`, `gas_quote`), and
   `markouts` with the `pnl_mark_signal` they used. Only compare markouts that
   use the same mark.

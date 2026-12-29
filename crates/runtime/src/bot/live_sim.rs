@@ -7,8 +7,8 @@ use super::live::{LiveRunner, LiveRuntime, LiveVenue};
 use super::*;
 use crate::build_live_sim_strategy_engine;
 use crate::strategy_simulation::{
-    FeeBpsSpec, LevelQueueModelSpec, build_order_rules, resolve_fees_for_instruments,
-    validate_order_size_inputs,
+    FeeBpsSpec, LevelQueueModelSpec, RequestLimitSpec, build_order_rules,
+    resolve_fees_for_instruments, validate_order_size_inputs,
 };
 use monte_core::StrategyId;
 use monte_simulator::{
@@ -57,6 +57,8 @@ struct LiveSimInstrumentSpec {
     level_queue_model: LevelQueueModelSpec,
     #[serde(default)]
     fill_on_book_cross: Option<bool>,
+    #[serde(default)]
+    request_limit: Option<RequestLimitSpec>,
     kraken_futures: Option<LiveFuturesRules>,
 }
 
@@ -304,7 +306,8 @@ pub(super) fn live_sim_runtime(
         })
             .with_fees(fees[instrument].flat)
             .with_level_queue_model(queue_model)
-            .with_fill_on_book_cross(spec.and_then(|s| s.fill_on_book_cross).unwrap_or(true));
+            .with_fill_on_book_cross(spec.and_then(|s| s.fill_on_book_cross).unwrap_or(true))
+            .with_request_limit(spec.and_then(|s| s.request_limit).map(Into::into));
         sim_cfg.taker_fee_per_year_bps = fees[instrument].taker_per_year;
         let rules = spec.and_then(|s| s.kraken_futures.as_ref());
         if monte_engine::SourceExchange::from_instrument(instrument)

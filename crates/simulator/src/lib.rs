@@ -13,6 +13,7 @@ mod multi;
 mod orders;
 mod records;
 mod reject_reason;
+mod request_budget;
 mod simulator;
 mod util;
 mod venue_time;
@@ -20,7 +21,8 @@ mod venue_time;
 pub use config::{
     DEFAULT_CANCEL_AHEAD_EXPONENT, KrakenFuturesRules, LatencyModel, LevelQueueModel,
     LighterAccountType, MAX_PENDLE_TAKER_FEE_PER_YEAR_BPS, OrderBookExchangeSimulatorConfig,
-    OrderBookExchangeSimulatorConfigError, RequestLatency, SimulatorClock, SimulatorTimeline,
+    OrderBookExchangeSimulatorConfigError, RequestLatency, RequestLimit, RequestUnit,
+    SimulatorClock, SimulatorTimeline,
 };
 pub use latency_trace::{LatencyLeg, LatencySample, LatencyTrace, LatencyTraceError};
 pub use multi::{GasLimits, MultiInstrumentOrderBookExchangeSimulator, SimulatedGas};
