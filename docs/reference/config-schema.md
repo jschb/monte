@@ -259,6 +259,7 @@ lists the optional ones, their defaults, and the credentials to set.
 | `type` | Also required |
 | --- | --- |
 | [`AftermathPerps`](../venues/order-entry/aftermath-perps.md#configuration) | `grpc_url`, `market_id`, `account_id`, `capability_id` |
+| [`Arcus`](../venues/order-entry/arcus.md#config-fields) | `market`, `account_address` |
 | [`Atlas`](../venues/order-entry/atlas.md#config-fields) | `market_id`, `account` |
 | [`Based`](../venues/order-entry/based.md#configuration) | `symbol`; `leverage` for a perpetual |
 | [`Binance`](../venues/order-entry/binance.md#config-fields) | `symbol`; `leverage` for a perpetual |
@@ -445,7 +446,7 @@ mixed.
 | `yield_fee_rate` | no | The share of `YT` (Yield Token) interest Pendle keeps, from 0 to below 1. Default `0.05`. |
 | `maker_rewards` | no | Map of `PENDLELOB` instrument, one per market, to what Pendle pays its makers: `long_per_day` and `short_per_day` in quote (default 0), and `long_range` and `short_range` (default `0.035` and `0.07`). Adds `maker_rewards_quote` to the summary. Fails when the market's `PENDLE` pool was not recorded. See [Maker rewards](../venues/market-data/pendle-lob.md#maker-rewards). Default: none. |
 | `holder_rewards` | no | Map of Pendle `PT` or `YT` to the [rewards paid for holding it](../venues/market-data/pendle.md#rewards-for-holding-pt-or-yt), such as `{"PENDLELOB.143.YT_USDAT_14JAN2027_88C5D8": [{"apr": 0.04}]}`. Each has an `apr` from 0 to 1 (`0.04` is 4% a year) and optional `start_ns` and `end_ns`. Adds `holder_rewards_quote` to the summary. Default: none. |
-| `include_markouts` | no | Add **markouts** to the summary: how far the price moved after each fill, a measure of fill quality. They use each traded instrument's PnL mark (`pnl_mark_signal` or its default), at `0`, `1`, `2`, `4`, `8` and `16` seconds after the fill is received. Default `false`. |
+| `include_markouts` | no | Add **markouts** to the summary: how far the price moved after each fill, a measure of fill quality. They use each traded instrument's PnL mark (`pnl_mark_signal` or its default), at `0`, `1`, `2`, `4`, `8`, `16`, `32`, `64`, `128` and `256` seconds after the fill is received. Default `false`. |
 | `ignore_drawdown_limits` | no | Turn `drawdown_reduce` and `drawdown_shutdown` off in every case, to [compare Strategies over the whole replay](../core-workflow/build-a-strategy.md#compare-strategies-without-drawdown-limits). The strategy files keep them, and the summary still reports `max_drawdown`. Default `false`. |
 
 `include_funding` and `include_yield` also cover instruments that only have a
@@ -487,7 +488,7 @@ in between.
 
 Recorded ticks are read from:
 
-- `tick_size`: ATLAS, Aster, Based, Binance, Bitget, Bullet, Bybit, Crypto.com, EdgeX, Gate, Kraken, KuCoin, OKX, Ondo
+- `tick_size`: Arcus, ATLAS, Aster, Based, Binance, Bitget, Bullet, Bybit, Crypto.com, EdgeX, Gate, Kraken, KuCoin, OKX, Ondo
 - `price_tick`: Extended, Phoenix, QFEX, Travix
 - `quote_increment`: Coinbase
 - `10^-price_decimals`: Lighter

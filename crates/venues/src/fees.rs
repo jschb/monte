@@ -37,6 +37,10 @@ pub fn default_fee_bps(instrument: &str) -> Option<FeeBps> {
     let (venue, symbol) = instrument.split_once('.')?;
     let perp = monte_core::is_perp_symbol(symbol);
     match venue {
+        // Arcus tier 0 on crypto markets (GET /v1/markets baseMakerFeePpm and
+        // baseTakerFeePpm), 2026-12-28. Its equity, commodity and index markets
+        // charge 0 / 2.25 bps: give those in the simulation spec.
+        crate::arcus::VENUE => bps(1.5, 4.5),
         // Aster's general crypto perpetuals at the lowest VIP tier (its docs'
         // perpetual fees page, 2026-12-28). RWA perpetuals, such as stocks,
         // indices and metals, pay 1.25 bps taker, and "Group B" coins 10 bps:
@@ -208,6 +212,7 @@ mod tests {
     #[test]
     fn spot_and_perps_pay_their_own_venue_s_fees() {
         for (instrument, expected) in [
+            ("ARCUS.BTCUSDGP", (1.5, 4.5)),
             ("ASTER.BTCUSDTP", (0.0, 4.0)),
             ("ATLAS.BTCUSDTP", (1.5, 4.5)),
             ("ATLAS.ZROUSDT", (4.0, 7.0)),
