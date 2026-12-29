@@ -146,6 +146,9 @@ hedger = Aggressor(
 - **That edge is also the price limit.** It hedges once the edge reaches the
   best price, and never pays more than 20 bps through its valuation. A larger
   `global_iterations_max` leaves small positions unhedged for longer.
+- **Polymarket buys can go past flat.** They spend a fixed amount of USDC, so
+  a better price brings more shares; see its
+  [IOC orders](../../venues/order-entry/polymarket.md#orders).
 - **It reacts to fills.** Every fill in the Strategy re-evaluates each Actor,
   so it does not wait for its own market to move.
 - **Use one hedger per global position.** An Actor counts only its own
