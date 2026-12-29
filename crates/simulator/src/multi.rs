@@ -747,6 +747,7 @@ mod tests {
                         reason: RejectReason::BatchRolledBack,
                         ..
                     } => "kept",
+                    OrderEvent::Expired { .. } => "expired",
                     _ => "other",
                 };
                 (event.internal_order_id().to_string(), answer)
@@ -893,6 +894,114 @@ mod tests {
             answers(&mut sim, sent + 5 * ms),
             expected(&[("old", "canceled")])
         );
+    }
+
+    fn limited_to_one(window_ns: Timestamp, submit_ms: u64) -> OrderBookExchangeSimulatorConfig {
+        OrderBookExchangeSimulatorConfig::new(submit_ms, 5).with_request_limit(Some(RequestLimit {
+            max_requests: 1,
+            window_ns,
+            unit: RequestUnit::Send,
+        }))
+    }
+
+    #[test]
+    fn a_cancel_that_overtakes_a_refused_submit_does_not_hide_the_refusal() {
+        let ms = 1_000_000;
+        let mut sim = MultiInstrumentOrderBookExchangeSimulator::new([(
+            InstrumentId::from(HYPE),
+            limited_to_one(100 * ms, 200),
+        )])
+        .unwrap();
+        sim.submit(bid(0, HYPE, "taken")).unwrap();
+        sim.submit(bid(10 * ms, HYPE, "refused")).unwrap();
+        // The window is open again, so the venue takes this cancel.
+        sim.cancel(cancel(110 * ms, HYPE, "refused")).unwrap();
+        assert_eq!(
+            answers(&mut sim, 209 * ms),
+            expected(&[("taken", "accepted"), ("refused", "other")])
+        );
+        assert_eq!(
+            answers(&mut sim, 210 * ms),
+            expected(&[("refused", "submit limited")])
+        );
+        assert_eq!(
+            sim.rate_limited_requests(&InstrumentId::from(HYPE)),
+            Some(1)
+        );
+    }
+
+    #[test]
+    fn a_fill_does_not_hide_the_refusal_of_a_modify_on_its_way() {
+        let ms = 1_000_000;
+        for instrument in [BTC, HYPE] {
+            let config = limited_to_one(1_000 * ms, 5);
+            let mut sim = MultiInstrumentOrderBookExchangeSimulator::new([(
+                InstrumentId::from(instrument),
+                config,
+            )])
+            .unwrap();
+            sim.on_market_data_packet(&MarketDataPacket::new(vec![
+                MarketDataUpdate::book_snapshot(BookSnapshot::new(
+                    0,
+                    InstrumentId::from(instrument),
+                    vec![FeedBookLevel::aggregate(100.0, 50.0)],
+                    vec![FeedBookLevel::aggregate(101.0, 50.0)],
+                )),
+            ]));
+            sim.submit(bid(0, instrument, "old")).unwrap();
+            assert_eq!(answers(&mut sim, 5 * ms), expected(&[("old", "accepted")]));
+            let sent = 10 * ms;
+            sim.replace(ReplaceOrderRequest {
+                cancel: cancel(sent, instrument, "old"),
+                submit: bid(sent, instrument, "new"),
+            })
+            .unwrap();
+            sim.on_market_data_packet(&MarketDataPacket::new(vec![
+                MarketDataUpdate::trade_update(
+                    InstrumentId::from(instrument),
+                    TradeUpdate::new(12 * ms, Side::Sell, 98.0, 5.0),
+                ),
+            ]));
+            sim.advance_to(12 * ms);
+            sim.poll();
+            assert_eq!(sim.fill_count(), 1, "{instrument}");
+            assert_eq!(
+                answers(&mut sim, 15 * ms),
+                expected(&[("old", "kept"), ("new", "submit limited")]),
+                "{instrument}"
+            );
+            assert_eq!(
+                sim.rate_limited_requests(&InstrumentId::from(instrument)),
+                Some(1)
+            );
+        }
+    }
+
+    /// QFEX names both orders of a modify with one ID, so canceling the new
+    /// one cancels the old one, which a refused modify left resting.
+    #[test]
+    fn canceling_the_new_order_of_a_refused_modify_cancels_the_old_one() {
+        const QFEX: &str = "QFEX.AAPLUSDP";
+        let ms = 1_000_000;
+        let mut sim = MultiInstrumentOrderBookExchangeSimulator::new([(
+            InstrumentId::from(QFEX),
+            limited_to_one(20 * ms, 5),
+        )])
+        .unwrap();
+        sim.submit(bid(0, QFEX, "old")).unwrap();
+        assert_eq!(answers(&mut sim, 5 * ms), expected(&[("old", "accepted")]));
+        sim.replace(ReplaceOrderRequest {
+            cancel: cancel(17 * ms, QFEX, "old"),
+            submit: bid(17 * ms, QFEX, "new"),
+        })
+        .unwrap();
+        // Sent before the refusal arrives, once the window is open again.
+        sim.cancel(cancel(20 * ms, QFEX, "new")).unwrap();
+        assert_eq!(
+            answers(&mut sim, 22 * ms),
+            expected(&[("old", "kept"), ("new", "submit limited")])
+        );
+        assert_eq!(answers(&mut sim, 25 * ms), expected(&[("old", "expired")]));
     }
 
     #[test]
