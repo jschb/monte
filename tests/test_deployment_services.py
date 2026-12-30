@@ -83,7 +83,7 @@ class DeploymentServicesTests(unittest.TestCase):
             unit = (root / "systemd" / "monte-recorder-coinbase.service").read_text(
                 encoding="utf-8"
             )
-            self.assertIn("ExecStart=/srv/monte/target/release/coinbase_recorder", unit)
+            self.assertIn("ExecStart=/srv/monte/target/release/recorder coinbase\n", unit)
             self.assertIn("\nUMask=0077\n", unit)
             self.assertNotIn("MARKET_DATA_CONFIG", unit)
             self.assertIn("Environment=MARKET_DATA_SEGMENT_SPOOL=/data/monte-segment-spool", unit)
@@ -1989,12 +1989,35 @@ class DeploymentServicesTests(unittest.TestCase):
 
         self.assertTrue(any("rclone_remote" in error for error in errors))
         self.assertTrue(any("rclone_config_path" in error for error in errors))
-        self.assertTrue(any("missing Rust writer binary source" in error for error in errors))
+        self.assertTrue(any("is not a recorder in" in error for error in errors))
         self.assertTrue(any("duplicate recorder unit" in error for error in errors))
         self.assertTrue(any("output_format" in error for error in errors))
         self.assertTrue(any("database_upload" in error for error in errors))
         self.assertTrue(any("database_table" in error for error in errors))
         self.assertTrue(any("sample_interval_ms" in error for error in errors))
+
+    def test_validation_reports_a_repo_root_without_the_recorder_list(self) -> None:
+        config = DeploymentConfig.from_dict(
+            {
+                "repo_path": "/srv/monte",
+                "colo": "fal",
+                "rclone_remote": "bad",
+                "recorders": [
+                    {
+                        "name": "coinbase",
+                        "binary": "coinbase_recorder",
+                        "instruments": [{"product_id": "MON-USD"}],
+                    }
+                ],
+            }
+        )
+        with TemporaryDirectory() as root:
+            errors = validate_deployment(config, repo_root=root)
+
+        self.assertTrue(any("cannot read the recorder list" in error for error in errors))
+        # The other problems are still reported, and no recorder is called unknown.
+        self.assertTrue(any("rclone_remote" in error for error in errors))
+        self.assertFalse(any("is not a recorder in" in error for error in errors))
 
     def test_viewer_unit_matches_the_unit_running_in_production(self) -> None:
         """The generated unit is meant to replace a hand-installed one, so
@@ -2225,6 +2248,134 @@ class SegmentCompactionDeploymentTests(unittest.TestCase):
 
 
 
+class DirectSocketTests(unittest.TestCase):
+    REPO_ROOT = Path(__file__).resolve().parents[1]
+    BINANCE = {
+        "name": "binance-perp",
+        "binary": "binance_recorder",
+        "extra_env": {"BINANCE_CATEGORY": "perp"},
+        "instruments": [{"category": "perp", "symbol": "BTCUSDT"}],
+    }
+
+    def config(self, **recorder) -> DeploymentConfig:
+        return DeploymentConfig.from_dict(
+            {
+                "repo_path": "/srv/monte",
+                "colo": "fal",
+                "recorders": [dict(self.BINANCE, **recorder)],
+            }
+        )
+
+    def errors(self, config: DeploymentConfig) -> list[str]:
+        return validate_deployment(config, repo_root=self.REPO_ROOT)
+
+    def test_a_recorder_serves_no_socket_unless_asked(self) -> None:
+        for config in (self.config(), self.config(direct_socket=False)):
+            unit = recorder_unit(config, config.recorders[0])
+            self.assertNotIn("RuntimeDirectory", unit)
+            self.assertNotIn("MARKET_DATA_DIRECT_SOCKET", unit)
+            self.assertEqual(self.errors(config), [])
+
+    def test_a_direct_socket_gets_a_private_directory_of_its_own(self) -> None:
+        config = self.config(direct_socket=True)
+        self.assertEqual(self.errors(config), [])
+        unit = recorder_unit(config, config.recorders[0])
+        self.assertIn(
+            "\nRuntimeDirectory=monte-md-binance-perp\n"
+            "RuntimeDirectoryMode=0700\n"
+            "Environment=MARKET_DATA_DIRECT_SOCKET=/run/monte-md-binance-perp/md.sock\n",
+            unit,
+        )
+        self.assertLess(unit.index("RuntimeDirectory="), unit.index("ExecStart="))
+
+    def test_a_ring_size_reaches_the_recorder_only_when_set(self) -> None:
+        default = self.config(direct_socket=True)
+        self.assertNotIn("RING_MIB", recorder_unit(default, default.recorders[0]))
+        config = self.config(direct_socket=True, direct_ring_mib=4)
+        self.assertEqual(self.errors(config), [])
+        unit = recorder_unit(config, config.recorders[0])
+        self.assertIn("\nEnvironment=MARKET_DATA_DIRECT_RING_MIB=4\n", unit)
+
+    def test_an_instrument_can_have_its_own_ring_size(self) -> None:
+        config = self.config(
+            direct_socket=True,
+            direct_ring_mib=4,
+            direct_ring_mib_overrides={"BINANCE.ETHUSDTP": 8, "BINANCE.BTCUSDTP": 16},
+        )
+        self.assertEqual(self.errors(config), [])
+        self.assertIn(
+            "\nEnvironment=MARKET_DATA_DIRECT_RING_MIB=4\n"
+            "Environment=MARKET_DATA_DIRECT_RING_MIB_OVERRIDES="
+            "BINANCE.BTCUSDTP=16,BINANCE.ETHUSDTP=8\n",
+            recorder_unit(config, config.recorders[0]),
+        )
+        none = self.config(direct_socket=True, direct_ring_mib_overrides={})
+        self.assertNotIn("RING_MIB", recorder_unit(none, none.recorders[0]))
+
+    def test_a_ring_size_for_another_venue_is_refused(self) -> None:
+        sizes = {"BINANCE.BTCUSDTP": 16, "OKX.BTCUSDTP": 16}
+        errors = self.errors(self.config(direct_socket=True, direct_ring_mib_overrides=sizes))
+        self.assertEqual(len(errors), 1, errors)
+        self.assertIn("OKX.BTCUSDTP, but this recorder publishes BINANCE", errors[0])
+
+    def test_a_renamed_venue_can_have_ring_sizes(self) -> None:
+        for instrument in ("KURU1.MONUSDC", "KURU.MONUSDC"):
+            config = self.config(
+                name="kuru",
+                binary="kuru_recorder",
+                extra_env={},
+                instruments=[{"market_address": "0x" + "1" * 40}],
+                direct_socket=True,
+                direct_ring_mib_overrides={instrument: 8},
+            )
+            errors = [error for error in self.errors(config) if "ring" in error]
+            self.assertEqual(errors, [])
+            self.assertIn("=KURU1.MONUSDC=8\n", recorder_unit(config, config.recorders[0]))
+
+    def test_bad_ring_size_overrides_are_refused(self) -> None:
+        for sizes, fragment in (
+            ([16], "must map instrument IDs"),
+            ({"BTCUSDTP": 16}, "not an instrument ID"),
+            ({"BINANCE.BTC USDTP": 16}, "not an instrument ID"),
+            ({"BINANCE.BTCUSDTP=8,BINANCE.ETHUSDTP": 16}, "not an instrument ID"),
+            ({"BINANCE.BTCUSDTP": 3}, "BINANCE.BTCUSDTP must be a whole number from 4 to 256"),
+            ({"BINANCE.BTCUSDTP": None}, "needs a size"),
+            ({"KURU.MONUSDC": 8, "KURU1.MONUSDC": 8}, "twice"),
+            ({"BINANCE.BTCUSDTP": 16, "BINANCE.btcusdtp": 8}, "twice"),
+            ({"BINANCE.BTC-USDTP": 16, "BINANCE.BTC_USDTP": 8}, "twice"),
+        ):
+            with self.subTest(sizes=sizes):
+                with self.assertRaisesRegex(ValueError, fragment):
+                    self.config(direct_socket=True, direct_ring_mib_overrides=sizes)
+
+    def test_a_bad_ring_size_is_refused(self) -> None:
+        for size in (0, 3, 257, 4.0, "4", True):
+            with self.subTest(size=size):
+                with self.assertRaisesRegex(ValueError, "whole number from 4 to 256"):
+                    self.config(direct_socket=True, direct_ring_mib=size)
+
+    def test_settings_that_cannot_work_are_refused(self) -> None:
+        with self.assertRaisesRegex(ValueError, "direct_socket must be true or false"):
+            self.config(direct_socket="/tmp/md.sock")
+        by_hand = {"BINANCE_CATEGORY": "perp", "MARKET_DATA_DIRECT_SOCKET": "/tmp/md.sock"}
+        for recorder, fragment in (
+            ({"extra_env": by_hand}, "sets MARKET_DATA_DIRECT_SOCKET"),
+            (
+                {"extra_env": {"BINANCE_CATEGORY": "perp", "MARKET_DATA_DIRECT_RING_MIB": "4"}},
+                "give it direct_ring_mib",
+            ),
+            ({"direct_ring_mib": 4}, "direct_ring_mib needs direct_socket"),
+            (
+                {"direct_ring_mib_overrides": {"BINANCE.BTCUSDTP": 16}},
+                "direct_ring_mib_overrides needs direct_socket",
+            ),
+            ({"direct_socket": True, "name": "binance/../perp"}, "needs a name of letters"),
+            ({"direct_socket": True, "name": "b" * 100}, "name too long"),
+        ):
+            errors = self.errors(self.config(**recorder))
+            self.assertTrue(any(fragment in error for error in errors), (fragment, errors))
+
+
 class CpuIsolationTests(unittest.TestCase):
     REPO_ROOT = Path(__file__).resolve().parents[1]
     BINANCE = {
@@ -2377,14 +2528,13 @@ class CpuIsolationTests(unittest.TestCase):
         self.assertTrue(any("sets MARKET_DATA_PIN_CPU" in e for e in errors), errors)
 
     def test_every_recorder_listed_as_busy_polling_reads_the_settings(self) -> None:
+        from monte._recorder import recorder_names
         from monte.deployment.cpu_isolation import BUSY_POLL_RECORDERS
+        from monte.deployment.recorded_instruments import NATIVE_ID_RECORDERS
 
-        bins = self.REPO_ROOT / "crates/market_data_recorder/src/bin"
-        on_the_feed_thread = {
-            path.stem
-            for path in bins.glob("*_recorder.rs")
-            if "feed_thread::run(" in path.read_text(encoding="utf-8")
-        }
+        names = recorder_names(self.REPO_ROOT)
+        self.assertEqual(set(names), set(NATIVE_ID_RECORDERS) | {"kuru_recorder"})
+        on_the_feed_thread = {name for name, runtime in names.items() if runtime == "feed_thread"}
         self.assertEqual(on_the_feed_thread ^ BUSY_POLL_RECORDERS, set())
 
     def test_malformed_settings_are_refused_when_read(self) -> None:

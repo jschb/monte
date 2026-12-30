@@ -191,6 +191,10 @@ deduplication and risk checks. A nonce refusal only blocks the affected key.
 Each socket writes independently with a 10-second deadline. A failed or
 timed-out write pauses both paths for account reconciliation. During
 recovery, each key cancels only its own pre-disconnect orders by client ID.
+An IOC never rests, so Monte first checks order and trade history for its
+outcome. If that read does not settle it, the IOC may have been lost with the
+connection, and Monte cancels it too: a cancel that uses its nonce
+[proves it never executed](#recovering-a-submission-without-a-reply).
 A late cancel cannot remove fresh quotes. Orders never switch keys to work
 around a failure.
 
@@ -227,15 +231,15 @@ Simulation needs no credentials.
 
 | Component | Path / Value |
 | --- | --- |
-| Code | `crates/venues/src/lighter/`: `live.rs`, `live/`, `orders.rs`, `orders/`, `signing.rs` (ECDSA, and Schnorr over ECgFp5), `tx.rs`, `units.rs`, `order_entry_tests.rs` · shared market def: `crates/venues/src/lighter.rs` |
+| Code | `crates/venues/src/lighter/`: `live.rs`, `live/`, `orders.rs`, `orders/`, `signing.rs` (Schnorr over ECgFp5), `signing/ecdsa.rs`, `signing/refill.rs`, `tx.rs`, `units.rs`, `order_entry_tests.rs` · shared market def: `crates/venues/src/lighter.rs` |
 | Capabilities (`LIGHTER`) | `client_order_ids: true`, `modify: Unsupported`, `fills_report_fees: true`, `cancel_all: true` (`CancelAllOrders` scoped to market) |
 | Tests | Local fake Lighter stand-in in `order_entry_tests.rs` + `#[ignore]` mainnet test `live_venue_reports_each_order_a_cancel_all_removes` |
 
 ::: details Nonces
 Two nonces must never repeat, and neither does:
 
-- **Transaction nonce:** per-API-key sequence from `nextNonce` at startup and one counter thereafter. Refusals consuming no nonce return them; anything leaving it unknown (nonce refusal, dropped tx, disconnect) re-reads `nextNonce` before the next batch.
-- **Schnorr signature nonce `k`:** sharing `k` across messages leaks the API key (as happened in unofficial Lighter signers in Nov 2026). Computed as `SHA3-512(domain, key, message, 32 OS random bytes) mod n` and checked against all prior `k`s (covering `R = k·G`); repeats are refused. An ECDSA key derives its nonce from the key and message (RFC 6979). Signatures are verified by the venue (refusal stops the venue). Transactions and auth tokens match the official signer byte for byte.
+- **Transaction nonce:** per-API-key sequence from `nextNonce` at startup and one counter thereafter. Refusals consuming no nonce return them; anything leaving it unknown (nonce refusal, dropped tx, disconnect) re-reads `nextNonce` before the next batch. The read starts as soon as nothing sent on the key is still executing, so the next order rarely waits for it. If this early read fails or takes over 1 s, Monte reads again when an order needs the nonce; only a failure of that read reconnects.
+- **Signature nonce `k`:** sharing `k` across messages leaks the API key (as happened in unofficial Lighter signers in Nov 2026). Each key keeps 16 nonces ready, with the curve arithmetic that does not depend on the order already done, and refills them in the background. Each is a hash of the key, a seed drawn at startup, a counter, and 32 OS random bytes. When none is ready, a Schnorr key computes `SHA3-512(domain, key, message, 32 OS random bytes) mod n`, and an ECDSA key derives the nonce from the key and message (RFC 6979). Every nonce is checked against recent ones (the last million for a Schnorr key, the last 4,096 for an ECDSA key) and a repeat is refused, except RFC 6979 nonces, which repeat only for the same message. Auth tokens from an ECDSA key always use RFC 6979. Never resume a live bot from a memory snapshot or run a clone of one: both copies hold the same unused nonces, and neither can see the other use them. A normal restart is safe. Signatures are verified by the venue (refusal stops the venue). Transactions and auth tokens match the official signer byte for byte, apart from signatures made with random nonces.
 :::
 
 ::: details Checked live (as of 2026-11-28)

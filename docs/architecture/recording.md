@@ -41,9 +41,11 @@ invariants: [Market Data Correctness](market-data-correctness.md).
 
 ## Kinds Of Recorder
 
-Each venue has one recorder binary in `crates/market_data_recorder`, run as
-one service unit (one per category for Binance, Bitget, Bybit, Gate, KuCoin,
-and OKX, and one per Databento `(dataset, schema)` subscription).
+Every recorder is the same program, `recorder` in `crates/market_data_recorder`,
+run with the venue as its argument: `recorder hyperliquid`. The deployment config
+and these docs call that one `hyperliquid_recorder`. Each venue runs as its own
+process, in one service unit (one per category for Binance, Bitget, Bybit,
+Gate, KuCoin, and OKX, and one per Databento `(dataset, schema)` subscription).
 
 | Kind | Venues | Writer | Can re-fetch the past |
 | --- | --- | --- | --- |
@@ -218,8 +220,10 @@ depends on whether the connections feed the same book.
   ones in the same loop.
 
 Track each connection independently. Traffic on a healthy socket must never
-mask a stalled one. Extended and PENDLELOB still manage multiple sockets in one
-process that exits when any of them fails, which interrupts all of its markets.
+mask a stalled one. Extended reads three streams per market, and runs a separate
+reconnect loop for each market in one process, so losing a stream interrupts only
+that market. PENDLELOB still manages multiple sockets in one process that exits
+when any of them fails, which interrupts all of its markets.
 
 ## The Live Stream
 

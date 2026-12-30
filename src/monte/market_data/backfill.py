@@ -26,6 +26,7 @@ from monte.market_data.sync import (
     merge_manifest,
     read_remote_manifest,
 )
+from monte._recorder import recorder_command
 from monte._subprocess import run_checked as _run_checked
 
 JsonObject = dict[str, Any]
@@ -479,6 +480,11 @@ def build_backfill_plan(
         replay_start_block=replay_start_block,
         end_block=end_block,
     )
+    writer, *writer_args = (
+        recorder_command(definition.binary)
+        if definition.package == RECORDER_PACKAGE
+        else [definition.binary]
+    )
     return BackfillPlan(
         request=request,
         definition=definition,
@@ -488,10 +494,11 @@ def build_backfill_plan(
         replay_start_block=replay_start_block,
         end_block=end_block,
         writer_command=_rust_command(
-            binary=definition.binary,
+            binary=writer,
             package=definition.package,
             repo_root=repo_root,
             binary_dir=request.binary_dir,
+            args=writer_args,
         ),
         finalize_command=_rust_command(
             binary="finalize_market_data_files",

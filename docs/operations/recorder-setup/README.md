@@ -29,6 +29,7 @@ Related docs:
 - [Build And Smoke Test](#build-and-smoke-test)
 - [Recording Contract](#recording-contract)
 - [Busy Polling And CPU Pinning](#busy-polling-and-cpu-pinning)
+- [Direct Socket](#direct-socket)
 - [Supervision Checklist](#supervision-checklist)
 - [Replay Readiness](#replay-readiness)
 
@@ -75,9 +76,9 @@ disables). The others read it only at startup.
 
 ### Reconnects
 
-Arcus, Binance, Bitget, BULK, Bullet, Bybit, Gate, Gum, Hyperliquid, KuCoin,
-Lighter, OKX, and Ondo recover a lost connection (closed, reset, or silent past the recorder's
-limit) in process:
+Arcus, Binance, Bitget, BULK, Bullet, Bybit, Coinbase, EdgeX, Gate, Gum,
+Hyperliquid, KuCoin, Lighter, OKX, and Ondo recover a lost connection (closed,
+reset, or silent past the recorder's limit) in process:
 
 - **No stale book:** each market gets an empty book record at the loss; only
   the new connection's own snapshots (on Binance diff depth, a new REST
@@ -86,19 +87,28 @@ limit) in process:
   over separate connections and merge them. Losing either one replaces both.
   The pair counts as healthy (below) only if each connection still carried
   market data 30 s after it opened.
+- **Separate trades:** Coinbase's trade connection reconnects on its own, with
+  no limit, and keeps recording while the book connection is replaced. The
+  rules here apply to its book connection.
 - **Whole segments:** a reconnect keeps the current 15-minute segment open.
   Rotation and writer error checks continue during backoff and connection attempts.
 - **Backoff:** 250 ms, 500 ms, 1 s, 2 s, 5 s, then 10 s between reconnects in a
   row, starting over after a connection that carried market data (books, book
   changes, tops of book or trades) for 30 s; pings, acknowledgements and empty
-  batches do not count. After Arcus's message rate limit, or a Lighter
-  handshake refused with `429`, the wait is 60 s.
+  batches do not count. After Arcus's message rate limit, or a Lighter or
+  Extended handshake refused with `429`, the wait is 60 s.
 - **Giving up:** after `WS_RECONNECT_LIMIT` reconnects in a row, on any other
   error, on a handshake refused with a 4xx other than `408` or `429`, or when
   the first connection fails, the recorder exits as before. A shutdown signal
   or `RUN_SECONDS` stops it at once, mid-connect or mid-backoff included.
   Even the final loss clears the books when reconnects are enabled.
   `WS_RECONNECT_LIMIT=0` preserves the original exit without a book marker.
+- **Per market:** Extended also reconnects in process, separately for each
+  market. It reads a market's full book, best prices, and trades over three
+  connections, and losing any one replaces those three. They count as healthy
+  only if, 30 s after opening, the full book still carried market data and the
+  other two still received something, if only a ping: a quiet market can go that
+  long without a trade. If any one market gives up, the recorder exits.
 
 ### Compression level
 
@@ -194,7 +204,7 @@ MARKET_DATA_SEGMENT_SPOOL=none \
 MARKET_DATA_RECORDED_INSTRUMENTS=/tmp/smoke-instruments.json \
 AVRO_CODEC=null \
 RUN_SECONDS=60 \
-cargo run -q -p monte-market-data-recorder --bin hyperliquid_recorder
+cargo run -q -p monte-market-data-recorder --bin recorder -- hyperliquid
 ```
 
 Confirm segments were written and cleanly finalized:
@@ -267,6 +277,100 @@ for systemd slice setup and core selection).
 - **Verification:** each recorder logs `feed thread busy polling` and
   `feed thread pinned to cpu N` at startup; an invalid or disallowed CPU fails
   startup.
+
+## Direct Socket
+
+Off by default. It takes a setting on the recorder, below, and one on each
+strategy that should read it:
+[Reading a Recorder Directly](../live-strategies.md#reading-a-recorder-directly).
+
+A recorder's messages normally reach a strategy through the NATS server, a
+separate process that adds a hop and copies each message to every subscriber.
+A recorder can also put them in shared memory, which other processes on the
+host read in place. The recorder writes each message once, however many
+strategies read it.
+
+Turn it on for one recorder in `production-services.json` (other keys omitted):
+
+```json
+{"name": "binance-perp", "direct_socket": true}
+```
+
+The recorder then listens at `/run/monte-md-<name>/md.sock`, here
+`/run/monte-md-binance-perp/md.sock`. A strategy connects there to subscribe,
+and the recorder uses the connection to wake it when there is something to
+read. To run a recorder by hand, set `MARKET_DATA_DIRECT_SOCKET` to a path
+instead.
+
+- **NATS is unchanged:** it still carries every message, for LiveViewer and
+  every strategy that reads it. Direct readers get theirs first.
+- **Access:** only the user the recorder runs as (`monte`) can open the socket
+  and the shared memory. There are no passwords, so NATS permissions don't
+  apply. If you choose the path yourself, use a directory only the recorder's
+  user can write to, not `/tmp`: anyone who can put a socket there first can
+  send a strategy false prices.
+- **Subscribing:** a reader names each subject it wants, such as
+  `md.binance.btcusdtp.default`. Wildcards are refused.
+- **Memory:** each subject someone reads takes 16 MiB under `/run`, however
+  many read it, until its last reader leaves. Set
+  [`direct_ring_mib`](#direct-ring-size) to change it. `/run` is in memory, and other
+  services on the host need it too. So a subscription is refused if its ring
+  would leave less than a quarter of `/run` free, or less than 1 GiB on a host
+  where a quarter is more than that. Names aren't checked: a misspelled subject
+  takes as much, and never delivers anything.
+- **A slow reader** never holds up recording, NATS, or other readers. Once it is
+  a whole buffer (16 MiB by default) behind on a subject, it is told that it
+  lost messages. A strategy then cancels its orders and shuts down.
+- **A recorder restart** disconnects its readers. A strategy cancels its open
+  orders, reconnects by itself, and quotes again once it has a new book.
+- **Upgrades:** the recorder and its readers must come from builds with the
+  same protocol version. A mismatch is refused when the reader connects.
+- **Verification:** the recorder logs `serving direct market data at <path>` at
+  startup, and `direct reader "<name>" reads <subject>` for each
+  subscription. If it can't open the socket, it logs `direct market data
+  disabled` with the reason, and keeps recording and publishing to NATS.
+
+### Direct Ring Size
+
+A host whose strategies read many markets can run out of room in `/run`. At
+16 MiB each, 300 subjects need 4.7 GiB; at 4 MiB, 1.2 GiB. To change the size
+for one recorder, add `direct_ring_mib`:
+
+```json
+{"name": "binance-perp", "direct_socket": true, "direct_ring_mib": 4}
+```
+
+A busy instrument fills its buffer much faster than a quiet one. Give it a
+larger one with `direct_ring_mib_overrides`, and the rest keep the recorder's
+size:
+
+```json
+{
+  "name": "binance-perp",
+  "direct_socket": true,
+  "direct_ring_mib": 4,
+  "direct_ring_mib_overrides": {"BINANCE.BTCUSDTP": 16, "BINANCE.ETHUSDTP": 16}
+}
+```
+
+- **Names:** the overrides use the instrument IDs a strategy config does. A
+  deploy refuses another venue's. A misspelled one has no effect, so check the
+  size the recorder logs for each subscription: `direct reader "<name>" reads
+  md.binance.btcusdtp.default from a 16 MiB ring`.
+- **Values:** a whole number of MiB from 4 to 256, from the recorder's next
+  restart. Strategies need no change: they
+  read the size from the buffer itself.
+- **The cost of a smaller one:** a strategy that stalls loses messages sooner,
+  and then cancels its orders and shuts down. A message over half the
+  buffer never reaches direct readers. The recorder logs it as `too long for
+  direct readers`, so check that log after lowering it. Whole-book messages are
+  the largest: up to about 1 MB on most venues, but about 2 MB for Coinbase's
+  BTC book, which barely fits at 4 MiB. Use at least 8 MiB for
+  that book.
+- **By hand:** set `MARKET_DATA_DIRECT_RING_MIB` for a recorder run without a
+  unit, and `MARKET_DATA_DIRECT_RING_MIB_OVERRIDES` to a list such as
+  `BINANCE.BTCUSDTP=16,BINANCE.ETHUSDTP=16`. An invalid value turns its direct socket off, with the reason logged;
+  recording and NATS continue.
 
 ## Supervision Checklist
 
