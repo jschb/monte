@@ -348,13 +348,19 @@ extra configuration.
     [December 2026 change](#best-bid-and-ask-updates), which have no best bid/ask
     updates, trades can arrive ahead of the conflated depth updates even though
     Monte's live-recording defaults leave `trades_lead_the_book` off on Binance
-    and Bitget. In one hour of `SOLUSDT` on Dec 1 (`14:00` UTC), setting `trades_lead_the_book: true`
-    reduced average mid-price error against the next book update by **11.9%**
-    on Binance (`$0.00771` → `$0.00680`, 141,534 trades) and **22.0%** on
-    Bitget (`$0.01002` → `$0.00781`, 18,693 trades). That is one hour of one
-    market; test the setting on your own market. We have not repeated this on
-    the newer files. Bybit and OKX keep
-    `trades_lead_the_book` enabled by default.
+    and Bitget. Setting `trades_lead_the_book: true` helped there and hurt on
+    the newer files. This is the change in average mid-price error against the
+    next book update, measured at each trade in one hour of `SOLUSDT`
+    (14:00 UTC):
+
+    | Venue | December 1 (older files) | December 30 (newer files) |
+    | --- | --- | --- |
+    | Binance | 11.9% lower | 13.7% higher |
+    | Bitget | 17.1% lower | Higher |
+
+    So use `true` for older Binance and Bitget files, and keep the default for
+    newer ones. That is one hour of one market; test the setting on your own.
+    Bybit and OKX keep `trades_lead_the_book` enabled by default.
   - **Lighter:** We have not measured whether subtracting trades helps. By
     receive time, the batched `order_book` update arrived before its matching
     trade in 15.4% of matched SOL trades on Dec 23 (17.5% on DOGE); in the rest
