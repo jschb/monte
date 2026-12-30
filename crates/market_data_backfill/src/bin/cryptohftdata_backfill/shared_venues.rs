@@ -6,15 +6,15 @@
 //! replays them with no new reader or schema change.
 
 use crate::backfill::{
-    BackfillConfig, DATA_GAPS_DOC_URL, MarketBackfillSummary, NS_PER_MINUTE, ms_to_ns,
-    next_utc_minute_after, open_hour_orderbook, peek_hour_orderbook, utc_hours_covering,
+    BackfillConfig, DATA_GAPS_DOC_URL, MarketBackfillSummary, NS_PER_HOUR, NS_PER_MINUTE,
+    ms_to_ns, next_utc_minute_after, open_hour_orderbook, peek_hour_orderbook, utc_hours_covering,
 };
 use crate::client::CryptoHftDataClient;
 use crate::parquet_reader::{
-    OrderbookMessage, OrderbookMessageReader, SnapshotMessage, TradeRow, TradeRowReader,
-    UpdateMessage,
+    OrderbookMessage, OrderbookMessageReader, SnapshotMessage, TradeRow, UpdateMessage,
+    trades_in_receive_order,
 };
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use chrono::{DateTime, Utc};
 use monte_core::Side;
 use monte_market_data::level_events::{Level, LevelChange};
@@ -207,7 +207,7 @@ fn parse_non_negative_f64(raw: &str, label: &str) -> Result<f64> {
     Ok(if v == 0.0 { 0.0 } else { v })
 }
 
-fn parse_snapshot_side(raw: &[[String; 2]], bid: bool) -> Result<Vec<Level>> {
+pub(crate) fn parse_snapshot_side(raw: &[[String; 2]], bid: bool) -> Result<Vec<Level>> {
     let mut levels = Vec::with_capacity(raw.len());
     for [p, q] in raw {
         levels.push(Level {
@@ -224,7 +224,7 @@ fn parse_snapshot_side(raw: &[[String; 2]], bid: bool) -> Result<Vec<Level>> {
 }
 
 /// Whether a book can start from these snapshot sides, each best first.
-fn is_valid_book(bids: &[Level], asks: &[Level]) -> bool {
+pub(crate) fn is_valid_book(bids: &[Level], asks: &[Level]) -> bool {
     matches!((bids.first(), asks.first()), (Some(b), Some(a)) if b.price < a.price)
 }
 
@@ -622,6 +622,16 @@ impl SharedVenueState {
                 }
                 Ok(Some(received_ns))
             }
+            OrderbookMessage::Update(upd)
+                if self.spec.chd_exchange == "lighter" && upd.prev_final_update_id.is_none() =>
+            {
+                bail!(
+                    "lighter {} has book updates without prev_final_update_id, so missing updates \
+                     can't be detected; CryptoHFTData's Lighter files from before its September \
+                     2026 release are not supported",
+                    self.symbol
+                )
+            }
             OrderbookMessage::Update(upd) => match self.classify_update(&upd) {
                 UpdateContinuity::Unseeded
                 | UpdateContinuity::Duplicate
@@ -752,7 +762,8 @@ enum UpdateContinuity {
 /// `first`, the next book message, or what follows it if it is an extra
 /// snapshot, with how many extra snapshots were left out. `pending` holds
 /// messages read ahead from `reader`, which come before the rest of it. `hour`
-/// is the hour `reader` reads.
+/// is the hour `reader` reads. `None` with a count above zero means the hour
+/// ends there and the next one continues the current book.
 async fn skip_extra_snapshots(
     client: &mut CryptoHftDataClient,
     state: &SharedVenueState,
@@ -825,6 +836,7 @@ pub(crate) async fn backfill_shared_market(
     let hours = utc_hours_covering(config.write_start_ns, config.write_end_ns)?;
     let mut state = SharedVenueState::new(spec, &definition, config, hours.len())?;
     let mut prefetched_ob = None;
+    let mut late_trades = Vec::new();
 
     for hour_idx in 0..hours.len() {
         let hour = hours[hour_idx];
@@ -835,7 +847,7 @@ pub(crate) async fn backfill_shared_market(
         let (current_ob, mut pending_ob) = match prefetched_ob.take() {
             Some(pre) => pre,
             None => {
-                let opened = open_hour_orderbook(
+                let mut opened = open_hour_orderbook(
                     client,
                     spec.chd_exchange,
                     hour,
@@ -843,7 +855,21 @@ pub(crate) async fn backfill_shared_market(
                     &mut state.summary,
                 )
                 .await?;
-                (opened, VecDeque::new())
+                let mut pending = VecDeque::new();
+                // The book is current here only if the hour before had nothing
+                // but extra snapshots, so this one hasn't been checked yet.
+                let (next, skipped) = skip_extra_snapshots(
+                    client,
+                    &state,
+                    opened.first_msg,
+                    &mut pending,
+                    opened.reader.as_mut(),
+                    hour,
+                )
+                .await?;
+                state.summary.extra_snapshots_ignored += skipped;
+                opened.first_msg = next;
+                (opened, pending)
             }
         };
         let mut ob_reader = current_ob.reader;
@@ -855,22 +881,21 @@ pub(crate) async fn backfill_shared_market(
         let tr_path = client
             .fetch_parquet(spec.chd_exchange, hour, symbol, "trades")
             .await?;
-        let mut tr_reader = match tr_path {
-            Some(path) => {
-                state.summary.trade_files_loaded += 1;
-                Some(TradeRowReader::open(&path, symbol)?)
-            }
+        match &tr_path {
+            Some(_) => state.summary.trade_files_loaded += 1,
             None => {
                 let key = CryptoHftDataClient::file_key(spec.chd_exchange, hour, symbol, "trades");
                 eprintln!("CryptoHFTData missing trade file {key} (check {DATA_GAPS_DOC_URL})");
                 state.summary.missing_trade_files.push(key);
-                None
             }
-        };
-        let mut next_tr = match tr_reader.as_mut() {
-            Some(r) => r.next_trade()?,
-            None => None,
-        };
+        }
+        let mut trades = trades_in_receive_order(
+            tr_path.as_deref(),
+            symbol,
+            hour_start_ns + NS_PER_HOUR,
+            &mut late_trades,
+        )?;
+        let mut next_tr = trades.next();
 
         loop {
             let take_ob = match (&next_ob, &next_tr) {
@@ -933,8 +958,10 @@ pub(crate) async fn backfill_shared_market(
                         .await?;
                         state.summary.extra_snapshots_ignored += skipped;
                         pre.first_msg = next;
-                        if let Some(is_chain_break) =
-                            state.next_ob_breaks_chain(pre.first_msg.as_ref())
+                        // An hour of nothing but extra snapshots is not missing.
+                        if (pre.first_msg.is_some() || skipped == 0)
+                            && let Some(is_chain_break) =
+                                state.next_ob_breaks_chain(pre.first_msg.as_ref())
                         {
                             state.begin_outage_at(last_good_ns, is_chain_break)?;
                         }
@@ -946,7 +973,7 @@ pub(crate) async fn backfill_shared_market(
                         let mut after =
                             peek_hour_orderbook(client, spec.chd_exchange, next_hour, symbol)
                                 .await?;
-                        let (next, _) = skip_extra_snapshots(
+                        let (next, skipped) = skip_extra_snapshots(
                             client,
                             &state,
                             after.first_msg,
@@ -955,7 +982,9 @@ pub(crate) async fn backfill_shared_market(
                             next_hour,
                         )
                         .await?;
-                        if let Some(is_chain_break) = state.next_ob_breaks_chain(next.as_ref()) {
+                        if (next.is_some() || skipped == 0)
+                            && let Some(is_chain_break) = state.next_ob_breaks_chain(next.as_ref())
+                        {
                             state.begin_outage_at(last_good_ns, is_chain_break)?;
                         }
                     }
@@ -973,10 +1002,7 @@ pub(crate) async fn backfill_shared_market(
                     continue;
                 }
                 state.handle_trade(tr)?;
-                next_tr = match tr_reader.as_mut() {
-                    Some(r) => r.next_trade()?,
-                    None => None,
-                };
+                next_tr = trades.next();
             }
         }
     }

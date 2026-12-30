@@ -9,9 +9,9 @@ through Monte's existing readers without a new schema.
 | --- | --- | --- | --- | --- | --- |
 | `aster_futures` | `<BASE>USDT` | `ASTER.<BASE>USDTP` | `aster/events/<SYMBOL>/` | `prev_final_update_id == prev` | 500 levels/side on reconnect; ~1,000–2,170 total hourly |
 | `binance_futures` | `<BASE>USDT` | `BINANCE.<BASE>USDTP` | `cryptohftdata/binance-futures/events/<SYMBOL>/` | `prev_final_update_id == prev` | Varies; may include scattered far prices |
-| `bybit` | `<BASE>USDT` | `BYBIT.<BASE>USDTP` | `cryptohftdata/bybit/events/<SYMBOL>/` | `final_update_id == prev + 1` | Up to 50 levels/side |
+| `bybit` | `<BASE>USDT` | `BYBIT.<BASE>USDTP` | `cryptohftdata/bybit/events/<SYMBOL>/` | `final_update_id == prev + 1` | Up to 10,000 levels/side since December 27, 2026; 50 before |
 | `okx_futures` | `<BASE>-USDT-SWAP` | `OKX.<BASE>USDTP` | `cryptohftdata/okex-swap/events/<SYMBOL>/` | `prev_final_update_id == prev` | Up to 400 levels/side |
-| `bitget_futures` | `<BASE>USDT` | `BITGET.<BASE>USDTP` | `cryptohftdata/bitget-futures/events/<SYMBOL>/` | `prev_final_update_id == prev` | Up to 200 levels/side |
+| `bitget_futures` | `<BASE>USDT` | `BITGET.<BASE>USDTP` | `cryptohftdata/bitget-futures/events/<SYMBOL>/` | `prev_final_update_id == prev` | Up to 1,000 levels/side since December 29, 2026; 200 before |
 | `lighter` | `<BASE>` | `LIGHTER.<BASE>USDCP` | `cryptohftdata/lighter/events/<SYMBOL>/` | `prev_final_update_id == prev` | Whole book |
 
 - **Aster** is written in Monte's native Aster format
@@ -51,9 +51,9 @@ post-reconnect clamping rule below).
    trades and books over separate connections. By receive time, the book update
    arrived before its matching trade in 3.4%–4.6% of matched Aster trades,
    6%–35% of matched Binance/Bybit/OKX/Bitget trades (highest on Bybit), and
-   15.4% of matched Lighter SOL trades on Dec 23 (17.5% on DOGE). In addition,
-   CryptoHFTData does not include the separate fast best-price (`book_ticker` /
-   `bbo-tbt` / Lighter `ticker`) streams present in live and Tardis archives.
+   15.4% of matched Lighter SOL trades on Dec 23 (17.5% on DOGE). These files
+   also had no best bid/ask updates between depth updates; newer ones do, see
+   [Best bid/ask updates](#best-bid-and-ask-updates).
 2. **Comparing arrival times with recordings made elsewhere:** Receive
    timestamps (`receivedTimestampNs`) reflect CryptoHFTData's collector
    location in Europe. Data reaches it about 120 ms after it reaches Tokyo, and
@@ -65,7 +65,8 @@ post-reconnect clamping rule below).
    colocated or sub-120 ms reactions, and simulated orders run on receive time
    inherit that delay.
 4. **Depth beyond what each snapshot covers:** Each exchange's snapshot depth
-   is bounded (up to 50 levels/side on Bybit, 200 on Bitget, 400 on OKX).
+   is bounded (400 levels/side on OKX, 1,000 on Bitget, and less on Bitget and
+   Bybit in files from before the [December 2026 change](#best-bid-and-ask-updates)).
    Binance and Aster snapshots vary and include scattered far prices, leaving
    Aster `BTCUSDT` complete only to roughly 140 bps from mid on Dec 23; see
    [Depth Far from the Price](#depth-far-from-the-price). Signals or strategies
@@ -132,6 +133,32 @@ mid price. Within 100 basis points, the book had 310 ask levels against 394 in t
 new snapshot, but only 3% less total value. No reconnect that day happened while
 the price was outside the range, so that case is not measured.
 
+## Best Bid and Ask Updates
+
+Since late December 2026, CryptoHFTData merges each venue's fast best bid/ask
+stream into the order book files, as `update` rows in the same update chain.
+Earlier files hold depth updates only. The importer reads both kinds the same
+way.
+
+Each collector restarted with the new format. In the `SOL` files checked, the
+book has a gap of up to two and a half minutes at that point, reported as an
+outage:
+
+| Venue | New format from (UTC) | Snapshot depth per side |
+| --- | --- | --- |
+| Bybit | 2026-12-27 17:01 | 50 levels before, up to 10,000 after |
+| OKX | 2026-12-29 20:30 | 400 levels |
+| Lighter | 2026-12-29 21:29 | Whole book |
+| Bitget | 2026-12-29 22:29 | 200 levels before, 1,000 after |
+| Binance | 2026-12-29 23:31 | Varies |
+| Aster | 2026-12-29 21:29 | Varies |
+
+Other symbols may have switched at slightly different times. Don't compare
+results across the change without checking them: in the hours checked, the newer
+files have about three times as many book updates on Binance, and seven or more
+times as many on Bitget. On Bitget, about 0.2% of updates have a matching time up
+to 8 ms before the update they follow.
+
 ## Shared-Venue Notes
 
 - **Symbol mapping:** Binance, Bybit, and Bitget accept `<BASE>USDT` and map it
@@ -161,10 +188,10 @@ the price was outside the range, so that case is not measured.
 - **Empty snapshots (`side = noop`):** CryptoHFTData publishes an empty snapshot
   as one row with `side = noop` and zero price and quantity. The importer clears
   the book and starts an outage until the next real snapshot, just as for any
-  other reconnect. A snapshot with only one side also starts an outage and is
-  counted in `crossed_books`; for venues other than Aster, so does one whose
-  best bid is at or above its best ask. Before October 5, 2026, 16:00 UTC, those files left empty snapshots
-  out completely, so an old book can stay in place too long.
+  other reconnect. A snapshot with only one side, or whose best bid is at
+  or above its best ask, also starts an outage and is counted in
+  `crossed_books`. Before October 5, 2026, 16:00 UTC, those files left empty
+  snapshots out completely, so an old book can stay in place too long.
 - **Empty updates (`side = noop`):** An update with no price levels is also one
   `noop` row. It changes no level, but its ID keeps the update chain unbroken.
 - **Binance updates older than the snapshot:** Binance snapshots come from a REST
@@ -176,6 +203,14 @@ the price was outside the range, so that case is not measured.
   venue sent the message. OKX sends only one time, so its rows always use
   `event_time`. The snapshot that opens an hour has no matching time and keeps
   the time of the last update before it.
+- **Late trades:** CryptoHFTData sorts trades by trade time and adds trades it
+  recovers after a reconnect, which arrive late. The importer writes trades in
+  the order they were received, so a late trade doesn't hold back newer ones.
+  In 19 hours of `SOL` on December 30, only Bybit had any: 2 of its files listed
+  a trade received up to 21 seconds after the trades below it. A late trade can
+  be far from the current price, so a simulation may fill orders on it that
+  would not have filled. Aster replay skips a trade whose ID is below the last
+  one, as the live recorder does.
 - **OKX contract sizes (`quantity_multiplier`):** CryptoHFTData stores OKX
   perpetual swap order book and trade quantities in **contracts**, and
   `cryptohftdata_backfill` archives them unchanged. Replay automatically scales
@@ -209,6 +244,10 @@ Older files need these caveats:
   time.
 - **Lighter liquidation trades were missing:** Older Lighter files do not
   contain liquidation trades.
+- **Lighter files from before CryptoHFTData's September 2026 release are
+  refused:** Their updates have no `prev_final_update_id`, so missing updates
+  can't be detected. Of the `SOL` files checked, September 24 has none and
+  September 28 has them.
 
 ## Populate a `chft` Archive
 
@@ -297,30 +336,30 @@ extra configuration.
 - **Aster:** execution simulation is **not supported** on either receive time
   or venue time. See [Aster Market Data — Simulation](aster.md#simulation).
 - **Binance, Bybit, OKX, Bitget, and Lighter:** replay through Monte's standard
-  `Levels` simulator, subject to the collector latency, trade-order, and
-  missing-BBO caveats above. For Lighter, the CryptoHFTData files contain only
-  Lighter's batched `order_book` stream; the faster per-nonce `ticker` BBO feed
-  present in Monte's live recordings since 2026-12-13 is not included.
+  `Levels` simulator, subject to the caveats above. Lighter's faster `ticker`
+  best bid/ask feed is included only in files from after the
+  [December 2026 change](#best-bid-and-ask-updates).
   - **Use `ConstantReceive` (`clock = "receive"`, the default):** because
     CryptoHFTData's collector sits about 120 ms from the exchanges,
     `ConstantVenue` adds that ~120 ms collector transit to every order's
     effective submit/cancel delay. Choose `ConstantReceive` unless you
     specifically want to model a strategy running ~120 ms from the exchanges.
-  - **`trades_lead_the_book`:** CryptoHFTData archives do not include Binance's
-    `bookTicker` or Bitget's `books1` BBO stream, so trades can still arrive
-    ahead of the conflated depth updates even though Monte's live-recording
-    defaults leave `trades_lead_the_book` off on those two venues. In one hour
-    of `SOLUSDT` on Dec 1 (`14:00` UTC), setting `trades_lead_the_book: true`
+  - **`trades_lead_the_book`:** In files from before the
+    [December 2026 change](#best-bid-and-ask-updates), which have no best bid/ask
+    updates, trades can arrive ahead of the conflated depth updates even though
+    Monte's live-recording defaults leave `trades_lead_the_book` off on Binance
+    and Bitget. In one hour of `SOLUSDT` on Dec 1 (`14:00` UTC), setting `trades_lead_the_book: true`
     reduced average mid-price error against the next book update by **11.9%**
     on Binance (`$0.00771` → `$0.00680`, 141,534 trades) and **22.0%** on
     Bitget (`$0.01002` → `$0.00781`, 18,693 trades). That is one hour of one
-    market; test the setting on your own market. Bybit and OKX keep
+    market; test the setting on your own market. We have not repeated this on
+    the newer files. Bybit and OKX keep
     `trades_lead_the_book` enabled by default.
   - **Lighter:** We have not measured whether subtracting trades helps. By
     receive time, the batched `order_book` update arrived before its matching
     trade in 15.4% of matched SOL trades on Dec 23 (17.5% on DOGE); in the rest
-    the trade arrived first. CryptoHFTData files include only Lighter's
-    `order_book` stream, not its faster per-nonce `ticker` BBO feed.
+    the trade arrived first. Those files hold only Lighter's
+    `order_book` stream, without its faster `ticker` best bid/ask feed.
   - **Lighter tick size and minimum size:** the shared-format Lighter
     definition does not carry Lighter's tick size or order minimums. Set
     `tick_sizes`, `size_steps`, and `min_order_notionals` in the simulation

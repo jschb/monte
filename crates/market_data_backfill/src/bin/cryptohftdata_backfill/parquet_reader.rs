@@ -11,6 +11,7 @@ use parquet::record::reader::RowIter;
 use parquet::record::{Field, Row};
 use std::fs::File;
 use std::path::Path;
+use std::vec::IntoIter;
 
 /// Maximum price levels allowed in a single grouped orderbook message.
 /// Real CryptoHFTData Aster snapshots carry 1,000 total levels across both
@@ -474,4 +475,30 @@ impl TradeRowReader {
             order_type,
         }))
     }
+}
+
+/// The trades received during one hour, in the order they were received.
+///
+/// CryptoHFTData sorts a file by trade time. A trade recovered after a
+/// reconnect arrives seconds after newer ones but is listed before them, so
+/// reading in file order would hold the newer ones back. `path` is the hour's
+/// file. `late` holds trades that earlier files listed but that arrived later;
+/// those arriving at or after `hour_end_ns` are left in it for the next hour.
+pub(crate) fn trades_in_receive_order(
+    path: Option<&Path>,
+    symbol: &str,
+    hour_end_ns: i64,
+    late: &mut Vec<TradeRow>,
+) -> Result<IntoIter<TradeRow>> {
+    let mut trades = std::mem::take(late);
+    if let Some(path) = path {
+        let mut reader = TradeRowReader::open(path, symbol)?;
+        while let Some(trade) = reader.next_trade()? {
+            trades.push(trade);
+        }
+    }
+    trades.sort_by_key(|trade| trade.received_time_ns);
+    let in_hour = trades.partition_point(|trade| trade.received_time_ns < hour_end_ns);
+    *late = trades.split_off(in_hour);
+    Ok(trades.into_iter())
 }

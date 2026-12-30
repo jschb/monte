@@ -8,7 +8,10 @@
 //! reader.
 
 use crate::client::CryptoHftDataClient;
-use crate::parquet_reader::{OrderbookMessage, OrderbookMessageReader, TradeRow, TradeRowReader};
+use crate::parquet_reader::{
+    OrderbookMessage, OrderbookMessageReader, TradeRow, trades_in_receive_order,
+};
+use crate::shared_venues::{is_valid_book, parse_snapshot_side};
 use anyhow::{Context, Result, bail, ensure};
 use apache_avro::Codec;
 use chrono::{DateTime, TimeZone, Utc};
@@ -25,7 +28,7 @@ use std::time::Duration;
 const NS_PER_MS: i64 = 1_000_000;
 const NS_PER_SECOND: i64 = 1_000_000_000;
 pub(crate) const NS_PER_MINUTE: i64 = 60 * NS_PER_SECOND;
-const NS_PER_HOUR: i64 = 3_600 * NS_PER_SECOND;
+pub(crate) const NS_PER_HOUR: i64 = 3_600 * NS_PER_SECOND;
 pub(crate) const DATA_GAPS_DOC_URL: &str =
     "https://www.cryptohftdata.com/docs/data-gaps-and-corrections";
 
@@ -379,10 +382,13 @@ impl AsterMarketState {
             self.summary.clamped_book_updates += 1;
         }
         let in_window = received_ns >= self.write_start_ns && received_ns < self.write_end_ns;
-        let seeds_book = matches!(
-            &msg,
-            OrderbookMessage::Snapshot(s) if !s.bids.is_empty() && !s.asks.is_empty()
-        );
+        let seeds_book = match &msg {
+            OrderbookMessage::Snapshot(snap) => is_valid_book(
+                &parse_snapshot_side(&snap.bids, true)?,
+                &parse_snapshot_side(&snap.asks, false)?,
+            ),
+            OrderbookMessage::Update(_) => false,
+        };
         if in_window {
             self.ensure_opening_seed(received_ns, seeds_book)?;
             let skip = msg.is_snapshot().then_some(received_ns);
@@ -603,6 +609,7 @@ pub(crate) async fn backfill_aster_market(
     let mut state = AsterMarketState::new(definition, config, hours.len())?;
     let exchange = SupportedExchange::AsterFutures.as_str();
     let mut prefetched_ob: Option<PrefetchedOrderbook> = None;
+    let mut late_trades = Vec::new();
 
     for hour_idx in 0..hours.len() {
         let hour = hours[hour_idx];
@@ -632,23 +639,22 @@ pub(crate) async fn backfill_aster_market(
         let tr_path = client
             .fetch_parquet(exchange, hour, &definition.symbol, "trades")
             .await?;
-        let mut tr_reader = match tr_path {
-            Some(path) => {
-                state.summary.trade_files_loaded += 1;
-                Some(TradeRowReader::open(&path, &definition.symbol)?)
-            }
+        match &tr_path {
+            Some(_) => state.summary.trade_files_loaded += 1,
             None => {
                 let key =
                     CryptoHftDataClient::file_key(exchange, hour, &definition.symbol, "trades");
                 eprintln!("CryptoHFTData missing trade file {key} (check {DATA_GAPS_DOC_URL})");
                 state.summary.missing_trade_files.push(key);
-                None
             }
-        };
-        let mut next_tr = match tr_reader.as_mut() {
-            Some(r) => r.next_trade()?,
-            None => None,
-        };
+        }
+        let mut trades = trades_in_receive_order(
+            tr_path.as_deref(),
+            &definition.symbol,
+            hour_start_ns + NS_PER_HOUR,
+            &mut late_trades,
+        )?;
+        let mut next_tr = trades.next();
 
         loop {
             let take_ob = match (&next_ob, &next_tr) {
@@ -727,10 +733,7 @@ pub(crate) async fn backfill_aster_market(
                     continue;
                 }
                 state.handle_trade(tr)?;
-                next_tr = match tr_reader.as_mut() {
-                    Some(r) => r.next_trade()?,
-                    None => None,
-                };
+                next_tr = trades.next();
             }
         }
     }
