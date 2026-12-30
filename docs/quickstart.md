@@ -267,8 +267,8 @@ fit together:
 - **Run the test suites:**
 
   ```sh
-  cargo test --workspace
-  PYTHONPATH=src python3 -m unittest discover -s tests
+  scripts/test_rust.sh
+  scripts/test_python.sh
   ```
 
 ## Where to go next

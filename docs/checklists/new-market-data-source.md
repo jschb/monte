@@ -497,8 +497,8 @@ clock samples. Exclude warm-up and check counter baselines at hour boundaries.
 Run parser and replay tests, all signal sampling tests and, when changing
 hourly integration or aggregation, the hourly stats tests. Follow the
 [testing workflow](../core-workflow/testing.md#suites) for simulation
-fixtures and full suites. Before opening a PR run `cargo test --workspace`
-first, then `PYTHONPATH=src python3 -m unittest discover -s tests`.
+fixtures and full suites. Before opening a PR run `scripts/test_rust.sh`
+first, then `scripts/test_python.sh`.
 
 Report supported versions, recording and fixture locations, reproduction
 commands and a few packets of `feed_replay` output. Include snapshot comparisons,
