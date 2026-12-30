@@ -171,8 +171,9 @@ enum MessageKey {
     },
 }
 
-/// `Some(true)` for bids, `Some(false)` for asks, `None` for an empty
-/// snapshot row (`side = noop`).
+/// `Some(true)` for bids, `Some(false)` for asks, `None` for a message with no
+/// levels (`side = noop`): a snapshot that clears the book, or an update that
+/// only advances the update chain.
 fn parse_ob_side(side: &str) -> Result<Option<bool>> {
     if side.eq_ignore_ascii_case("bid")
         || side.eq_ignore_ascii_case("bids")
@@ -291,9 +292,6 @@ impl OrderbookMessageReader {
             let price = cols.string(c_price)?;
             let quantity = cols.string(c_qty)?;
             let is_bid = parse_ob_side(&side)?;
-            if is_bid.is_none() && event_type != "snapshot" {
-                bail!("unexpected noop orderbook side on {event_type:?} row");
-            }
 
             let key = match event_type.as_str() {
                 "snapshot" => {
@@ -337,7 +335,7 @@ impl OrderbookMessageReader {
                         OrderbookMessage::Update(u) => match is_bid {
                             Some(true) => u.bids.push([price, quantity]),
                             Some(false) => u.asks.push([price, quantity]),
-                            None => unreachable!("checked noop above"),
+                            None => {}
                         },
                     }
                 }
@@ -372,7 +370,7 @@ impl OrderbookMessageReader {
                     match is_bid {
                         Some(true) => bids.push([price, quantity]),
                         Some(false) => asks.push([price, quantity]),
-                        None => unreachable!("checked noop above"),
+                        None => {}
                     }
                     OrderbookMessage::Update(UpdateMessage {
                         received_time_ns,

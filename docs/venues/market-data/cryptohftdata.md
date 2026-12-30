@@ -159,11 +159,23 @@ the price was outside the range, so that case is not measured.
   without a positive price and size. The aggressor side comes from
   `is_buyer_maker` (a maker ask means a buy), as in the live recorder.
 - **Empty snapshots (`side = noop`):** CryptoHFTData publishes an empty snapshot
-  as one row with `side = noop` and zero price and quantity for Binance, OKX,
-  and Aster futures (not for Bybit or Lighter). The importer clears the book
-  and starts an outage until the next real snapshot, just as for any other
-  reconnect. Before October 5, 2026, 16:00 UTC, those files left empty snapshots
+  as one row with `side = noop` and zero price and quantity. The importer clears
+  the book and starts an outage until the next real snapshot, just as for any
+  other reconnect. A snapshot with only one side also starts an outage and is
+  counted in `crossed_books`; for venues other than Aster, so does one whose
+  best bid is at or above its best ask. Before October 5, 2026, 16:00 UTC, those files left empty snapshots
   out completely, so an old book can stay in place too long.
+- **Empty updates (`side = noop`):** An update with no price levels is also one
+  `noop` row. It changes no level, but its ID keeps the update chain unbroken.
+- **Binance updates older than the snapshot:** Binance snapshots come from a REST
+  request, separate from the update stream, so the first updates after one can
+  already be included in it. The importer skips updates with a lower ID until one
+  links to the snapshot. After that, a lower ID is a chain break.
+- **Venue time of book rows:** Book rows use the file's `transaction_time`, when
+  the matching engine changed the book, and fall back to `event_time`, when the
+  venue sent the message. OKX sends only one time, so its rows always use
+  `event_time`. The snapshot that opens an hour has no matching time and keeps
+  the time of the last update before it.
 - **OKX contract sizes (`quantity_multiplier`):** CryptoHFTData stores OKX
   perpetual swap order book and trade quantities in **contracts**, and
   `cryptohftdata_backfill` archives them unchanged. Replay automatically scales
@@ -185,9 +197,9 @@ Older files need these caveats:
 
 - **Extra snapshots on Bybit and Lighter:** Older Bybit and Lighter files can
   contain snapshots that are not part of the update chain. When the update after
-  such a snapshot continues from the update before it, the importer ignores the
-  snapshot, counts it in `extra_snapshots_ignored`, and keeps the book. If the
-  next update does not continue from before the snapshot, the snapshot is
+  one or more such snapshots continues from the update before them, or the next
+  hour opens with the same book, the importer ignores them, counts them in
+  `extra_snapshots_ignored`, and keeps the book. Otherwise the first snapshot is
   treated as a real reconnect (chain break and outage) as usual. This check
   applies only to snapshots received before the cutoff.
 - **Lighter book `event_time` was the collector's clock:** Before the cutoff,

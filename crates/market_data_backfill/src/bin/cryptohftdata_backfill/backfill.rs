@@ -379,14 +379,25 @@ impl AsterMarketState {
             self.summary.clamped_book_updates += 1;
         }
         let in_window = received_ns >= self.write_start_ns && received_ns < self.write_end_ns;
+        let seeds_book = matches!(
+            &msg,
+            OrderbookMessage::Snapshot(s) if !s.bids.is_empty() && !s.asks.is_empty()
+        );
         if in_window {
-            self.ensure_opening_seed(received_ns, msg.is_snapshot())?;
+            self.ensure_opening_seed(received_ns, seeds_book)?;
             let skip = msg.is_snapshot().then_some(received_ns);
             self.emit_due_minute_images(received_ns, skip)?;
         }
 
         match msg {
             OrderbookMessage::Snapshot(snap) => {
+                if !seeds_book {
+                    if !(snap.bids.is_empty() && snap.asks.is_empty()) {
+                        self.summary.crossed_books += 1;
+                    }
+                    self.begin_outage_at(received_ns, false)?;
+                    return Ok(None);
+                }
                 if self.book.is_seeded() && self.book.last_update_id() != Some(snap.last_update_id)
                 {
                     self.summary.chain_breaks += 1;

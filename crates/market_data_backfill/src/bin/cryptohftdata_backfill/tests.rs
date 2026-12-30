@@ -3248,3 +3248,303 @@ async fn lighter_keeps_liquidations_and_archives_but_hides_zero_price_deleveragi
         .collect();
     assert_eq!(trades, vec![(Side::Sell, 100.0, 1.0), (Side::Buy, 100.5, 2.0)]);
 }
+
+fn shared_case(chd_exchange: &str) -> &'static SharedVenueCase {
+    SHARED_CASES
+        .iter()
+        .find(|case| case.spec.chd_exchange == chd_exchange)
+        .unwrap()
+}
+
+/// Turn a message's rows into its one `noop` row, as CryptoHFTData writes a
+/// message with no levels.
+fn without_levels(mut rows: Vec<SyntheticObRow>) -> Vec<SyntheticObRow> {
+    rows.truncate(1);
+    rows[0].side = "noop";
+    rows[0].price = "0".to_owned();
+    rows[0].quantity = "0".to_owned();
+    rows
+}
+
+/// Venue time and best bid price of every book row, in order. The price is
+/// `None` for an empty book and for updates.
+fn shared_book_rows(out: &Path, case: &SharedVenueCase, from: i64, to: i64) -> Vec<(i64, Option<f64>)> {
+    HistoricalMarketDataReader::new(Some(out.to_path_buf()))
+        .unwrap()
+        .load_packets(&InstrumentId::new(case.instrument), from as u64, to as u64)
+        .unwrap()
+        .iter()
+        .flat_map(|packet| packet.updates())
+        .map(|update| {
+            let price = match &update.payload {
+                MarketDataUpdatePayload::PublicTrade(_) => None,
+                _ => update
+                    .as_book_snapshot()
+                    .and_then(|snapshot| snapshot.bids.first().map(|level| level.price)),
+            };
+            (update.header.venue_timestamp_ns.unwrap() as i64, price)
+        })
+        .collect()
+}
+
+const BIDS: &[(&str, &str)] = &[("100.0", "5.0")];
+const ASKS: &[(&str, &str)] = &[("101.0", "5.0")];
+
+/// Binance's snapshot comes from REST, so updates it already includes can
+/// follow it. They are skipped, and the book stays.
+#[tokio::test]
+async fn binance_updates_older_than_the_snapshot_are_skipped() {
+    let tmp = TempDir::new("stale_updates");
+    let (src, out) = (tmp.path().join("src"), tmp.path().join("archive"));
+    let h0 = hour_ns(2026, 12, 20, 12);
+    let case = shared_case("binance_futures");
+    let update = |at, id, prev, size| shared_upd_rows(case, h0 + at * NS_PER_SEC, id, prev, &[("100.0", size)], &[]);
+    let mut ob = shared_snap_rows(case.symbol, h0, 1000, BIDS, ASKS);
+    ob.extend(update(1, 980, 970, "1.0"));
+    ob.extend(update(2, 990, 980, "2.0"));
+    ob.extend(update(3, 1005, 990, "7.0"));
+    ob.extend(update(4, 1010, 1005, "8.0"));
+    write_orderbook_parquet(&shared_parquet_path(&src, case, 12, "orderbook"), &ob);
+    write_orderbook_parquet(
+        &shared_parquet_path(&src, case, 13, "orderbook"),
+        &shared_snap_rows(case.symbol, h0 + NS_PER_HOUR, 1010, &[("100.0", "8.0")], ASKS),
+    );
+    let summary = run_local_shared(&src, &out, case.spec, case.symbol, h0, h0 + 30 * NS_PER_SEC)
+        .await
+        .unwrap();
+    assert_eq!((summary.chain_breaks, summary.outages), (0, 0));
+    assert_eq!(summary.l2_updates_written, 2);
+}
+
+/// Once an update has linked to the snapshot, a lower ID is a reset.
+#[tokio::test]
+async fn binance_lower_id_after_a_linked_update_is_a_break() {
+    let tmp = TempDir::new("linked_reset");
+    let (src, out) = (tmp.path().join("src"), tmp.path().join("archive"));
+    let h0 = hour_ns(2026, 12, 20, 12);
+    let case = shared_case("binance_futures");
+    let mut ob = shared_snap_rows(case.symbol, h0, 1000, BIDS, ASKS);
+    ob.extend(shared_upd_rows(case, h0 + NS_PER_SEC, 1005, 1000, &[("100.0", "6.0")], &[]));
+    ob.extend(shared_upd_rows(case, h0 + 2 * NS_PER_SEC, 990, 980, &[("100.0", "7.0")], &[]));
+    write_orderbook_parquet(&shared_parquet_path(&src, case, 12, "orderbook"), &ob);
+    let summary = run_local_shared(&src, &out, case.spec, case.symbol, h0, h0 + 30 * NS_PER_SEC)
+        .await
+        .unwrap();
+    assert_eq!((summary.chain_breaks, summary.outages), (1, 1));
+}
+
+/// Book rows carry the matching time where the file has one. The snapshot that
+/// opens an hour has none, so it keeps the time of the update before it.
+#[tokio::test]
+async fn shared_venue_book_rows_use_the_matching_time() {
+    for case in SHARED_CASES {
+        let tmp = TempDir::new(&format!("matching_time_{}", case.spec.chd_exchange));
+        let (src, out) = (tmp.path().join("src"), tmp.path().join("archive"));
+        let h0 = hour_ns(2026, 12, 20, 12);
+        let h1 = h0 + NS_PER_HOUR;
+        let id = if case.bybit_mode { 101 } else { 105 };
+        let snapshot_ns = h1 - 20 * NS_PER_SEC;
+        let update_ns = h1 - 10 * NS_PER_SEC;
+        let matched = |mut rows: Vec<SyntheticObRow>, at: i64| {
+            for row in &mut rows {
+                row.transaction_time = Some(at / NS_PER_MS - 58);
+            }
+            rows
+        };
+        let mut ob = matched(shared_snap_rows(case.symbol, snapshot_ns, 100, BIDS, ASKS), snapshot_ns);
+        ob.extend(matched(
+            shared_upd_rows(case, update_ns, id, 100, &[("100.0", "6.0")], &[]),
+            update_ns,
+        ));
+        write_orderbook_parquet(&shared_parquet_path(&src, case, 12, "orderbook"), &ob);
+        write_orderbook_parquet(
+            &shared_parquet_path(&src, case, 13, "orderbook"),
+            &shared_snap_rows(case.symbol, h1, id, &[("100.0", "6.0")], ASKS),
+        );
+        write_orderbook_parquet(
+            &shared_parquet_path(&src, case, 14, "orderbook"),
+            &shared_snap_rows(case.symbol, h1 + NS_PER_HOUR, id, &[("100.0", "6.0")], ASKS),
+        );
+        let end = h1 + 30 * NS_PER_SEC;
+        run_local_shared(&src, &out, case.spec, case.symbol, snapshot_ns, end)
+            .await
+            .unwrap();
+        let times: Vec<i64> = shared_book_rows(&out, case, snapshot_ns, end)
+            .into_iter()
+            .map(|(venue_ns, _)| venue_ns)
+            .collect();
+        let sent = 58 * NS_PER_MS;
+        assert_eq!(
+            times,
+            [snapshot_ns - sent, update_ns - sent, update_ns - sent],
+            "{}",
+            case.spec.chd_exchange
+        );
+    }
+}
+
+/// A snapshot with an empty side or crossed prices can't seed a book. It starts
+/// an outage until the next good snapshot, and the import continues.
+#[tokio::test]
+async fn shared_unusable_snapshot_is_an_outage() {
+    let h0 = hour_ns(2026, 12, 20, 12);
+    let crossed: &[(&str, &str)] = &[("99.0", "5.0")];
+    for case in SHARED_CASES {
+        for (label, bids, asks) in [("no_asks", BIDS, &[][..]), ("no_bids", &[][..], ASKS), ("crossed", BIDS, crossed)] {
+            // As the first message of the range, and over a good book.
+            for first in [true, false] {
+                let tmp = TempDir::new(&format!("{label}_{first}_{}", case.spec.chd_exchange));
+                let (src, out) = (tmp.path().join("src"), tmp.path().join("archive"));
+                let mut ob = Vec::new();
+                let mut bad_ns = h0;
+                if !first {
+                    ob.extend(shared_snap_rows(case.symbol, h0, 100, BIDS, ASKS));
+                    bad_ns += 2 * NS_PER_SEC;
+                }
+                ob.extend(shared_snap_rows(case.symbol, bad_ns, 100, bids, asks));
+                ob.extend(shared_snap_rows(case.symbol, h0 + 5 * NS_PER_SEC, 500, BIDS, ASKS));
+                write_orderbook_parquet(&shared_parquet_path(&src, case, 12, "orderbook"), &ob);
+                write_orderbook_parquet(
+                    &shared_parquet_path(&src, case, 13, "orderbook"),
+                    &shared_snap_rows(case.symbol, h0 + NS_PER_HOUR, 500, BIDS, ASKS),
+                );
+                let end = h0 + 30 * NS_PER_SEC;
+                let summary = run_local_shared(&src, &out, case.spec, case.symbol, h0, end)
+                    .await
+                    .unwrap();
+                assert_eq!(summary.crossed_books, 1, "{label}");
+                assert_eq!(summary.outages, 1, "{label}");
+                assert_eq!(summary.total_outage_ns, h0 + 5 * NS_PER_SEC - bad_ns, "{label}");
+                let prices: Vec<_> = shared_book_rows(&out, case, h0, end)
+                    .into_iter()
+                    .map(|(_, price)| price)
+                    .collect();
+                let expected: &[_] = if first { &[None, Some(100.0)] } else { &[Some(100.0), None, Some(100.0)] };
+                assert_eq!(prices, expected, "{label}");
+            }
+        }
+    }
+}
+
+/// An update with no levels keeps the update chain and the book.
+#[tokio::test]
+async fn update_without_levels_keeps_the_chain() {
+    let h0 = hour_ns(2026, 12, 20, 12);
+    for case in SHARED_CASES {
+        let tmp = TempDir::new(&format!("noop_update_{}", case.spec.chd_exchange));
+        let (src, out) = (tmp.path().join("src"), tmp.path().join("archive"));
+        let step = if case.bybit_mode { 1 } else { 5 };
+        let mut ob = shared_snap_rows(case.symbol, h0, 100, BIDS, ASKS);
+        ob.extend(without_levels(shared_upd_rows(case, h0 + NS_PER_SEC, 100 + step, 100, BIDS, &[])));
+        ob.extend(shared_upd_rows(case, h0 + 2 * NS_PER_SEC, 100 + 2 * step, 100 + step, &[("100.0", "6.0")], &[]));
+        write_orderbook_parquet(&shared_parquet_path(&src, case, 12, "orderbook"), &ob);
+        write_orderbook_parquet(
+            &shared_parquet_path(&src, case, 13, "orderbook"),
+            &shared_snap_rows(case.symbol, h0 + NS_PER_HOUR, 100 + 2 * step, &[("100.0", "6.0")], ASKS),
+        );
+        let summary = run_local_shared(&src, &out, case.spec, case.symbol, h0, h0 + 30 * NS_PER_SEC)
+            .await
+            .unwrap();
+        assert_eq!((summary.chain_breaks, summary.outages), (0, 0), "{}", case.spec.chd_exchange);
+        assert_eq!(summary.l2_updates_written, 1, "{}", case.spec.chd_exchange);
+    }
+
+    let tmp = TempDir::new("noop_update_aster");
+    let (src, out) = (tmp.path().join("src"), tmp.path().join("archive"));
+    let path = |hour| src.join(format!("aster_futures/2026-12-20/{hour}/TESTUSDT_orderbook.parquet"));
+    let mut ob = snap_rows(h0, 100, BIDS, ASKS);
+    ob.extend(without_levels(upd_rows(h0 + NS_PER_SEC, 101, 105, 100, BIDS, &[])));
+    ob.extend(upd_rows(h0 + 2 * NS_PER_SEC, 106, 110, 105, &[("100.0", "6.0")], &[]));
+    write_orderbook_parquet(&path(12), &ob);
+    write_orderbook_parquet(&path(13), &snap_rows(h0 + NS_PER_HOUR, 110, &[("100.0", "6.0")], ASKS));
+    let summary = run_local(&src, &out, h0, h0 + 30 * NS_PER_SEC).await.unwrap();
+    assert_eq!((summary.chain_breaks, summary.outages), (0, 0));
+}
+
+#[tokio::test]
+async fn aster_snapshot_with_an_empty_side_is_an_outage() {
+    let h0 = hour_ns(2026, 12, 20, 12);
+    let bad_ns = h0 + 2 * NS_PER_SEC;
+    for (label, bad, crossed_books) in [
+        ("noop", without_levels(snap_rows(bad_ns, 100, BIDS, &[])), 0),
+        ("no_asks", snap_rows(bad_ns, 100, BIDS, &[]), 1),
+    ] {
+        let tmp = TempDir::new(&format!("aster_{label}"));
+        let (src, out) = (tmp.path().join("src"), tmp.path().join("archive"));
+        let path = |hour| src.join(format!("aster_futures/2026-12-20/{hour}/TESTUSDT_orderbook.parquet"));
+        let mut ob = snap_rows(h0, 100, BIDS, ASKS);
+        ob.extend(bad);
+        ob.extend(snap_rows(h0 + 5 * NS_PER_SEC, 500, BIDS, ASKS));
+        write_orderbook_parquet(&path(12), &ob);
+        write_orderbook_parquet(&path(13), &snap_rows(h0 + NS_PER_HOUR, 500, BIDS, ASKS));
+        let summary = run_local(&src, &out, h0, h0 + 30 * NS_PER_SEC).await.unwrap();
+        assert_eq!(summary.crossed_books, crossed_books, "{label}");
+        assert_eq!(summary.outages, 1, "{label}");
+        assert_eq!(summary.total_outage_ns, 3 * NS_PER_SEC, "{label}");
+        assert_eq!(summary.snapshots_written, 3, "{label}");
+    }
+}
+
+/// Several extra snapshots in a row are all ignored, whether the book continues
+/// with an update, the next hour's opening snapshot, or after more of them in
+/// that hour. Ones after a real reconnect are checked against the new book.
+#[tokio::test]
+async fn legacy_extra_snapshots_in_a_row_are_ignored() {
+    let h0 = hour_ns(2026, 10, 4, 12);
+    let h1 = h0 + NS_PER_HOUR;
+    for case in [shared_case("bybit"), shared_case("lighter")] {
+        let step = if case.bybit_mode { 1 } else { 5 };
+        let snapshot = |at, id| shared_snap_rows(case.symbol, at, id, BIDS, ASKS);
+        let update = |at, prev, size| shared_upd_rows(case, at, prev + step, prev, &[("100.0", size)], &[]);
+        let good = 100 + step;
+        let late = h1 - 5 * NS_PER_SEC;
+        // Messages after the first update, the next hour's, and the expected
+        // extra snapshots, chain breaks and updates.
+        let cases = [
+            (
+                "update",
+                [snapshot(late, 999), snapshot(late + 1, 1999), update(late + 2, good, "7.0")].concat(),
+                snapshot(h1, good + step),
+                (2, 0, 2),
+            ),
+            (
+                "next_hour",
+                [snapshot(late, 999), snapshot(late + 1, 1999)].concat(),
+                [snapshot(h1, good), update(h1 + 1, good, "7.0")].concat(),
+                (2, 0, 2),
+            ),
+            (
+                "both_hours",
+                snapshot(late, 999),
+                [snapshot(h1, 1999), update(h1 + 1, good, "7.0")].concat(),
+                (2, 0, 2),
+            ),
+            (
+                "reconnect",
+                [snapshot(late, 500), snapshot(late + 1, 999), update(late + 2, 500, "7.0")].concat(),
+                snapshot(h1, 500 + step),
+                (1, 1, 2),
+            ),
+        ];
+        for (label, rest, next_hour, (extra, breaks, updates)) in cases {
+            let label = format!("{} {label}", case.spec.chd_exchange);
+            let tmp = TempDir::new(&label.replace(' ', "_"));
+            let (src, out) = (tmp.path().join("src"), tmp.path().join("archive"));
+            let path = |hour| shared_parquet_path_on(&src, case, "2026-10-04", hour, "orderbook");
+            let mut ob = snapshot(h0, 100);
+            ob.extend(update(h1 - 10 * NS_PER_SEC, 100, "6.0"));
+            ob.extend(rest);
+            write_orderbook_parquet(&path(12), &ob);
+            write_orderbook_parquet(&path(13), &next_hour);
+            let last = if label.ends_with("reconnect") { 500 + step } else { good + step };
+            write_orderbook_parquet(&path(14), &snapshot(h1 + NS_PER_HOUR, last));
+            let summary = run_local_shared(&src, &out, case.spec, case.symbol, h0, h1 + 30 * NS_PER_SEC)
+                .await
+                .unwrap();
+            assert_eq!(summary.extra_snapshots_ignored, extra, "{label}");
+            assert_eq!(summary.chain_breaks, breaks, "{label}");
+            assert_eq!(summary.outages, breaks, "{label}");
+            assert_eq!(summary.l2_updates_written, updates, "{label}");
+        }
+    }
+}
