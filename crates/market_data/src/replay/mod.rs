@@ -68,8 +68,8 @@ pub(crate) use kraken::load_test_packets as load_kraken_test_packets;
 pub use tardis_prefetch::tardis_prefetch_coverage;
 pub use generic::{HistoricalArchiveSource, HistoricalFeedSource};
 pub use size_rules::{
-    RecordedBuilderFees, RecordedSizeRules, RecordedTicks, recorded_base_asset, recorded_kraken_futures_definition,
-    recorded_hyperliquid_builder_fees, recorded_phoenix_size_rules, recorded_size_rules,
+    RecordedBuilderFees, RecordedSizeRules, RecordedTicks, recorded_base_asset,
+    recorded_kraken_futures_definition, recorded_phoenix_size_rules, recorded_size_rules,
     size_units_for_step, units_per_step,
 };
 
@@ -631,6 +631,26 @@ impl HistoricalMarketDataReader {
             )?;
         }
         Ok(ticks)
+    }
+
+    /// What sets the fees of a Hyperliquid builder dex's perp over
+    /// `[start_ns, end_ns)`, from the archive this reader replays it from.
+    /// External archives don't record it.
+    pub fn recorded_hyperliquid_builder_fees(
+        &self,
+        instrument: &InstrumentId,
+        start_ns: Timestamp,
+        end_ns: Timestamp,
+    ) -> Result<Option<RecordedBuilderFees>> {
+        if self.is_external(instrument) {
+            return Ok(None);
+        }
+        size_rules::recorded_hyperliquid_builder_fees(
+            &self.market_data_root,
+            instrument.as_str(),
+            start_ns,
+            end_ns,
+        )
     }
 
     fn fallback_shift_ns(&self, instrument: &InstrumentId) -> Option<i64> {

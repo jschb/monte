@@ -121,8 +121,8 @@ delayed trade.
 usually 3 bps maker and 9 bps taker, or a tenth of that in **growth mode**. The
 simulator reads it from the recording. The recorder checks it at startup, so a
 later change shows only after a restart. If part of the run was recorded before
-Monte saved it, or it changed during the run, the simulator warns and charges
-the standard 3 / 9 bps. Set
+Monte saved it, it changed during the run, or the run replays an external
+archive, the simulator warns and charges the standard 3 / 9 bps. Set
 [`fees_bps`](../../reference/config-schema.md#fields) to choose the fees yourself.
 
 ## Recording and Development

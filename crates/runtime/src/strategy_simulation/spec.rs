@@ -9,8 +9,7 @@ use monte_engine::SourceExchange;
 use monte_execution::FeeBps;
 use monte_market_data::replay::{
     HistoricalMarketDataReader, RecordedTicks, recorded_base_asset,
-    recorded_hyperliquid_builder_fees, recorded_kraken_futures_definition, recorded_size_rules,
-    size_units_for_step,
+    recorded_kraken_futures_definition, recorded_size_rules, size_units_for_step,
 };
 use monte_simulator::{
     DEFAULT_CANCEL_AHEAD_EXPONENT, KrakenFuturesRules, LatencyLeg, LatencyModel, LatencySample,
@@ -343,12 +342,23 @@ impl SimulationSpec {
         })
     }
 
+    /// Reads what the archives the run replays recorded about their markets.
+    fn recording_reader(&self) -> Result<HistoricalMarketDataReader> {
+        let feed_sources =
+            super::run::combined_feed_sources(&self.strategy_cases, &self.instruments)?;
+        Ok(
+            HistoricalMarketDataReader::new(Some(self.market_data_root.clone()))?
+                .with_feed_sources(feed_sources),
+        )
+    }
+
     /// `fees_bps` with the sides it leaves out for a Hyperliquid builder dex's
     /// perp, which charges what its deployer set, taken from the recording.
     fn with_recorded_builder_fees(
         &self,
         mut fees_bps: BTreeMap<InstrumentId, FeeBpsSpec>,
     ) -> Result<BTreeMap<InstrumentId, FeeBpsSpec>> {
+        let reader = self.recording_reader()?;
         for simulator in &self.simulators {
             let instrument = &simulator.instrument;
             let given = fees_bps.get(instrument).copied().unwrap_or_default();
@@ -358,13 +368,9 @@ impl SimulationSpec {
             if !builder_dex_perp || (given.maker.is_some() && given.taker.is_some()) {
                 continue;
             }
-            let recorded = recorded_hyperliquid_builder_fees(
-                &self.market_data_root,
-                instrument.as_str(),
-                self.start_ns,
-                self.end_ns,
-            )
-            .with_context(|| format!("failed to read {instrument}'s recorded fees"))?;
+            let recorded = reader
+                .recorded_hyperliquid_builder_fees(instrument, self.start_ns, self.end_ns)
+                .with_context(|| format!("failed to read {instrument}'s recorded fees"))?;
             let Some(recorded) = recorded else {
                 eprintln!(
                     "MONTE_SIM_WARNING: {instrument}'s recording does not give one fee for the \
@@ -397,10 +403,7 @@ impl SimulationSpec {
     /// overlapping `[start_ns, end_ns]`, extending the Kraken Futures rule to
     /// every other venue with a single fixed recorded tick.
     fn resolve_recorded_ticks(&mut self) -> Result<()> {
-        let feed_sources =
-            super::run::combined_feed_sources(&self.strategy_cases, &self.instruments)?;
-        let reader = HistoricalMarketDataReader::new(Some(self.market_data_root.clone()))?
-            .with_feed_sources(feed_sources);
+        let reader = self.recording_reader()?;
         let simulated: Vec<InstrumentId> = self
             .simulators
             .iter()
@@ -2921,6 +2924,30 @@ mod tests {
         assert_eq!(fees(410, 490, none), (3.0, 9.0));
         let maker = serde_json::json!({tsla: {"maker": 0.1}});
         assert_eq!(fees(10, 190, maker), (0.1, 0.9));
+    }
+
+    /// A native recording next to an external one says nothing about its fees,
+    /// even when it is broken.
+    #[test]
+    fn an_external_replay_ignores_native_builder_fees() {
+        let dir = test_dir("external_builder_fees");
+        let md = dir.join("md");
+        let tsla = "HYPERLIQUID.XYZ.TSLAUSDCP";
+        let path = write_tick_spec(&dir, &md, tsla, &[], 10, 190, None);
+        let strategy_path = dir.join("strategy.json");
+        let mut strategy: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&strategy_path).unwrap()).unwrap();
+        strategy["feed_settings"] = serde_json::json!({tsla: {"archive_source": "external"}});
+        fs::write(&strategy_path, strategy.to_string()).unwrap();
+        for scale in ["bad", "1.0"] {
+            write_test_avro_with_def(
+                &md.join("hyperliquid/events/xyz_TSLA/1970/01/01/1_200.avro"),
+                &serde_json::json!({"instrument": tsla, "sz_decimals": 3,
+                    "growth_mode": true, "deployer_fee_scale": scale}),
+            );
+            let fees = SimulationSpec::from_path(&path).unwrap().fees[&tsla.into()].flat;
+            assert_eq!((fees.maker_bps(), fees.taker_bps()), (3.0, 9.0), "{scale}");
+        }
     }
 
     #[test]

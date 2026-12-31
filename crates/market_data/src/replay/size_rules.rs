@@ -229,7 +229,7 @@ pub struct RecordedBuilderFees {
 
 /// What `instrument`'s recording says sets its fees over `[start, end)`.
 /// `None` if a segment does not say, as older ones don't, or if it changed.
-pub fn recorded_hyperliquid_builder_fees(
+pub(super) fn recorded_hyperliquid_builder_fees(
     market_data_root: &Path,
     instrument: &str,
     start: u64,
