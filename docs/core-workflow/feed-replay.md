@@ -182,13 +182,15 @@ to backtest with delays that vary as yours do. Before relying on it:
   at different steps. In this example, recorded near the venue, the median
   trade took about 35 ms longer than the median book update. The file uses only
   book updates, so a burst of trades does not look like a slowdown.
-- **Reconnects are left out.** When a recorder subscribes, the venue may send
-  an old book, then changes and trades from before that. Their age is not a
-  delay, so they do not count. Some up to a second old may still count, since
-  they look like live ones. On a venue that sends only full books, just the
-  first subscription is noticed.
-- **Only your own recording counts.** Gaps are not filled from
-  `MARKET_DATA_FALLBACK_ROOT`, which holds another recorder's delays.
+- **Reconnects are left out where the recorder marked them.** When a recorder
+  subscribes, the venue may send an old book, then changes and trades from
+  before that. Their age is not a delay, so they do not count. Recorders write
+  an empty book when they lose a connection, which is how the command knows.
+  Recordings from before that, starting in December 2026 and depending on the
+  venue, show a reconnect as a few very long delays.
+- **It needs your own recording.** The command refuses Tardis archives, which
+  hold another recorder's delays, and Databento and Pyth, which replay on the
+  provider's clock. It does not fill gaps from `MARKET_DATA_FALLBACK_ROOT`.
 - **It needs precise venue times.** Most on-chain recordings, and some venues,
   have none. Where a venue stamps messages in whole seconds, delays can read up
   to 1 s too long: the command warns, and writes no file if the book is stamped

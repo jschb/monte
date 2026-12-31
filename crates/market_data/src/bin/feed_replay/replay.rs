@@ -12,7 +12,7 @@ use monte_market_data::replay::{
     CONTINUOUS_REPLAY_WINDOW_NS, HistoricalMarketDataReader, HistoricalReplayRun,
 };
 use monte_signals::SignalRegistry;
-use anyhow::{Result, anyhow, bail};
+use anyhow::{Context, Result, anyhow, bail};
 
 pub(crate) struct FeedReplay {
     args: Args,
@@ -41,6 +41,10 @@ impl FeedReplay {
                 instrument.clone(),
                 feed_source,
             )]));
+        }
+        if args.delays {
+            (reader.check_own_receive_times(&instrument))
+                .context("--delays cannot measure this feed")?;
         }
         let replay = HistoricalReplayRun::new(reader, vec![instrument], start_ns, stop_ns)?;
 
@@ -149,5 +153,33 @@ impl FeedReplay {
             );
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn delays_need_our_own_receive_times() {
+        let start = |instrument: &str, root: &str, extra: &[&str]| {
+            let root = format!("{}/../../tests/fixtures/{root}", env!("CARGO_MANIFEST_DIR"));
+            let args = [
+                "--instrument", instrument, "--market-data-root", &root,
+                "--date", "2026-12-01", "--start-time", "00:00", "--stop-time", "00:01",
+            ];
+            let args = args.iter().chain(extra).map(|&arg| arg.to_owned());
+            FeedReplay::new(Args::parse(args).unwrap()).map(drop)
+        };
+        for (instrument, root, reason) in [
+            ("BINANCE.MONUSDTP", "market_data_trds", "Tardis's recording"),
+            ("PYTH.METAL.XAUUSD", "market_data", "provider's clock"),
+            ("XNAS.DBCMBP1.ANT", "market_data", "provider's clock"),
+        ] {
+            let error = format!("{:#}", start(instrument, root, &["--delays"]).unwrap_err());
+            assert!(error.contains(reason), "{error}");
+            start(instrument, root, &[]).unwrap();
+        }
+        start("LIGHTER.BTCUSDCP", "market_data", &["--delays"]).unwrap();
     }
 }
