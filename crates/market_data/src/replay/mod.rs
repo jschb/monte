@@ -635,14 +635,16 @@ impl HistoricalMarketDataReader {
 
     /// What sets the fees of a Hyperliquid builder dex's perp over
     /// `[start_ns, end_ns)`, from the archive this reader replays it from.
-    /// External archives don't record it.
+    /// External and Tardis archives don't record it.
     pub fn recorded_hyperliquid_builder_fees(
         &self,
         instrument: &InstrumentId,
         start_ns: Timestamp,
         end_ns: Timestamp,
     ) -> Result<Option<RecordedBuilderFees>> {
-        if self.is_external(instrument) {
+        if self.is_external(instrument)
+            || tardis::find_tardis_market_dir(&self.market_data_root, instrument)?.is_some()
+        {
             return Ok(None);
         }
         size_rules::recorded_hyperliquid_builder_fees(

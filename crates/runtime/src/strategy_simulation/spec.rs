@@ -2950,6 +2950,29 @@ mod tests {
         }
     }
 
+    /// Replay prefers a Tardis archive to a native recording beside it, so the
+    /// recording says nothing about the run's fees, even when it is broken.
+    #[test]
+    fn a_tardis_replay_ignores_native_builder_fees() {
+        let dir = test_dir("tardis_builder_fees");
+        let md = dir.join("md");
+        let tsla = "HYPERLIQUID.XYZ.TSLAUSDCP";
+        let path = write_tick_spec(&dir, &md, tsla, &[], 10, 190, None);
+        write_test_avro_with_def(
+            &md.join("tardis/hyperliquid/events/xyz:TSLA/1970/01/01/1_200.avro"),
+            &serde_json::json!({"instrument": tsla}),
+        );
+        for scale in ["bad", "1.0"] {
+            write_test_avro_with_def(
+                &md.join("hyperliquid/events/xyz_TSLA/1970/01/01/1_200.avro"),
+                &serde_json::json!({"instrument": tsla, "sz_decimals": 3,
+                    "growth_mode": true, "deployer_fee_scale": scale}),
+            );
+            let fees = SimulationSpec::from_path(&path).unwrap().fees[&tsla.into()].flat;
+            assert_eq!((fees.maker_bps(), fees.taker_bps()), (3.0, 9.0), "{scale}");
+        }
+    }
+
     #[test]
     fn recorded_tick_validates_multiples_across_definition_kinds_and_segment_changes() {
         let dir = test_dir("recorded_tick_validation");
