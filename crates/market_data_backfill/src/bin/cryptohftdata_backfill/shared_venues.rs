@@ -7,7 +7,7 @@
 
 use crate::backfill::{
     BackfillConfig, DATA_GAPS_DOC_URL, MarketBackfillSummary, NS_PER_HOUR, NS_PER_MINUTE,
-    ms_to_ns, next_utc_minute_after, open_hour_orderbook, peek_hour_orderbook, utc_hours_covering,
+    late_trades_from_hour_before, ms_to_ns, next_utc_minute_after, open_hour_orderbook, peek_hour_orderbook, utc_hours_covering,
 };
 use crate::client::CryptoHftDataClient;
 use crate::parquet_reader::{
@@ -836,7 +836,8 @@ pub(crate) async fn backfill_shared_market(
     let hours = utc_hours_covering(config.write_start_ns, config.write_end_ns)?;
     let mut state = SharedVenueState::new(spec, &definition, config, hours.len())?;
     let mut prefetched_ob = None;
-    let mut late_trades = Vec::new();
+    let mut late_trades =
+        late_trades_from_hour_before(client, spec.chd_exchange, hours[0], symbol).await?;
 
     for hour_idx in 0..hours.len() {
         let hour = hours[hour_idx];

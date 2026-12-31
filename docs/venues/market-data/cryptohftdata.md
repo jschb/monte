@@ -205,12 +205,14 @@ to 8 ms before the update they follow.
   the time of the last update before it.
 - **Late trades:** CryptoHFTData sorts trades by trade time and adds trades it
   recovers after a reconnect, which arrive late. The importer writes trades in
-  the order they were received, so a late trade doesn't hold back newer ones.
+  the order they were received, so a late trade doesn't hold back newer ones. It
+  also reads the trade file of the hour before the range, for trades that
+  arrived inside it.
   In 19 hours of `SOL` on December 30, only Bybit had any: 2 of its files listed
   a trade received up to 21 seconds after the trades below it. A late trade can
   be far from the current price, so a simulation may fill orders on it that
-  would not have filled. Aster replay skips a trade whose ID is below the last
-  one, as the live recorder does.
+  would not have filled. The Aster import skips a trade whose ID is below the
+  last one, as the live recorder does.
 - **OKX contract sizes (`quantity_multiplier`):** CryptoHFTData stores OKX
   perpetual swap order book and trade quantities in **contracts**, and
   `cryptohftdata_backfill` archives them unchanged. Replay automatically scales

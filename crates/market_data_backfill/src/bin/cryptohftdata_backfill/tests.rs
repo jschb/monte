@@ -3589,7 +3589,8 @@ async fn legacy_hour_of_only_extra_snapshots_keeps_the_book() {
 
 /// CryptoHFTData sorts trades by trade time, so a trade recovered after a
 /// reconnect is listed before trades that arrived first. All of them are
-/// written in the order they arrived, even into the next hour.
+/// written in the order they arrived, even into the next hour, and whether the
+/// range is imported at once or split at that hour.
 #[tokio::test]
 async fn late_trades_do_not_hold_back_newer_ones() {
     let h0 = hour_ns(2026, 12, 20, 12);
@@ -3643,10 +3644,15 @@ async fn late_trades_do_not_hold_back_newer_ones() {
             );
             write_trades_parquet(&shared_parquet_path(&src, case, hour, "trades"), &trades(case.symbol, rows));
         }
-        run_local_shared(&src, &out, case.spec, case.symbol, h0, end)
-            .await
-            .unwrap();
-        assert_eq!(received(out, case.instrument), expected, "{}", case.spec.chd_exchange);
+        let split = tmp.path().join("split");
+        for (out, start, end) in [(&out, h0, end), (&split, h0, h1), (&split, h1, end)] {
+            run_local_shared(&src, out, case.spec, case.symbol, start, end)
+                .await
+                .unwrap();
+        }
+        for out in [out, split] {
+            assert_eq!(received(out, case.instrument), expected, "{}", case.spec.chd_exchange);
+        }
     }
 
     let tmp = TempDir::new("late_trades_aster");
@@ -3656,9 +3662,14 @@ async fn late_trades_do_not_hold_back_newer_ones() {
         write_orderbook_parquet(&path("orderbook"), &snap_rows(at, 100, BIDS, ASKS));
         write_trades_parquet(&path("trades"), &trades("TESTUSDT", rows));
     }
-    run_local(&src, &out, h0, end).await.unwrap();
+    let split = tmp.path().join("split");
+    for (out, start, end) in [(&out, h0, end), (&split, h0, h1), (&split, h1, end)] {
+        run_local(&src, out, start, end).await.unwrap();
+    }
     // Aster's book skips a trade whose ID is below the last one, as it does live.
-    assert_eq!(received(out, "ASTER.TESTUSDTP"), [2, 3, 3601, 3610]);
+    for out in [out, split] {
+        assert_eq!(received(out, "ASTER.TESTUSDTP"), [2, 3, 3601, 3610]);
+    }
 }
 
 /// Older Lighter files don't say which update each one follows, so a missing

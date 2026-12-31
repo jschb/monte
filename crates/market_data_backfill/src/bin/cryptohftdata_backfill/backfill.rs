@@ -599,6 +599,27 @@ pub(crate) async fn peek_hour_orderbook(
     Ok(PrefetchedOrderbook { reader, first_msg })
 }
 
+/// Trades listed in the file before `first_hour` but received in `first_hour` or
+/// later, so an import split at that hour keeps the same trades as one that
+/// isn't.
+pub(crate) async fn late_trades_from_hour_before(
+    client: &mut CryptoHftDataClient,
+    exchange: &str,
+    first_hour: DateTime<Utc>,
+    symbol: &str,
+) -> Result<Vec<TradeRow>> {
+    let first_hour_ns = first_hour
+        .timestamp_nanos_opt()
+        .context("hour timestamp out of range")?;
+    let hour_before = Utc.timestamp_nanos(first_hour_ns - NS_PER_HOUR);
+    let path = client
+        .fetch_parquet(exchange, hour_before, symbol, "trades")
+        .await?;
+    let mut late = Vec::new();
+    trades_in_receive_order(path.as_deref(), symbol, first_hour_ns, &mut late)?;
+    Ok(late)
+}
+
 /// Run CryptoHFTData backfill for one resolved Aster USD-M perpetual market.
 pub(crate) async fn backfill_aster_market(
     client: &mut CryptoHftDataClient,
@@ -609,7 +630,8 @@ pub(crate) async fn backfill_aster_market(
     let mut state = AsterMarketState::new(definition, config, hours.len())?;
     let exchange = SupportedExchange::AsterFutures.as_str();
     let mut prefetched_ob: Option<PrefetchedOrderbook> = None;
-    let mut late_trades = Vec::new();
+    let mut late_trades =
+        late_trades_from_hour_before(client, exchange, hours[0], &definition.symbol).await?;
 
     for hour_idx in 0..hours.len() {
         let hour = hours[hour_idx];
