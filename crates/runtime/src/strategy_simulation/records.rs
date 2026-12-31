@@ -1,3 +1,4 @@
+use super::pnl_periods::PnlPeriods;
 use monte_core::Timestamp;
 use monte_post_trade::PostTradeResponseRecord;
 use monte_strategy::{StrategyMetrics, StrategyMode, StrategyRuntime};
@@ -8,6 +9,7 @@ pub(crate) fn record_latest_metrics_and_state(
     strategy: &StrategyRuntime,
     last_metrics: &mut Option<StrategyMetrics>,
     max_drawdown: &mut Option<f64>,
+    pnl_periods: &mut Option<PnlPeriods>,
     state_records: &mut Vec<SimulationStateRecord>,
 ) {
     let mode_changed = state_records
@@ -20,6 +22,9 @@ pub(crate) fn record_latest_metrics_and_state(
     }
     if let Some(metrics) = metrics {
         *last_metrics = Some(metrics);
+        if let Some(periods) = pnl_periods {
+            periods.record(timestamp, metrics.pnl);
+        }
         if metrics.drawdown.is_finite() {
             *max_drawdown = Some(
                 max_drawdown.map_or(metrics.drawdown, |previous| previous.max(metrics.drawdown)),
