@@ -103,7 +103,7 @@ New to these terms? [Reading a venue page](README.md#reading-a-venue-page) · Ve
 - **Fees** come with each fill (`fee`), so `maker_fee_bps` and `taker_fee_bps` are refused:
   - Perps: a negative fee is a maker rebate.
   - HIP-4 outcomes, charged in USDC: 0 to open (mint) shares. To close or settle, the account's spot fee rate × `(1 + deployerFeeScale)`.
-- **Funding (perps):** each payment in `userFundings` counts once, by its `time`, and only for the traded coin. `usdc` is positive when we receive it. Every subscription starts with the account's last 100 payments across all coins (measured 2026-12-29). At startup they are history and don't count. After a reconnect, the ones not seen before do.
+- **Funding (perps):** each payment in `userFundings` counts once, by its `time`, and only for the traded coin. `usdc` is positive when we receive it. Every subscription starts with the account's last 100 payments across all coins (measured 2026-12-29). Those from before startup don't count. After a reconnect, the ones not seen before do.
 
 ## Position and Margin
 

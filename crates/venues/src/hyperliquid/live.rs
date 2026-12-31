@@ -256,7 +256,11 @@ fn start(
         now_timestamp_ns(),
     );
     let subscribes_to_funding = orders.subscribes_to_funding();
-    let mut funding = Funding::new(config.instrument.clone(), orders.units().coin.clone());
+    let mut funding = Funding::new(
+        config.instrument.clone(),
+        orders.units().coin.clone(),
+        now_timestamp_ns() / 1_000_000,
+    );
     let sweep = |orders: &mut HyperliquidOrders| {
         cancel_resting_at_startup(
             &mut RestingHyperliquidOrders {

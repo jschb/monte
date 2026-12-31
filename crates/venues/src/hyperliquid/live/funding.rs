@@ -1,7 +1,8 @@
 //! Funding payments from `userFundings`.
 //!
-//! Each subscription starts with a snapshot of recent payments. The first one
-//! is from before this session, so none of it counts. A later one, after a
+//! Each subscription starts with a snapshot of recent payments. In the first
+//! one, those from before startup don't count. It can also hold later ones, if
+//! the connection dropped before it arrived. A later snapshot, after a
 //! reconnect, holds the payments missed while disconnected.
 
 use monte_core::InstrumentId;
@@ -12,16 +13,18 @@ use std::collections::HashSet;
 pub(super) struct Funding {
     instrument: InstrumentId,
     coin: String,
+    started_ms: u64,
     /// Times, in milliseconds, of the payments already handled.
     seen: HashSet<u64>,
     first_snapshot_seen: bool,
 }
 
 impl Funding {
-    pub(super) fn new(instrument: InstrumentId, coin: String) -> Self {
+    pub(super) fn new(instrument: InstrumentId, coin: String, started_ms: u64) -> Self {
         Self {
             instrument,
             coin,
+            started_ms,
             seen: HashSet::new(),
             first_snapshot_seen: false,
         }
@@ -47,8 +50,8 @@ impl Funding {
             return Vec::new();
         };
         // Hourly payments leave `isSnapshot` out.
-        let history = data["isSnapshot"] == true && !self.first_snapshot_seen;
-        self.first_snapshot_seen |= history;
+        let first_snapshot = data["isSnapshot"] == true && !self.first_snapshot_seen;
+        self.first_snapshot_seen |= first_snapshot;
         let mut payments = Vec::new();
         for row in rows {
             let usdc = row["usdc"]
@@ -63,7 +66,8 @@ impl Funding {
                 );
                 continue;
             };
-            if coin == self.coin && self.seen.insert(time_ms) && !history {
+            let before_startup = first_snapshot && time_ms < self.started_ms;
+            if coin == self.coin && self.seen.insert(time_ms) && !before_startup {
                 payments.push(FundingPayment {
                     instrument: self.instrument.clone(),
                     quote: usdc,

@@ -7519,6 +7519,32 @@ fn a_funding_payment_missed_while_disconnected_is_counted_once_after_reconnect()
 }
 
 #[test]
+fn a_payment_missed_before_the_first_funding_snapshot_is_counted() {
+    let (socket, _api, mut venue) = live_funding();
+    // The connection drops before the first snapshot arrives.
+    socket.close();
+    assert_eq!(
+        socket.expect("userFundings")["subscription"]["user"],
+        ACCOUNT
+    );
+    let missed = crate::worker::now_timestamp_ns() / 1_000_000;
+    let snapshot = user_fundings(
+        true,
+        vec![
+            funding_row(1_000, "BTC", "9"),
+            funding_row(missed, "BTC", "0.5"),
+        ],
+    );
+    socket.send(snapshot.clone());
+    socket.send(snapshot);
+    assert_eq!(
+        wait_for_funding(&mut venue, 1),
+        vec![funding_payment(0.5, missed)]
+    );
+    assert_no_funding(&mut venue);
+}
+
+#[test]
 fn hip4_outcome_does_not_subscribe_to_funding() {
     let socket = MockSocket::start();
     let api = MockApi::start();
