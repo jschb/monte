@@ -2212,12 +2212,12 @@ class StrategySimulationTests(unittest.TestCase):
                 )
                 with (Path(tmp) / "fills.csv").open() as handle:
                     fills = list(csv.DictReader(handle))
-            # A fill is known before the strategy sends what it makes of it.
+            # Orders use quota when they reach the venue, 400 ms after they are sent.
             events = [
                 (int(row["timestamp"]), 0, float(row["price"]) * float(row["quantity"]))
                 for row in fills
             ] + [
-                (int(row["timestamp"]), 1, 0.0)
+                (int(row["timestamp"]) + 400_000_000, 1, 0.0)
                 for row in actions
                 if count_cancels or row["action_type"] != "cancel"
             ]

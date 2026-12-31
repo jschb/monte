@@ -548,8 +548,10 @@ Lighter markets that earn 1 quota per USDC traded:
 
 - **One quota per venue:** all of a venue's instruments share it. If they earn at
   different rates, give the lowest, which overstates the cost.
-- **Bought as needed:** when none is left, the request's quota is bought at once.
-  Quota earned later doesn't pay for it.
+- **Bought as needed:** when none is left as a request reaches the venue, its quota
+  is bought at once. Quota earned later doesn't pay for it.
+- **On the venue's clock:** a fill earns quota when it happens at the venue, even if
+  the Strategy hasn't heard of it yet.
 - **Cost only:** it never refuses or delays an order.
 
 Each venue's rates are on its page: [Lighter](../venues/order-entry/lighter.md)

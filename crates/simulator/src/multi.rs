@@ -161,6 +161,22 @@ impl MultiInstrumentOrderBookExchangeSimulator {
         }
     }
 
+    /// Keep each instrument's [`crate::VenueActivity`].
+    pub fn with_activity(mut self) -> Self {
+        self.simulators
+            .values_mut()
+            .for_each(OrderBookExchangeSimulator::log_activity);
+        self
+    }
+
+    /// What each instrument's requests and fills were at the venue so far, in
+    /// the order the strategy sent and received them.
+    pub fn activity(&self) -> impl Iterator<Item = (&InstrumentId, &[crate::VenueActivity])> {
+        self.simulators
+            .iter()
+            .map(|(instrument, simulator)| (instrument, simulator.activity()))
+    }
+
     /// First activation or response delivery across instruments on a common clock.
     pub fn next_work_timestamp(&self) -> Option<Timestamp> {
         self.simulators

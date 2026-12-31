@@ -1,10 +1,9 @@
 //! What a venue charges for orders beyond the quota that trading earns, as
 //! Lighter Premium and Hyperliquid do. The spec gives each venue's rates, and
 //! the summary reports the cost apart from `pnl`. It never refuses an order.
-use super::summary::SimulationSummary;
 use anyhow::{Result, ensure};
 use monte_core::{InstrumentId, Timestamp};
-use monte_post_trade::{ActionRecord, FillRecord};
+use monte_simulator::{VenueActivity, VenueActivityKind};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -78,15 +77,14 @@ pub(crate) struct OrderQuotaSummary {
     pub(crate) cost_quote: f64,
 }
 
-#[derive(Clone, Copy, Debug)]
-struct VenueQuota {
-    spec: OrderQuotaSpec,
+struct VenueQuota<'a> {
+    spec: &'a OrderQuotaSpec,
     left: f64,
     last_free: Option<Timestamp>,
     totals: OrderQuotaSummary,
 }
 
-impl VenueQuota {
+impl VenueQuota<'_> {
     fn request(&mut self, at: Timestamp) {
         if let Some(seconds) = self.spec.free_every_s {
             let wait = (seconds * 1e9) as Timestamp;
@@ -97,7 +95,7 @@ impl VenueQuota {
             }
         }
         self.totals.used += 1;
-        // Quota earned later cannot pay for a request sent now.
+        // Quota earned later cannot pay for a request that arrives now.
         let short = (1.0 - self.left).max(0.0);
         self.totals.bought += short;
         self.left = (self.left - 1.0).max(0.0);
@@ -110,105 +108,111 @@ impl VenueQuota {
     }
 }
 
-/// The quota one case uses at each venue the spec lists.
-#[derive(Clone, Debug)]
-pub(crate) struct OrderQuotas(BTreeMap<String, VenueQuota>);
-
-impl OrderQuotas {
-    /// `None` when the spec lists no venue.
-    pub(crate) fn new(specs: &OrderQuotaSpecs) -> Option<Self> {
-        let venues = (specs.iter())
-            .map(|(venue, &spec)| {
-                let quota = VenueQuota {
-                    spec,
-                    left: spec.starting,
-                    last_free: None,
-                    totals: OrderQuotaSummary::default(),
-                };
-                (venue.clone(), quota)
-            })
-            .collect::<BTreeMap<_, _>>();
-        (!venues.is_empty()).then_some(Self(venues))
+/// The quota a case used at each venue the spec lists, from what its requests
+/// and fills were there. The venue's own times decide what a fill can pay for,
+/// so it counts before the strategy hears of it.
+pub(crate) fn order_quota_summaries<'a>(
+    specs: &OrderQuotaSpecs,
+    activity: impl Iterator<Item = (&'a InstrumentId, &'a [VenueActivity])>,
+) -> BTreeMap<String, OrderQuotaSummary> {
+    let mut by_venue: BTreeMap<&str, Vec<VenueActivity>> = BTreeMap::new();
+    for (instrument, activity) in activity {
+        let venue = by_venue.entry(venue_of(instrument)).or_default();
+        venue.extend_from_slice(activity);
     }
+    (specs.iter())
+        .map(|(venue, spec)| {
+            let mut activity = by_venue.remove(venue.as_str()).unwrap_or_default();
+            // At one time, a fill can only pay for what was sent after it.
+            activity.sort_by_key(|activity| activity.at);
+            (venue.clone(), order_quota_summary(spec, &activity))
+        })
+        .collect()
+}
 
-    pub(crate) fn record_action(&mut self, action: &ActionRecord) {
-        let (submits, cancels) = action.action_type.submit_and_cancel_counts();
-        self.request(&action.instrument, action.timestamp, submits, cancels);
-    }
-
-    /// A modify, one submit and one cancel, is a single request.
-    fn request(&mut self, id: &InstrumentId, at: Timestamp, submits: usize, cancels: usize) {
-        if let Some(quota) = self.0.get_mut(venue_of(id))
-            && (submits > 0 || (cancels > 0 && quota.spec.count_cancels))
-        {
-            quota.request(at);
+fn order_quota_summary(spec: &OrderQuotaSpec, activity: &[VenueActivity]) -> OrderQuotaSummary {
+    let mut quota = VenueQuota {
+        spec,
+        left: spec.starting,
+        last_free: None,
+        totals: OrderQuotaSummary::default(),
+    };
+    for activity in activity {
+        match activity.kind {
+            VenueActivityKind::Order => quota.request(activity.at),
+            VenueActivityKind::Cancel if spec.count_cancels => quota.request(activity.at),
+            VenueActivityKind::Cancel => {}
+            VenueActivityKind::Fill { quote } => quota.trade(quote),
         }
     }
+    quota.totals.cost_quote = quota.totals.bought * spec.price_quote;
+    quota.totals
+}
 
-    pub(crate) fn record_fill(&mut self, fill: &FillRecord) {
-        self.trade(&fill.instrument, fill.price * fill.quantity);
-    }
-
-    fn trade(&mut self, id: &InstrumentId, quote: f64) {
-        if let Some(quota) = self.0.get_mut(venue_of(id)) {
-            quota.trade(quote);
-        }
-    }
-
-    pub(crate) fn add_to_summary(&self, summary: &mut SimulationSummary) {
-        let by_venue = self.by_venue();
-        summary.order_quota_quote = Some(by_venue.values().map(|quota| quota.cost_quote).sum());
-        summary.order_quota = by_venue;
-    }
-
-    fn by_venue(&self) -> BTreeMap<String, OrderQuotaSummary> {
-        (self.0.iter())
-            .map(|(venue, quota)| {
-                let summary = OrderQuotaSummary {
-                    cost_quote: quota.totals.bought * quota.spec.price_quote,
-                    ..quota.totals
-                };
-                (venue.clone(), summary)
-            })
-            .collect()
-    }
+/// `None` when the spec lists no venue.
+pub(crate) fn total_quota_cost(by_venue: &BTreeMap<String, OrderQuotaSummary>) -> Option<f64> {
+    (!by_venue.is_empty()).then(|| by_venue.values().map(|quota| quota.cost_quote).sum())
 }
 
 #[cfg(test)]
 mod tests {
+    use super::VenueActivityKind::{Cancel, Fill, Order};
     use super::*;
     use serde_json::json;
 
     const SECOND: Timestamp = 1_000_000_000;
 
-    fn quotas(spec: serde_json::Value) -> OrderQuotas {
-        OrderQuotas::new(&serde_json::from_value(json!({ "LIGHTER": spec })).unwrap()).unwrap()
+    /// Lighter's summary under `spec`, for each instrument's activity as
+    /// `(seconds, kind)`.
+    fn summary(
+        spec: serde_json::Value,
+        activity: &[(&str, &[(Timestamp, VenueActivityKind)])],
+    ) -> OrderQuotaSummary {
+        let specs = serde_json::from_value(json!({ "LIGHTER": spec })).unwrap();
+        let activity: Vec<(InstrumentId, Vec<VenueActivity>)> = (activity.iter())
+            .map(|(id, activity)| {
+                let at = |&(at, kind)| VenueActivity {
+                    at: at * SECOND,
+                    kind,
+                };
+                ((*id).into(), activity.iter().map(at).collect())
+            })
+            .collect();
+        let activity = activity.iter().map(|(id, activity)| (id, activity.as_slice()));
+        let summaries = order_quota_summaries(&specs, activity);
+        assert_eq!(summaries.len(), 1);
+        assert_eq!(
+            total_quota_cost(&summaries),
+            Some(summaries["LIGHTER"].cost_quote)
+        );
+        summaries["LIGHTER"]
     }
 
-    fn lighter() -> InstrumentId {
-        "LIGHTER.DOGEUSDCP".into()
-    }
+    const DOGE: &str = "LIGHTER.DOGEUSDCP";
 
     #[test]
     fn orders_use_what_trading_earned_and_the_rest_is_bought() {
-        let mut quotas = quotas(json!({
-            "earned_per_quote": 0.5, "price_quote": 0.01, "starting": 1
-        }));
-        let id = lighter();
-        // The first order uses the starting quota, the second is bought.
-        quotas.request(&id, 0, 1, 0);
-        quotas.request(&id, 0, 1, 0);
-        // $5 earns 2.5, shared by the venue's instruments: two orders, and half
-        // of a third.
-        quotas.trade(&"LIGHTER.BTCUSDCP".into(), 5.0);
-        for _ in 0..3 {
-            quotas.request(&id, SECOND, 1, 0);
-        }
+        let spec = json!({"earned_per_quote": 0.5, "price_quote": 0.01, "starting": 1});
+        let doge = [
+            // The first order uses the starting quota, the second is bought.
+            (0, Order),
+            (0, Order),
+            // Two orders paid by the trade below, and half of a third.
+            (2, Order),
+            (2, Order),
+            (2, Order),
+            // Too late to pay for the orders before it.
+            (3, Fill { quote: 100.0 }),
+        ];
+        // $5 earns 2.5, shared by the venue's instruments.
+        let btc = [(1, Fill { quote: 5.0 })];
         // Another venue is not metered.
-        quotas.request(&"BYBIT.DOGEUSDTP".into(), SECOND, 1, 0);
-        quotas.trade(&"BYBIT.DOGEUSDTP".into(), 1e6);
-        // Too late to pay for the orders before it.
-        quotas.trade(&id, 100.0);
+        let bybit = [(1, Fill { quote: 1e6 }), (2, Order)];
+        let activity: [(&str, &[_]); 3] = [
+            (DOGE, &doge),
+            ("LIGHTER.BTCUSDCP", &btc),
+            ("BYBIT.DOGEUSDTP", &bybit),
+        ];
         let expected = OrderQuotaSummary {
             used: 5,
             free: 0,
@@ -216,35 +220,34 @@ mod tests {
             bought: 1.5,
             cost_quote: 0.015,
         };
-        assert_eq!(
-            quotas.by_venue(),
-            BTreeMap::from([("LIGHTER".into(), expected)])
-        );
+        assert_eq!(summary(spec, &activity), expected);
+    }
+
+    /// The strategy sends an order after a fill at the venue, but before it
+    /// hears of the fill.
+    #[test]
+    fn a_fill_pays_for_an_order_sent_before_its_response_arrives() {
+        let spec = json!({"earned_per_quote": 1, "price_quote": 1});
+        let activity = [(2, Order), (1, Fill { quote: 1.0 })];
+        assert_eq!(summary(spec, &[(DOGE, &activity)]).bought, 0.0);
     }
 
     #[test]
     fn one_order_in_each_interval_is_free() {
-        let mut quotas = quotas(json!({
-            "earned_per_quote": 0, "price_quote": 1, "free_every_s": 15
-        }));
-        for at in [0, 1, 14, 15, 29, 40] {
-            quotas.request(&lighter(), at * SECOND, 1, 0);
-        }
-        let totals = quotas.by_venue()["LIGHTER"];
+        let spec = json!({"earned_per_quote": 0, "price_quote": 1, "free_every_s": 15});
+        let orders = [0, 1, 14, 15, 29, 40].map(|at| (at, Order));
+        let totals = summary(spec, &[(DOGE, &orders)]);
         assert_eq!((totals.free, totals.used, totals.bought), (3, 3, 3.0));
     }
 
     #[test]
     fn a_cancel_uses_quota_only_where_the_venue_counts_it() {
         for (count_cancels, expected) in [(false, 2), (true, 3)] {
-            let mut quotas = quotas(json!({
+            let spec = json!({
                 "earned_per_quote": 1, "price_quote": 1, "count_cancels": count_cancels
-            }));
-            // A submit, a cancel, and a modify, which is one request.
-            for (submits, cancels) in [(1, 0), (0, 1), (1, 1)] {
-                quotas.request(&lighter(), 0, submits, cancels);
-            }
-            assert_eq!(quotas.by_venue()["LIGHTER"].used, expected);
+            });
+            let activity = [(0, Order), (0, Cancel), (0, Order)];
+            assert_eq!(summary(spec, &[(DOGE, &activity)]).used, expected);
         }
     }
 
@@ -252,7 +255,7 @@ mod tests {
     fn bad_specs_are_refused() {
         let error = |venue: &str, spec: serde_json::Value| {
             let specs = serde_json::from_value(json!({ venue: spec })).unwrap();
-            check_order_quota(&specs, &BTreeSet::from([&lighter()]))
+            check_order_quota(&specs, &BTreeSet::from([&DOGE.into()]))
                 .unwrap_err()
                 .to_string()
         };
@@ -268,6 +271,7 @@ mod tests {
             spec[field] = json!(value);
             assert!(error("LIGHTER", spec).contains(&format!("order_quota.LIGHTER.{field}")));
         }
-        assert!(OrderQuotas::new(&BTreeMap::new()).is_none());
+        let none = order_quota_summaries(&BTreeMap::new(), std::iter::empty());
+        assert_eq!(total_quota_cost(&none), None);
     }
 }

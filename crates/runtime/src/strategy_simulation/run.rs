@@ -16,7 +16,7 @@ use super::{
         LookaheadReplayHandler, SimulatorLookaheadCursor, run_replay_with_simulator_lookahead,
         run_streaming_replay_with_venue_time,
     },
-    order_quota::OrderQuotas,
+    order_quota::{order_quota_summaries, total_quota_cost},
     output::SimulationPostTradeSink,
     spec::{SimulationSpec, SimulationStrategyCaseSpec},
     summary::{
@@ -130,7 +130,6 @@ fn run_single_simulation(
         .cloned()
         .collect();
     post_trade_sink.holder_rewards = HolderRewards::new(spec, &case.starting_positions)?;
-    post_trade_sink.order_quotas = OrderQuotas::new(&spec.order_quota);
     let runner = StrategyRunner::new(engine, simulator, post_trade_sink);
     let replay =
         replay_for_instruments(spec, &instruments, init_ns, replay_end_ns(spec, &timelines))?;
@@ -291,6 +290,8 @@ fn run_single_simulation(
         .maker_rewards
         .as_ref()
         .map(|rewards| rewards.quote(&handler.runner.venue));
+    summary.order_quota = order_quota_summaries(&spec.order_quota, handler.runner.venue.activity());
+    summary.order_quota_quote = total_quota_cost(&summary.order_quota);
     let rewards = &handler.runner.post_trade_sink.holder_rewards;
     summary.holder_rewards_quote = rewards.as_ref().map(HolderRewards::total_quote);
     summary.ignore_drawdown_limits = spec.ignore_drawdown_limits;
@@ -442,7 +443,6 @@ fn run_multi_simulation(
         )
         .with_context(|| format!("failed to open post-trade CSV logs for {}", case.name))?;
         post_trade_sink.holder_rewards = HolderRewards::new(spec, &case.starting_positions)?;
-        post_trade_sink.order_quotas = OrderQuotas::new(&spec.order_quota);
         let runner = StrategyRunner::new(engine, simulator, post_trade_sink);
         groups[group].1.push(SimulationStrategyCase::new(
             case.name.clone(),
@@ -640,6 +640,8 @@ fn run_multi_simulation(
                 .maker_rewards
                 .as_ref()
                 .map(|rewards| rewards.quote(&case.runner.venue));
+            summary.order_quota = order_quota_summaries(&spec.order_quota, case.runner.venue.activity());
+            summary.order_quota_quote = total_quota_cost(&summary.order_quota);
             let rewards = &case.runner.post_trade_sink.holder_rewards;
             summary.holder_rewards_quote = rewards.as_ref().map(HolderRewards::total_quote);
             summary.ignore_drawdown_limits = spec.ignore_drawdown_limits;
@@ -922,6 +924,9 @@ fn simulator_from_spec(
     }
     if let Some(rewards) = &spec.maker_rewards {
         simulator = rewards.meter(simulator)?;
+    }
+    if !spec.order_quota.is_empty() {
+        simulator = simulator.with_activity();
     }
     for configured in &case.simulators {
         if let Some(trace) = &configured.latency_trace {
