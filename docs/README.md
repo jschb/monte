@@ -155,6 +155,7 @@ and process layout.
   [Profile](core-workflow/profiling.md)
 - Recipes (end-to-end case studies):
   [Recipes](recipes/README.md),
+  [Avellaneda-Stoikov and GLFT Market Making](recipes/avellaneda-stoikov-glft.md),
   [Developing a New Signal: PassiveOFIImpulse](recipes/developing-a-new-signal.md)
 
 ## Production

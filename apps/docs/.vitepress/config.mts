@@ -421,6 +421,10 @@ const config = withMermaid({
         items: [
           { text: "All Recipes", link: "/recipes/" },
           {
+            text: "Avellaneda-Stoikov and GLFT",
+            link: "/recipes/avellaneda-stoikov-glft",
+          },
+          {
             text: "Developing a New Signal: PassiveOFIImpulse",
             link: "/recipes/developing-a-new-signal",
           },

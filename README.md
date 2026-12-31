@@ -121,6 +121,8 @@ This runs the entire research-to-simulation loop locally on the repository's bun
 3. **Out-of-sample simulation** (`strategy_simulation` Rust binary) over the held-out 15-minute window quoting `KURU2.MONUSDC`, comparing a simple midpoint baseline against the fitted multi-venue valuation.
 4. **Artifact export** of production-compatible `valuation.json` and `strategy.json`.
 
+To see classic market-making models on the same data, run `python3 examples/avellaneda_stoikov.py`. It compares Avellaneda-Stoikov and GLFT with a fixed spread; the [recipe](docs/recipes/avellaneda-stoikov-glft.md) explains the formulas and the [notebook](examples/avellaneda_stoikov.ipynb) shows the charts.
+
 ### 2. Optional: Install Python Notebook Libraries & Run Tests
 
 The core Python package under `src/` uses only the standard library (`PYTHONPATH=src`). For Jupyter notebooks and the full fitting helpers, install the research libraries in a virtualenv:

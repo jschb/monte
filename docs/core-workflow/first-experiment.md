@@ -149,6 +149,9 @@ and see which files answer which debugging questions, see
 
 ## 4. Ideas to try next
 
+- **Try a classic market-making model:**
+  [Avellaneda-Stoikov and GLFT](../recipes/avellaneda-stoikov-glft.md) set the
+  edge and skew from estimated volatility and fill rates.
 - **Remove the basis offset properly:** try `AutoRatioRelativePriceFitSignal`
   from `monte.fit_signals` or fit weights on the first 15 minutes using
   `examples/build_strategy.ipynb` and [Fitting A Model](fitting-a-model.md).
