@@ -103,10 +103,10 @@ the skew grows in proportion to the whole edge, not as the formula says.
 ```text
                       PnL $   spread PnL   inventory PnL   max DD $   PnL vol $   t-stat   volume $   fills   avg inv   max inv   breakeven fee
 -----------------------------------------------------------------------------------------------------------------------------------------------
-fixed_spread           3.46         4.18           -0.72       2.59        3.43      1.0     11,238     711       2.5       6.0             3.1
-avellaneda_stoikov     3.79         3.93           -0.14       0.37        1.19      3.2     11,398     709       0.5       1.8             3.3
-glft                   4.09         4.01            0.07       0.47        1.36      3.0     12,005     742       0.7       2.1             3.4
-glft_live_vol          3.90         3.91           -0.01       0.46        1.29      3.0     11,865     739       0.7       2.2             3.3
+fixed_spread           3.46         4.18           -0.72       2.70        3.55      1.0     11,238     711       2.5       6.0             3.1
+avellaneda_stoikov     3.79         3.93           -0.14       0.37        1.23      3.1     11,398     709       0.5       1.8             3.3
+glft                   4.09         4.01            0.07       0.47        1.41      2.9     12,005     742       0.7       2.1             3.4
+glft_live_vol          3.90         3.91           -0.01       0.46        1.33      2.9     11,865     739       0.7       2.2             3.3
 ```
 
 `fixed_spread` quotes as wide as GLFT does when flat, but has no skew.
@@ -125,7 +125,7 @@ glft_live_vol          3.90         3.91           -0.01       0.46        1.29 
 - **The skew cut the risk, not the PnL.** Maximum drawdown fell by more than 80% for about
   the same PnL and number of fills.
 - **The fixed spread's PnL isn't statistically significant.** Its t-stat is 1.0.
-  GLFT's is 3.0. The t-stat assumes that one minute's PnL says nothing about the
+  GLFT's is 2.9. The t-stat assumes that one minute's PnL says nothing about the
   next, and 15 minutes is a small sample either way.
 - **A negative distance is on the far side of fair value.** With a large inventory,
   the models accept a worse price to get rid of it. The orders stay post-only, so
@@ -136,12 +136,12 @@ glft_live_vol          3.90         3.91           -0.01       0.46        1.29 
 The script then runs GLFT at six values of `gamma`, each against a fixed spread
 of the same width:
 
-![PnL against maximum drawdown for six risk aversions. GLFT's drawdowns are $0.36 to $0.82, and the fixed spread's $1.60 to $2.79. PnL is $3 to $5 for both.](../assets/avellaneda-stoikov-risk.png)
+![PnL against maximum drawdown for six risk aversions. GLFT's drawdowns are $0.37 to $0.82, and the fixed spread's $1.74 to $2.92. PnL is $3 to $5 for both.](../assets/avellaneda-stoikov-risk.png)
 
 - **GLFT's maximum drawdown is smaller at every `gamma`.** Higher values keep less
   inventory.
 - **PnL alone would mislead.** At `gamma = 0.02` the fixed spread makes more,
-  $5.10 against $3.92, with about four times the drawdown. At the next width it
+  $5.10 against $3.92, with almost five times the drawdown. At the next width it
   makes $3.02.
 
 ## What the Models Leave Out

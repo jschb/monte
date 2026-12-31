@@ -32,6 +32,7 @@ import argparse
 from collections.abc import Mapping, Sequence
 import csv
 from dataclasses import dataclass
+import json
 import math
 from pathlib import Path
 import statistics
@@ -157,7 +158,7 @@ def sample_market(
 ) -> tuple[list[float], list[float]]:
     """The midpoint each second, and how far in bps trades then went beyond it on
     each side before the next second."""
-    mid = Midpoint(INSTRUMENT)
+    mid, clock = Midpoint(INSTRUMENT), ClockSampler(1_000)
     signals = [
         mid,
         TradePacketAccumulatorImpulse(INSTRUMENT, "max_price"),
@@ -167,7 +168,7 @@ def sample_market(
         SignalSamplingSpec(
             signals=signals,
             output_signals=signals,
-            samplers=[ClockSampler(1_000), TradeSampler(INSTRUMENT)],
+            samplers=[clock, TradeSampler(INSTRUMENT)],
             start_ts=start_ns,
             end_ts=end_ns,
             output_path=path,
@@ -179,7 +180,7 @@ def sample_market(
     with path.open(newline="") as handle:
         for row in csv.DictReader(handle):
             high, low = row["trade_packet_max_price"], row["trade_packet_min_price"]
-            if (int(row["timestamp"]) - start_ns) % SECOND_NS == 0:
+            if row[clock.id] == "1":
                 mids.append(float(row[mid.id]))
                 reached += [0.0, 0.0]
             elif high and low and mids:
@@ -242,6 +243,7 @@ class Result:
     fills: int
     volume: float  # dollars traded
     spread_pnl: float  # earned against the midpoint at the moment of each fill
+    max_drawdown: float  # dollars, from the simulator, which marks more often than each second
 
     @property
     def total(self) -> float:
@@ -253,20 +255,12 @@ class Result:
         return self.total - self.spread_pnl
 
     @property
-    def max_drawdown(self) -> float:
-        peak, worst = 0.0, 0.0
-        for pnl in self.pnl:
-            peak = max(peak, pnl)
-            worst = max(worst, peak - pnl)
-        return worst
-
-    @property
     def pnl_volatility(self) -> float:
         """The standard deviation of the total PnL: that of one-minute PnL changes,
-        times the square root of their number."""
+        times the square root of the test's length in minutes."""
         minutes = self.pnl[::60]
         changes = [after - before for before, after in zip(minutes, minutes[1:])]
-        return statistics.stdev(changes) * math.sqrt(len(changes))
+        return statistics.stdev(changes) * math.sqrt((len(self.pnl) - 1) / 60)
 
     @property
     def t_stat(self) -> float:
@@ -286,10 +280,11 @@ class Result:
         return 10_000 * self.total / self.volume if self.volume else 0.0
 
 
-def read_result(fills_csv: Path, mids: Sequence[float]) -> Result:
+def read_result(folder: Path, mids: Sequence[float]) -> Result:
     """Follow one strategy's cash and position through its fills. `mids` has the
-    midpoint at each second of the test."""
-    with fills_csv.open(newline="") as handle:
+    midpoint at each second of the test, the end included."""
+    summary = json.loads((folder / "summary.json").read_text(encoding="utf-8"))
+    with (folder / "fills.csv").open(newline="") as handle:
         fills = list(csv.DictReader(handle))
     cash = position = volume = spread_pnl = 0.0
     pnl, inventory = [], []
@@ -306,7 +301,7 @@ def read_result(fills_csv: Path, mids: Sequence[float]) -> Result:
             index += 1
         pnl.append(cash + position * mid)
         inventory.append(position / ORDER_QUANTITY)
-    return Result(pnl, inventory, index, volume, spread_pnl)
+    return Result(pnl, inventory, index, volume, spread_pnl, summary["max_drawdown"])
 
 
 def simulate(strategies: Mapping[str, Strategy], out_dir: Path) -> dict[str, Result]:
@@ -324,8 +319,9 @@ def simulate(strategies: Mapping[str, Strategy], out_dir: Path) -> dict[str, Res
         tick_sizes={INSTRUMENT: TICK_SIZE},
         fees_bps={INSTRUMENT: {"maker": 0, "taker": 0}},
     ).run(REPO_ROOT)
-    mids, _ = sample_market(out_dir / "test_samples.csv", TRAIN_END_NS, TEST_END_NS)
-    return {name: read_result(out_dir / name / "fills.csv", mids) for name in strategies}
+    # Sampling leaves out its end, so go one second further to mark the last fills.
+    mids, _ = sample_market(out_dir / "test_samples.csv", TRAIN_END_NS, TEST_END_NS + SECOND_NS)
+    return {name: read_result(out_dir / name, mids) for name in strategies}
 
 
 def compare_models(
