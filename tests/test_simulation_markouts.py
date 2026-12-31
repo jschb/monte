@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import csv
 import json
 import os
 import shutil
@@ -35,10 +36,15 @@ class SimulationMarkoutsTest(unittest.TestCase):
         return cargo or "cargo"
 
     @staticmethod
-    def _reference_strategy(*, baseline_edge_bps: float = 0.5, quantity: float = 1_000) -> Strategy:
+    def _reference_strategy(
+        *,
+        baseline_edge_bps: float = 0.5,
+        quantity: float = 1_000,
+        quoter_valuation: Midpoint | None = None,
+    ) -> Strategy:
         valuation = Midpoint("KURU2.MONUSDC")
         quoter = Quoter(
-            valuation=valuation,
+            valuation=quoter_valuation or valuation,
             instrument="KURU2.MONUSDC",
             quantity=quantity,
             iterations_widen=1,
@@ -111,6 +117,33 @@ class SimulationMarkoutsTest(unittest.TestCase):
                 include_markouts=True,
             )
             self.assertIs(batch_enabled.to_dict()["include_markouts"], True)
+
+    @staticmethod
+    def _fills_while_canceling(output: SimulationOutput) -> tuple[int, float]:
+        """The number and notional of the fills applied while their order had a
+        cancel sent and not refused, read from a run's CSVs."""
+
+        def rows(path: Path) -> list[dict[str, str]]:
+            with path.open(newline="") as handle:
+                return list(csv.DictReader(handle))
+
+        # At one timestamp, responses apply before the actions they lead to.
+        events = [(int(row["timestamp"]), 1, row) for row in rows(output.actions_csv)]
+        for path in (output.responses_csv, output.fills_csv):
+            events += [(int(row["timestamp"]), 0, row) for row in rows(path)]
+        canceling: set[str] = set()
+        count, notional = 0, 0.0
+        for _, is_action, row in sorted(events, key=lambda event: event[:2]):
+            order_id = row["internal_order_id"]
+            if is_action:
+                if row["action_type"] == "cancel":
+                    canceling.add(order_id)
+            elif row["response_type"] == "cancel_rejected":
+                canceling.discard(order_id)
+            elif row["response_type"] == "fill" and order_id in canceling:
+                count += 1
+                notional += float(row["price"]) * float(row["quantity"])
+        return count, notional
 
     def test_kuru2_reference_markouts_follow_the_pnl_mark_and_keep_csvs(self) -> None:
         """The same 20 fills scored against each PnL mark. The configured
@@ -210,6 +243,41 @@ class SimulationMarkoutsTest(unittest.TestCase):
                         outputs[True].csv_path(name).read_bytes(),
                         f"{name}.csv differed with include_markouts",
                     )
+
+    def test_fills_while_canceling_match_the_order_records(self) -> None:
+        """A Quoter that follows Coinbase cancels often enough on KURU2 to be
+        filled both while resting and while its cancel is on the way."""
+        cargo = self._require_backend()
+        instruments = ["KURU2.MONUSDC", "COINBASE.MONUSD"]
+        strategy = self._reference_strategy(
+            baseline_edge_bps=2,
+            quantity=10_000,
+            quoter_valuation=Midpoint("COINBASE.MONUSD"),
+        )
+        with TemporaryDirectory() as tmp:
+            output = SimulationOutput(Path(tmp), SIMULATION_CSVS)
+            summary = (
+                StrategySimulation(
+                    strategy=replace(strategy, max_short_position=None),
+                    market_data_root=self.MARKET_DATA,
+                    start_ns=1_796_396_400_000_000_000,
+                    end_ns=1_796_397_299_000_000_000,
+                    output=output,
+                    simulator=SimulatorConfig("KURU2.MONUSDC", receive_latency(400)),
+                    instruments=instruments,
+                    tick_sizes={"KURU2.MONUSDC": 0.000001},
+                    include_markouts=True,
+                )
+                .run(self.REPO_ROOT, cargo=cargo)
+                .summary
+            )
+            count, notional = self._fills_while_canceling(output)
+        stats = summary["instr_stats"]["KURU2.MONUSDC"]
+        self.assertGreater(count, 0)
+        self.assertLess(count, stats["num_fills"])
+        at_fill = stats["markouts"][0]["while_canceling"]
+        self.assertEqual(at_fill["num_fills"], count)
+        self.assertAlmostEqual(at_fill["notional_quote"], notional, places=6)
 
     def test_a_mark_on_another_venue_scores_both_legs(self) -> None:
         """Hyperliquid's midpoint is the PnL mark of the Lighter leg too."""

@@ -296,6 +296,8 @@ pub(crate) fn apply_fill(
     order.filled_quantity += quantity;
     order.remaining_quantity = (order.remaining_quantity - quantity).max(0.0);
     order.fee_quote += fee_quote;
+    // `PendingFill` follows a cancel that lost to the fill.
+    order.filled_while_canceling = was_pending_cancel || order.status == OrderStatus::PendingFill;
     order.status = if order.remaining_quantity <= fill_slack(order.quantity) {
         order.remaining_quantity = 0.0;
         OrderStatus::Filled
@@ -366,6 +368,7 @@ fn apply_fill_after_cancel(
     order.fill_ids.insert(fill_id);
     order.filled_quantity += quantity;
     order.fee_quote += fee_quote;
+    order.filled_while_canceling = order.status == OrderStatus::Canceled;
     order.updated_timestamp = timestamp;
     Ok(true)
 }

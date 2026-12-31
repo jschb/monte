@@ -902,6 +902,7 @@ impl OrderManager {
             group_members: None,
             fill_ids: FillIds::default(),
             reversed_fill_ids: FillIds::default(),
+            filled_while_canceling: false,
         };
         self.index_resting_order(&order);
         if order.is_open_ioc() {

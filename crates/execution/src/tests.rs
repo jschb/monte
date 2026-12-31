@@ -1471,6 +1471,94 @@ fn submit_rejection_after_pending_submit_cancel_marks_order_rejected() {
     assert_eq!(order.remaining_quantity, 0.0);
 }
 
+/// A fill that reaches us after we sent a cancel is marked, whether the cancel
+/// is unanswered, accepted, or refused because the order had already filled.
+/// Once the venue refuses it for another reason, the order rests again.
+#[test]
+fn a_fill_records_whether_we_were_canceling_its_order() {
+    enum Cancel {
+        None,
+        Unanswered,
+        Accepted,
+        Refused(RejectReason),
+    }
+    for (cancel, quantity, expected) in [
+        (Cancel::None, 1.0, false),
+        (Cancel::None, 7.0, false),
+        (Cancel::Unanswered, 1.0, true),
+        (Cancel::Unanswered, 7.0, true),
+        (Cancel::Accepted, 1.0, true),
+        (Cancel::Refused(RejectReason::OrderAlreadyFilled), 7.0, true),
+        (
+            Cancel::Refused(RejectReason::RateLimited("busy".to_owned())),
+            7.0,
+            false,
+        ),
+    ] {
+        let mut manager = OrderManager::new("Strategy:test");
+        let actor_id = ActorId::from("Quoter:q1");
+        let instrument = InstrumentId::from("KURU1.MONUSDC");
+        let submit = OrderIntent::SubmitLimit {
+            actor_id: actor_id.clone(),
+            instrument: instrument.clone(),
+            side: Side::Sell,
+            price: 101.0,
+            quantity: 7.0,
+            post_only: true,
+        };
+        let internal_order_id = manager.apply_intents([submit], 100).unwrap()[0]
+            .internal_order_id()
+            .clone();
+        let accepted = OrderEvent::Accepted {
+            timestamp: 101,
+            internal_order_id: internal_order_id.clone(),
+            venue_order_id: VenueOrderId::from("venue-1"),
+            transaction_hash: None,
+        };
+        manager.apply_order_event(accepted).unwrap();
+        if !matches!(cancel, Cancel::None) {
+            let intent = OrderIntent::Cancel {
+                actor_id,
+                instrument,
+                side: Side::Sell,
+            };
+            manager.apply_intents([intent], 102).unwrap();
+        }
+        let answer = match cancel {
+            Cancel::None | Cancel::Unanswered => None,
+            Cancel::Accepted => Some(OrderEvent::CancelAccepted {
+                timestamp: 103,
+                internal_order_id: internal_order_id.clone(),
+                transaction_hash: None,
+            }),
+            Cancel::Refused(reason) => Some(OrderEvent::CancelRejected {
+                timestamp: 103,
+                internal_order_id: internal_order_id.clone(),
+                reason,
+                transaction_hash: None,
+            }),
+        };
+        if let Some(answer) = answer {
+            manager.apply_order_event(answer).unwrap();
+        }
+        let fill = OrderEvent::Filled {
+            timestamp: 104,
+            internal_order_id: internal_order_id.clone(),
+            fill_id: "fill-1".to_owned(),
+            liquidity: FillLiquidity::Passive,
+            side: Side::Sell,
+            price: 101.0,
+            quantity,
+            fee_quote: 0.0,
+            transaction_hash: None,
+            left_book: false,
+        };
+        manager.apply_order_event(fill).unwrap();
+        let order = manager.live_order(&internal_order_id).unwrap();
+        assert_eq!(order.filled_while_canceling, expected);
+    }
+}
+
 #[test]
 fn late_cancel_responses_after_full_fill_are_idempotent() {
     for cancel_response_accepted in [true, false] {

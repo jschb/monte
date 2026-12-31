@@ -54,6 +54,9 @@ pub struct LiveOrder {
     pub filled_quantity: f64,
     pub fee_quote: f64,
     pub status: OrderStatus,
+    /// Whether the latest fill reached us after we sent a cancel, or a modify
+    /// replacing this order.
+    pub filled_while_canceling: bool,
     pub created_timestamp: Timestamp,
     pub updated_timestamp: Timestamp,
     /// The order this one replaces: a modify cancels the parent and submits

@@ -359,6 +359,25 @@ the end is scored through `64` seconds but not at `128` or `256`. Check
 `num_unmarked` before comparing horizons: in a short simulation, the long ones
 can cover far fewer fills than the short ones.
 
+Each entry also has `while_canceling`: the same totals (`num_fills`,
+`notional_quote`, `markout_quote`, `fee_quote` and `net_markout_bps`) for only
+the fills that reached the Strategy after it had sent a cancel, or a modify, for
+their order. The Strategy no longer wanted these fills, but the cancel arrived
+too late.
+
+- **Many of them, with worse markouts than the rest,** means the quotes react
+  too slowly. Lower latency could help, and so could wider quotes.
+- **To see what latency costs,** compare runs that differ only in
+  `latency_model`.
+- **A partial fill does not stop a cancel,** so one order can count here more
+  than once.
+
+```python
+row = stats["markouts"][3]  # 4 seconds
+canceling = row["while_canceling"]
+print(canceling["num_fills"] / row["num_fills"], canceling.get("net_markout_bps"))
+```
+
 `instr_stats.<instrument>.pnl_mark_signal` names the Signal the fills were
 marked to. When comparing Strategies by markout, check that it matches: a
 different mark changes the numbers even for identical fills. See

@@ -83,6 +83,26 @@ struct InstrumentMarkouts {
 struct MarkoutHorizon {
     /// Fills too recent to mark at this horizon, oldest first.
     pending: VecDeque<MarkoutFill>,
+    fills: MarkoutTotals,
+    /// The part of `fills` that reached us after we sent a cancel.
+    while_canceling: MarkoutTotals,
+    /// Fills this horizon gave up on, so the total is known to be short of
+    /// the fills rather than wrong about them.
+    unmarked_fills: u64,
+}
+
+impl MarkoutHorizon {
+    fn count(&mut self, fill: &MarkoutFill, mark: f64) {
+        self.fills.add(fill, mark);
+        if fill.while_canceling {
+            self.while_canceling.add(fill, mark);
+        }
+    }
+}
+
+/// The fills a horizon marked, summed in the quote currency.
+#[derive(Clone, Copy, Debug, Default)]
+struct MarkoutTotals {
     num_fills: u64,
     notional_quote: f64,
     markout_quote: f64,
@@ -90,9 +110,20 @@ struct MarkoutHorizon {
     /// is counted when this horizon marks it, so a horizon that has not
     /// reached a fill yet, or gave up on it, does not carry its fee either.
     fee_quote: f64,
-    /// Fills this horizon gave up on, so the total is known to be short of
-    /// the fills rather than wrong about them.
-    unmarked_fills: u64,
+}
+
+impl MarkoutTotals {
+    fn add(&mut self, fill: &MarkoutFill, mark: f64) {
+        self.num_fills += 1;
+        self.notional_quote += fill.signed_quantity.abs() * fill.price;
+        self.markout_quote += fill.signed_quantity * (mark - fill.price);
+        self.fee_quote += fill.fee_quote;
+    }
+
+    fn net_bps(&self) -> Option<f64> {
+        (self.num_fills > 0 && self.notional_quote > 0.0)
+            .then(|| (self.markout_quote - self.fee_quote) / self.notional_quote * 10_000.0)
+    }
 }
 
 /// The instrument is the key its queue hangs off, so it is not repeated here.
@@ -104,6 +135,8 @@ struct MarkoutFill {
     price: f64,
     /// As the venue reported it; negative for a rebate.
     fee_quote: f64,
+    /// Whether it reached us after we sent a cancel for its order.
+    while_canceling: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -123,6 +156,19 @@ pub(crate) struct MarkoutHorizonSummary {
     pub(crate) horizon_seconds: u64,
     pub(crate) num_fills: u64,
     pub(crate) num_unmarked: u64,
+    pub(crate) notional_quote: f64,
+    pub(crate) markout_quote: f64,
+    pub(crate) fee_quote: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) net_markout_bps: Option<f64>,
+    pub(crate) while_canceling: CancelingMarkoutSummary,
+}
+
+/// The fills of a [`MarkoutHorizonSummary`] that reached us after we sent a
+/// cancel for their order.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub(crate) struct CancelingMarkoutSummary {
+    pub(crate) num_fills: u64,
     pub(crate) notional_quote: f64,
     pub(crate) markout_quote: f64,
     pub(crate) fee_quote: f64,
@@ -183,21 +229,19 @@ impl FillMarkouts {
             // One mark lookup per fill, so the 0s horizon is the mark the fill
             // was applied against rather than one up to a timer tick later.
             let mark = marks.pnl_mark(self.mark_signals.get(&order.instrument));
-            self.record_fill(
-                now_ns,
-                order.instrument.clone(),
-                *side,
-                *price,
-                *quantity,
-                *fee_quote,
-                mark,
-            );
+            let fill = MarkoutFill {
+                timestamp_ns: now_ns,
+                signed_quantity: signed_quantity(*side, *quantity),
+                price: *price,
+                fee_quote: *fee_quote,
+                while_canceling: order.filled_while_canceling,
+            };
+            self.record(order.instrument.clone(), fill, mark);
         }
     }
 
-    /// `mark_at_fill` scores the 0s horizon now. Without one, because the
-    /// PnL mark is invalid, the fill waits for the timer like the others.
-    pub(crate) fn record_fill(
+    #[cfg(test)]
+    fn record_fill(
         &mut self,
         timestamp_ns: Timestamp,
         instrument: InstrumentId,
@@ -207,24 +251,25 @@ impl FillMarkouts {
         fee_quote: f64,
         mark_at_fill: Option<f64>,
     ) {
-        let signed_quantity = match side {
-            Side::Buy => quantity,
-            Side::Sell => -quantity,
-        };
         let fill = MarkoutFill {
             timestamp_ns,
-            signed_quantity,
+            signed_quantity: signed_quantity(side, quantity),
             price,
             fee_quote,
+            while_canceling: false,
         };
+        self.record(instrument, fill, mark_at_fill);
+    }
+
+    /// `mark_at_fill` scores the 0s horizon now. Without one, because the
+    /// PnL mark is invalid, the fill waits for the timer like the others.
+    fn record(&mut self, instrument: InstrumentId, fill: MarkoutFill, mark_at_fill: Option<f64>) {
+        let timestamp_ns = fill.timestamp_ns;
         let instrument = self.instruments.entry(instrument).or_default();
         let (at_fill, later) = instrument.horizons.split_at_mut(1);
         let first_pending = match mark_at_fill {
             Some(mark) => {
-                at_fill[0].num_fills += 1;
-                at_fill[0].notional_quote += quantity * price;
-                at_fill[0].markout_quote += signed_quantity * (mark - price);
-                at_fill[0].fee_quote += fee_quote;
+                at_fill[0].count(&fill, mark);
                 1
             }
             None => {
@@ -291,11 +336,8 @@ impl FillMarkouts {
                     }
                     let current = *mark.get_or_insert_with(|| markout_mark(instrument));
                     if let Some(mark) = current {
-                        horizon.num_fills += 1;
-                        horizon.notional_quote += fill.signed_quantity.abs() * fill.price;
-                        horizon.markout_quote += fill.signed_quantity * (mark - fill.price);
-                        horizon.fee_quote += fill.fee_quote;
-                        horizon.pending.pop_front();
+                        let fill = horizon.pending.pop_front().unwrap();
+                        horizon.count(&fill, mark);
                     } else if event_ns > due_ns.saturating_add(tolerance_ns) {
                         horizon.unmarked_fills += 1;
                         horizon.pending.pop_front();
@@ -353,11 +395,8 @@ impl FillMarkouts {
                     let Some(mark) = *mark.get_or_insert_with(|| markout_mark(instrument)) else {
                         break;
                     };
-                    horizon.num_fills += 1;
-                    horizon.notional_quote += fill.signed_quantity.abs() * fill.price;
-                    horizon.markout_quote += fill.signed_quantity * (mark - fill.price);
-                    horizon.fee_quote += fill.fee_quote;
-                    horizon.pending.pop_front();
+                    let fill = horizon.pending.pop_front().unwrap();
+                    horizon.count(&fill, mark);
                 }
                 if let Some(fill) = horizon.pending.front() {
                     next_due_ns = next_due_ns.min(fill.timestamp_ns.saturating_add(horizon_ns));
@@ -395,10 +434,7 @@ impl FillMarkouts {
                         && end_ns <= due_ns.saturating_add(tolerance_ns)
                         && let Some(mark) = *mark.get_or_insert_with(|| markout_mark(instrument))
                     {
-                        horizon.num_fills += 1;
-                        horizon.notional_quote += fill.signed_quantity.abs() * fill.price;
-                        horizon.markout_quote += fill.signed_quantity * (mark - fill.price);
-                        horizon.fee_quote += fill.fee_quote;
+                        horizon.count(&fill, mark);
                     } else {
                         horizon.unmarked_fills += 1;
                     }
@@ -424,19 +460,23 @@ impl FillMarkouts {
                 .iter()
                 .zip(&markouts.horizons)
                 .map(|(&horizon_seconds, horizon)| {
-                    let net_markout_bps = (horizon.num_fills > 0 && horizon.notional_quote > 0.0)
-                        .then(|| {
-                            (horizon.markout_quote - horizon.fee_quote) / horizon.notional_quote
-                                * 10_000.0
-                        });
+                    let fills = &horizon.fills;
+                    let canceling = &horizon.while_canceling;
                     MarkoutHorizonSummary {
                         horizon_seconds,
-                        num_fills: horizon.num_fills,
+                        num_fills: fills.num_fills,
                         num_unmarked: horizon.unmarked_fills,
-                        notional_quote: horizon.notional_quote,
-                        markout_quote: horizon.markout_quote,
-                        fee_quote: horizon.fee_quote,
-                        net_markout_bps,
+                        notional_quote: fills.notional_quote,
+                        markout_quote: fills.markout_quote,
+                        fee_quote: fills.fee_quote,
+                        net_markout_bps: fills.net_bps(),
+                        while_canceling: CancelingMarkoutSummary {
+                            num_fills: canceling.num_fills,
+                            notional_quote: canceling.notional_quote,
+                            markout_quote: canceling.markout_quote,
+                            fee_quote: canceling.fee_quote,
+                            net_markout_bps: canceling.net_bps(),
+                        },
                     }
                 })
                 .collect();
@@ -476,11 +516,8 @@ impl FillMarkouts {
                     let Some(mark) = *mark.get_or_insert_with(|| markout_mark(instrument)) else {
                         break;
                     };
-                    horizon.num_fills += 1;
-                    horizon.notional_quote += fill.signed_quantity.abs() * fill.price;
-                    horizon.markout_quote += fill.signed_quantity * (mark - fill.price);
-                    horizon.fee_quote += fill.fee_quote;
-                    horizon.pending.pop_front();
+                    let fill = horizon.pending.pop_front().unwrap();
+                    horizon.count(&fill, mark);
                 }
                 // Whatever the loop stopped on is when this horizon next has
                 // work: a fill not due yet, or one due whose mark was
@@ -513,8 +550,8 @@ impl FillMarkouts {
     }
 
     pub(crate) fn snapshots(&self) -> Vec<StrategyMarkoutSnapshot> {
-        let quotes = self.fold_horizons(0.0, |total, horizon| total + horizon.markout_quote);
-        let fees = self.fold_horizons(0.0, |total, horizon| total + horizon.fee_quote);
+        let quotes = self.fold_horizons(0.0, |total, horizon| total + horizon.fills.markout_quote);
+        let fees = self.fold_horizons(0.0, |total, horizon| total + horizon.fills.fee_quote);
         MARKOUT_HORIZONS_SECONDS
             .iter()
             .zip(quotes)
@@ -551,6 +588,14 @@ impl PnlMarks for MarketDataEngine {
 impl PnlMarks for BTreeMap<SignalId, SignalSnapshot> {
     fn snapshot(&self, signal: &SignalId) -> Option<SignalSnapshot> {
         self.get(signal).cloned()
+    }
+}
+
+/// Positive for a buy.
+fn signed_quantity(side: Side, quantity: f64) -> f64 {
+    match side {
+        Side::Buy => quantity,
+        Side::Sell => -quantity,
     }
 }
 
@@ -714,6 +759,38 @@ mod tests {
         tick_through(&mut markouts, 5 * SECOND, 261 * SECOND, |_| Some(1.9));
         assert_eq!(quotes(&markouts), [-1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0]);
         assert_eq!(markouts.unmarked_fills(), [0; 10]);
+    }
+
+    /// At every horizon, `while_canceling` is the part of the totals from
+    /// fills that reached us after a cancel, scored at the same marks.
+    #[test]
+    fn fills_received_while_canceling_are_also_totaled_apart() {
+        let mut markouts = FillMarkouts::default();
+        for (while_canceling, price, fee_quote) in [(false, 2.0, 0.1), (true, 2.5, 0.2)] {
+            let fill = MarkoutFill {
+                timestamp_ns: 0,
+                signed_quantity: 10.0,
+                price,
+                fee_quote,
+                while_canceling,
+            };
+            markouts.record("A".into(), fill, Some(2.0));
+        }
+        tick_through(&mut markouts, 0, 256 * SECOND, |_| Some(2.0));
+
+        let summaries = markouts.per_instrument_summaries();
+        for row in &summaries[&InstrumentId::from("A")] {
+            assert_eq!((row.num_fills, row.num_unmarked), (2, 0));
+            assert_eq!((row.notional_quote, row.markout_quote), (45.0, -5.0));
+            let canceling = &row.while_canceling;
+            assert_eq!(canceling.num_fills, 1);
+            assert_eq!(
+                (canceling.notional_quote, canceling.markout_quote),
+                (25.0, -5.0)
+            );
+            assert_eq!(canceling.fee_quote, 0.2);
+            assert!((canceling.net_markout_bps.unwrap() + 2_080.0).abs() < 1e-9);
+        }
     }
 
     #[test]
