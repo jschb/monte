@@ -313,9 +313,11 @@ account balances on each venue (with a block explorer link for on-chain wallets)
   because the order had already filled (`cancel_reject` or `modify_reject` with
   `reject_reason` of `order_already_filled` or `replaced_order_gone`). In a
   quoting strategy, sending a cancel at the same moment the venue matches the
-  order is a routine race condition ("racing its own fills"), not a fault. Every
-  other reject counts, and these benign rejects still appear at error level in
-  the log and under **Errors only**.
+  order is a routine race condition ("racing its own fills"), not a fault. It
+  also excludes a post-only submit or modify refused because it would have
+  traded at once (`reject` or `modify_reject` with `reject_reason` of
+  `post_only_would_cross`). Every other reject counts, and these benign rejects
+  still appear at error level in the log and under **Errors only**.
 - Kuru rejects carry the decoded revert: the venue traces reverted
   transactions with `debug_traceTransaction` and names the
   OrderBook/MarginAccount custom error, `Error(string)` message, panic code,

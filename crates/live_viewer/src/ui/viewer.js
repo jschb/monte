@@ -66,10 +66,14 @@ const strategyErrorCounts = new Map();
 // parent had already left the book is one where the fill won.
 const FILL_RACE_KINDS = new Set(["cancel_reject", "modify_reject"]);
 const FILL_RACE_REASONS = new Set(["order_already_filled", "replaced_order_gone"]);
+// Nor is a post-only submit or modify refused because the market moved to its
+// price first: the venue did what post-only asks.
+const POST_ONLY_KINDS = new Set(["reject", "modify_reject"]);
 
 function countsAsError(line) {
   if (line.level !== "error") return false;
-  return !(FILL_RACE_KINDS.has(line.kind) && FILL_RACE_REASONS.has(line.reject_reason));
+  if (FILL_RACE_KINDS.has(line.kind) && FILL_RACE_REASONS.has(line.reject_reason)) return false;
+  return !(POST_ONLY_KINDS.has(line.kind) && line.reject_reason === "post_only_would_cross");
 }
 const strategyControlDrafts = new Map();
 const strategyControlBusy = new Set();

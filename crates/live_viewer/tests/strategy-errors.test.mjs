@@ -62,3 +62,25 @@ test("collapsed strategy panel still counts errors", () => {
   send(context, "a", ["error"]);
   assert.equal(count(context, "a"), 1);
 });
+
+test("fill races and post-only crosses are not counted, other rejects are", () => {
+  const counted = (kind, reject_reason) => {
+    const context = page();
+    context.applyStrategyLog({
+      strategy_id: "a", lines: [{ level: "error", kind, reject_reason }],
+    });
+    return count(context, "a");
+  };
+  for (const [kind, reason] of [
+    ["cancel_reject", "order_already_filled"],
+    ["modify_reject", "replaced_order_gone"],
+    ["reject", "post_only_would_cross"],
+    ["modify_reject", "post_only_would_cross"],
+  ]) assert.equal(counted(kind, reason), 0, `${kind} ${reason}`);
+  for (const [kind, reason] of [
+    ["reject", "rate_limited"],
+    ["reject", "order_already_filled"],
+    ["cancel_reject", "venue_error"],
+    ["error", undefined],
+  ]) assert.equal(counted(kind, reason), 1, `${kind} ${reason}`);
+});
