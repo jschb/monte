@@ -114,15 +114,24 @@ pub(crate) enum FillCategory {
     /// priced through the book.
     AggressiveGtc,
     AggressiveIoc,
+    /// A GTC fill whose venue did not say whether it was passive.
+    Unknown,
 }
 
 impl FillCategory {
-    pub(crate) const ALL: [Self; 4] = [
+    pub(crate) const ALL: [Self; 5] = [
         Self::PassiveNotCanceling,
         Self::PassiveCanceling,
         Self::AggressiveGtc,
         Self::AggressiveIoc,
+        Self::Unknown,
     ];
+
+    /// Whether summaries list the category even when it has no fills. Only a
+    /// live venue reports unknown liquidity, so simulations never list it.
+    pub(crate) fn always_listed(self) -> bool {
+        self != Self::Unknown
+    }
 
     /// The category of the fill an order event cycle applied, if any.
     pub(crate) fn of_cycle(
@@ -141,13 +150,14 @@ impl FillCategory {
         Some(Self::new(*liquidity, order.time_in_force, cycle.filled_while_canceling))
     }
 
-    /// A GTC fill of unknown liquidity, which only a live venue reports,
-    /// counts as passive.
+    /// A GTC fill of unknown liquidity is not guessed to be passive: it may be
+    /// a late order that took. An IOC can only take, whatever the venue says.
     fn new(liquidity: FillLiquidity, time_in_force: TimeInForce, while_canceling: bool) -> Self {
         match (time_in_force, liquidity) {
             (TimeInForce::Ioc, _) => Self::AggressiveIoc,
             (TimeInForce::Gtc, FillLiquidity::Aggressive) => Self::AggressiveGtc,
-            (TimeInForce::Gtc, FillLiquidity::Passive | FillLiquidity::Unknown) => {
+            (TimeInForce::Gtc, FillLiquidity::Unknown) => Self::Unknown,
+            (TimeInForce::Gtc, FillLiquidity::Passive) => {
                 if while_canceling {
                     Self::PassiveCanceling
                 } else {
@@ -232,7 +242,8 @@ pub(crate) struct MarkoutHorizonSummary {
     pub(crate) fee_quote: f64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) net_markout_bps: Option<f64>,
-    /// Always every category. Their counts and sums add up to the fields above.
+    /// Every category, except `Unknown` when it has no fills. Their counts and
+    /// sums add up to the fields above.
     pub(crate) by_category: BTreeMap<FillCategory, MarkoutCategorySummary>,
 }
 
@@ -546,6 +557,9 @@ impl FillMarkouts {
                         by_category: FillCategory::ALL
                             .into_iter()
                             .zip(&horizon.by_category)
+                            .filter(|(category, fills)| {
+                                category.always_listed() || fills.num_fills + fills.num_unmarked > 0
+                            })
                             .map(|(category, fills)| (category, fills.category_summary()))
                             .collect(),
                     }
@@ -834,12 +848,12 @@ mod tests {
 
     #[test]
     fn each_fill_has_one_category() {
-        use FillCategory::*;
+        use FillCategory::{AggressiveGtc, AggressiveIoc, PassiveCanceling, PassiveNotCanceling};
         use FillLiquidity::{Aggressive, Passive, Unknown};
         use TimeInForce::{Gtc, Ioc};
         for (liquidity, time_in_force, not_canceling, canceling) in [
             (Passive, Gtc, PassiveNotCanceling, PassiveCanceling),
-            (Unknown, Gtc, PassiveNotCanceling, PassiveCanceling),
+            (Unknown, Gtc, FillCategory::Unknown, FillCategory::Unknown),
             // A cancel sent before the order arrived does not change why it took.
             (Aggressive, Gtc, AggressiveGtc, AggressiveGtc),
             (Aggressive, Ioc, AggressiveIoc, AggressiveIoc),
@@ -896,6 +910,38 @@ mod tests {
                     bps.filter(|_| marked)
                 );
             }
+            assert!(!row.by_category.contains_key(&FillCategory::Unknown));
+        }
+    }
+
+    /// `unknown` is listed once it has a fill, even at a horizon that never
+    /// marked it, and still adds up to the totals.
+    #[test]
+    fn fills_of_unknown_liquidity_are_listed_only_when_there_are_some() {
+        let mut markouts = FillMarkouts::default();
+        for category in [FillCategory::PassiveNotCanceling, FillCategory::Unknown] {
+            let fill = MarkoutFill {
+                timestamp_ns: 0,
+                signed_quantity: 10.0,
+                price: 2.5,
+                fee_quote: 0.2,
+                category,
+            };
+            markouts.record("A".into(), fill, Some(2.0));
+        }
+        markouts.finish_at_with(0, |_| Some(2.0));
+
+        let summaries = markouts.per_instrument_summaries();
+        for row in &summaries[&InstrumentId::from("A")] {
+            let marked = row.horizon_seconds == 0;
+            let unknown = &row.by_category[&FillCategory::Unknown];
+            let expected = if marked { (1, 0) } else { (0, 1) };
+            assert_eq!((unknown.num_fills, unknown.num_unmarked), expected);
+            let parts = || row.by_category.values();
+            assert_eq!(parts().count(), FillCategory::ALL.len());
+            assert_eq!(parts().map(|part| part.num_fills).sum::<u64>(), row.num_fills);
+            assert_eq!(parts().map(|part| part.num_unmarked).sum::<u64>(), row.num_unmarked);
+            assert_eq!(parts().map(|part| part.markout_quote).sum::<f64>(), row.markout_quote);
         }
     }
 

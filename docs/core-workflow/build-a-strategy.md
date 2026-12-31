@@ -335,8 +335,14 @@ always there. Every fill is in exactly one category:
 | `passive_canceling` | Our order was resting, but the Strategy had already sent a cancel or modify for it | What does canceling too slowly cost? |
 | `aggressive_gtc` | A GTC (Good-Til-Canceled) order crossed the book on arrival, because it was late or priced through the book | What do quotes that take instead of resting cost? |
 | `aggressive_ioc` | An IOC (Immediate-or-Cancel) order, which only ever takes | Is an Aggressor's edge real? |
+| `unknown` | A GTC order's fill, where the venue did not say whether it was passive or aggressive | How much of the split is missing? |
 
-Order type and liquidity decide the category:
+The first four are always listed. `unknown` is listed only when it has fills,
+which never happens in a simulation: only some live venues do not say which side
+a fill was on. Such a fill may be a late order that took, so it is not counted as
+passive.
+
+When the liquidity is known, it and the order type decide the category:
 
 | | Passive, not canceling | Passive, canceling | Aggressive |
 | --- | --- | --- | --- |
@@ -388,11 +394,11 @@ the end is scored through `64` seconds but not at `128` or `256`. Check
 `num_unmarked` before comparing horizons: in a short simulation, the long ones
 can cover far fewer fills than the short ones.
 
-Each entry also has `by_category`, which splits its fills into the four
+Each entry also has `by_category`, which splits its fills into the same
 [fill categories](#fill-categories). The counts and sums add up to the entry's
-own. All four are always there, each with `num_fills`, `num_unmarked`,
-`notional_quote`, `markout_quote`, `fee_quote` and `net_markout_bps` (omitted
-when its `num_fills` is `0`):
+own. The first four are always there, and `unknown` only when it has fills, marked
+or not. Each has `num_fills`, `num_unmarked`, `notional_quote`, `markout_quote`,
+`fee_quote` and `net_markout_bps` (omitted when its `num_fills` is `0`):
 
 ```python
 row = stats["markouts"][3]  # 4 seconds

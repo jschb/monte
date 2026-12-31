@@ -85,7 +85,8 @@ pub(crate) struct InstrumentStats {
     pub(crate) volume: f64,
     pub(crate) pass_volume: f64,
     pub(crate) aggr_volume: f64,
-    /// `num_fills` and `volume` split by category. Always every category.
+    /// `num_fills` and `volume` split by category: every category, except
+    /// `Unknown` when it has no fills.
     pub(crate) fills_by_category: BTreeMap<FillCategory, CategoryFills>,
     pub(crate) num_submit_attempts: usize,
     pub(crate) num_submit_rejects: usize,
@@ -118,7 +119,6 @@ pub(crate) struct InstrumentStatsBuilder {
     volume: f64,
     pass_volume: f64,
     aggr_volume: f64,
-    /// Always every category.
     fills_by_category: BTreeMap<FillCategory, CategoryFills>,
     num_submit_attempts: usize,
     num_submit_rejects: usize,
@@ -138,8 +138,10 @@ impl InstrumentStatsBuilder {
             pass_volume: 0.0,
             aggr_volume: 0.0,
             fills_by_category: FillCategory::ALL
+                .into_iter()
+                .filter(|category| category.always_listed())
                 .map(|category| (category, CategoryFills::default()))
-                .into(),
+                .collect(),
             num_submit_attempts: 0,
             num_submit_rejects: 0,
             num_submit_successes: 0,
