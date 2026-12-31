@@ -9,7 +9,7 @@ from dataclasses import replace
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from monte.signals import Midpoint
+from monte.signals import Aggregate, Midpoint
 from monte.strategy import (
     Quoter,
     SimulationCase,
@@ -68,11 +68,14 @@ class SimulationPnlPeriodsTest(unittest.TestCase):
         self.addCleanup(folder.cleanup)
         self.folder = Path(folder.name)
 
-    def _run(self, name: str, minutes: int, pnl_period_s: int | None) -> dict:
+    def _require_backend(self) -> None:
         if shutil.which("cargo") is None and not os.environ.get(
             "MONTE_STRATEGY_SIMULATION_BINARY"
         ):
             self.skipTest("cargo is required to run the Rust simulation backend")
+
+    def _run(self, name: str, minutes: int, pnl_period_s: int | None) -> dict:
+        self._require_backend()
         return _simulation(self.folder / name, minutes, pnl_period_s).run(REPO_ROOT).summary
 
     def test_a_simulation_asks_for_periods_only_when_set(self) -> None:
@@ -96,6 +99,43 @@ class SimulationPnlPeriodsTest(unittest.TestCase):
         self.assertAlmostEqual(periods["std"], statistics.stdev(changes))
         self.assertAlmostEqual(periods["total_std"], periods["std"] * math.sqrt(10))
         self.assertAlmostEqual(periods["t_stat"], sum(changes) / periods["total_std"])
+
+    def test_periods_use_the_mark_after_the_last_packet_of_each_period(self) -> None:
+        self._require_backend()
+        # Aggregate samples at the end of each packet, after cycle metrics.
+        # Starting inventory makes the change visible even without fills.
+        mark = Aggregate(Midpoint(INSTRUMENT), mode="mean")
+        strategy = replace(_strategy(500), pnl_mark_signal=mark)
+        single = replace(
+            _simulation(self.folder / "single", 1, 20),
+            strategy=strategy,
+            starting_positions={INSTRUMENT: 5_000},
+        )
+        first = (
+            replace(
+                single,
+                end_ns=START_NS + 20_000_000_000,
+                output=SimulationOutput(self.folder / "first"),
+                pnl_period_s=None,
+            )
+            .run(REPO_ROOT)
+            .summary
+        )
+        alone = single.run(REPO_ROOT).summary
+        batch = StrategySimulationBatch(
+            cases=[SimulationCase(name, strategy, SimulationOutput(self.folder / name)) for name in ("a", "b")],
+            market_data_root=single.market_data_root,
+            start_ns=single.start_ns,
+            end_ns=single.end_ns,
+            simulator=single.simulator,
+            tick_sizes=single.tick_sizes,
+            starting_positions=single.starting_positions,
+            pnl_period_s=single.pnl_period_s,
+        ).run(REPO_ROOT)
+        for name, summary in {"alone": alone, **batch.summary["strategies"]}.items():
+            with self.subTest(case=name):
+                self.assertAlmostEqual(summary["pnl_periods"]["changes"][0], first["pnl"])
+                self.assertEqual(summary["pnl_periods"], alone["pnl_periods"])
 
     def test_a_batch_gives_each_case_what_it_gives_alone(self) -> None:
         alone = self._run("alone", 10, 60)

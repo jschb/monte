@@ -46,18 +46,18 @@ impl PnlPeriods {
         })
     }
 
-    /// Records a strategy cycle. It has no `metrics` while an instrument has no
-    /// valid mark, but a fill or a settlement can still change the PnL then, so
-    /// it is taken at the last marks.
+    /// Order events carry their own metrics because a poll can apply several
+    /// fills before recording them. For strategy cycles and events without
+    /// metrics, value the current position at the latest valid marks.
     pub(crate) fn record_cycle(
         &mut self,
         at: Timestamp,
-        metrics: Option<StrategyMetrics>,
+        event_metrics: Option<StrategyMetrics>,
         engine: &StrategyEngine,
         last_marks: Option<&BTreeMap<InstrumentId, f64>>,
         last_metrics: Option<StrategyMetrics>,
     ) {
-        let pnl = metrics
+        let pnl = event_metrics
             .map(|metrics| metrics.pnl)
             .or_else(|| pnl_at_last_marks(engine, last_marks, last_metrics));
         if let Some(pnl) = pnl {

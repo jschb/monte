@@ -379,10 +379,12 @@ print(sum(periods["changes"]), periods["total_std"], periods.get("t_stat"))
 - **`total_std`** is the PnL volatility over the whole run: the standard deviation
   of the total PnL. A PnL of $119 with a volatility of $171 says little. $60 with
   $39 says more.
-- **`t_stat`** is the total divided by `total_std`. Below about 2, the PnL isn't
-  statistically distinguishable from zero. If you tried many settings, the best
-  one needs a higher `t_stat`, because of selection bias. It's left out when every
-  period changed by the same amount, as in a run without fills.
+- **`t_stat`** is the total divided by `total_std`. As a rule of thumb, if
+  `abs(t_stat)` is below about 2, the PnL is hard to distinguish from zero.
+  A large negative value is evidence of a loss. If you tried many settings, the
+  best one needs a higher `t_stat` because of selection bias. The summary omits
+  `t_stat` when every period changed by the same amount, as in a run with no
+  starting inventory and no fills.
 - **Choose a period longer than most positions last,** and a run with at least 20
   to 30 of them. The formula assumes that one period says nothing about the next.
 - **To compare two strategies,** run them in one batch and look at the difference

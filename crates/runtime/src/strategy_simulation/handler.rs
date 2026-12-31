@@ -142,8 +142,9 @@ impl SimulationReplayHandler {
             &mut self.max_drawdown,
             &mut self.state_records,
         );
-        self.record_pnl_period(timestamp, cycle.metrics);
         self.record_latest_pnl_mark_signals(cycle.pnl_mark_values.as_ref());
+        // Cycle metrics precede end-of-packet mark updates.
+        self.record_pnl_period(timestamp, None);
         count_order_requests(
             &cycle.order_requests,
             &mut self.submitted_orders,
@@ -628,7 +629,6 @@ impl SimulationStrategyCase {
             &mut self.max_drawdown,
             &mut self.state_records,
         );
-        self.record_pnl_period(timestamp, cycle.metrics);
         // The engine has already resolved the marks, including any signal tail.
         // Warmup cycles can be empty even with valid snapshots.
         if let Some(marks) = cycle.pnl_mark_values.take() {
@@ -638,6 +638,8 @@ impl SimulationStrategyCase {
         } else {
             self.record_latest_pnl_marks_from(fair_values);
         }
+        // Cycle metrics precede end-of-packet mark updates.
+        self.record_pnl_period(timestamp, None);
         count_order_requests(
             &cycle.order_requests,
             &mut self.submitted_orders,

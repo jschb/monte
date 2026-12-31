@@ -366,14 +366,19 @@ fn or_last_marks(
     Ok(marks)
 }
 
-/// The PnL at the last marks the run had, for when an instrument's is invalid now:
-/// what the summary would report if the run ended here. `None` before the
-/// first marks.
+/// What the summary would report at the latest valid marks. `None` before
+/// the first marks.
 pub(super) fn pnl_at_last_marks(
     engine: &StrategyEngine,
     last_pnl_marks: Option<&BTreeMap<InstrumentId, f64>>,
     last_metrics: Option<StrategyMetrics>,
 ) -> Option<f64> {
+    // Borrow the marks on each cycle unless a redemption needs to override them.
+    if engine.redemption_prices.is_empty()
+        && let Some(marks) = last_pnl_marks
+    {
+        return pnl_from_valuations(&engine.strategy, marks).ok();
+    }
     let marks = or_last_marks(None, engine, last_pnl_marks, last_metrics).ok()?;
     pnl_from_valuations(&engine.strategy, &marks).ok()
 }
