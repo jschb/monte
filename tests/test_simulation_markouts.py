@@ -120,8 +120,8 @@ class SimulationMarkoutsTest(unittest.TestCase):
             self.assertIs(batch_enabled.to_dict()["include_markouts"], True)
 
     @staticmethod
-    def _fills_by_category(output: SimulationOutput) -> dict[str, tuple[int, float]]:
-        """The number and notional of the fills in each category, read from a
+    def _fills_by_category(output: SimulationOutput) -> dict[str, tuple[int, float, float]]:
+        """The number, volume and notional of the fills in each category, read from a
         run's CSVs. KURU2 charges makers 1 bp and takers 2, so the fee tells
         whether a fill was aggressive."""
 
@@ -135,7 +135,7 @@ class SimulationMarkoutsTest(unittest.TestCase):
             events += [(int(row["timestamp"]), 0, row) for row in rows(path)]
         canceling: set[str] = set()
         ioc: set[str] = set()
-        totals: dict[str, tuple[int, float]] = {}
+        totals: dict[str, tuple[int, float, float]] = {}
         for _, is_action, row in sorted(events, key=lambda event: event[:2]):
             order_id = row["internal_order_id"]
             if is_action:
@@ -153,8 +153,9 @@ class SimulationMarkoutsTest(unittest.TestCase):
                     category = "passive_canceling"
                 else:
                     category = "passive_not_canceling"
-                count, total = totals.get(category, (0, 0.0))
-                totals[category] = (count + 1, total + notional)
+                count, volume, total = totals.get(category, (0, 0.0, 0.0))
+                volume += float(row["quantity"])
+                totals[category] = (count + 1, volume, total + notional)
         return totals
 
     def test_kuru2_reference_markouts_follow_the_pnl_mark_and_keep_csvs(self) -> None:
@@ -295,13 +296,18 @@ class SimulationMarkoutsTest(unittest.TestCase):
                 .summary
             )
             expected = self._fills_by_category(output)
-        markouts = summary["instr_stats"]["KURU2.MONUSDC"]["markouts"]
+        stats = summary["instr_stats"]["KURU2.MONUSDC"]
+        markouts = stats["markouts"]
         self.assertEqual(
             set(expected),
             {"passive_not_canceling", "passive_canceling", "aggressive_gtc", "aggressive_ioc"},
         )
         self.assertEqual(set(markouts[0]["by_category"]), set(expected))
-        for category, (count, notional) in expected.items():
+        self.assertEqual(set(stats["fills_by_category"]), set(expected))
+        for category, (count, volume, notional) in expected.items():
+            fills = stats["fills_by_category"][category]
+            self.assertEqual(fills["num_fills"], count, category)
+            self.assertAlmostEqual(fills["volume"], volume, places=6)
             at_fill = markouts[0]["by_category"][category]
             self.assertEqual((at_fill["num_fills"], at_fill["num_unmarked"]), (count, 0), category)
             self.assertAlmostEqual(at_fill["notional_quote"], notional, places=6)
@@ -309,7 +315,7 @@ class SimulationMarkoutsTest(unittest.TestCase):
             for name in ("num_fills", "num_unmarked", "notional_quote", "markout_quote", "fee_quote"):
                 total = sum(fills[name] for fills in row["by_category"].values())
                 self.assertAlmostEqual(total, row[name], places=6)
-            for category, (count, _) in expected.items():
+            for category, (count, _, _) in expected.items():
                 fills = row["by_category"][category]
                 self.assertEqual(fills["num_fills"] + fills["num_unmarked"], count)
 

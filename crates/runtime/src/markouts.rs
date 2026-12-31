@@ -117,12 +117,29 @@ pub(crate) enum FillCategory {
 }
 
 impl FillCategory {
-    const ALL: [Self; 4] = [
+    pub(crate) const ALL: [Self; 4] = [
         Self::PassiveNotCanceling,
         Self::PassiveCanceling,
         Self::AggressiveGtc,
         Self::AggressiveIoc,
     ];
+
+    /// The category of the fill an order event cycle applied, if any.
+    pub(crate) fn of_cycle(
+        cycle: &StrategyEngineOrderEventCycle,
+        engine: &StrategyEngine,
+    ) -> Option<Self> {
+        let Some(OrderEvent::Filled {
+            internal_order_id,
+            liquidity,
+            ..
+        }) = &cycle.applied_order_event
+        else {
+            return None;
+        };
+        let order = engine.order_manager.live_order(internal_order_id)?;
+        Some(Self::new(*liquidity, order.time_in_force, cycle.filled_while_canceling))
+    }
 
     /// A GTC fill of unknown liquidity, which only a live venue reports,
     /// counts as passive.
@@ -275,13 +292,14 @@ impl FillMarkouts {
             price,
             quantity,
             fee_quote,
-            liquidity,
             ..
         }) = &cycle.applied_order_event
         else {
             return;
         };
-        if let Some(order) = engine.order_manager.live_order(internal_order_id) {
+        if let Some(order) = engine.order_manager.live_order(internal_order_id)
+            && let Some(category) = FillCategory::of_cycle(cycle, engine)
+        {
             // One mark lookup per fill, so the 0s horizon is the mark the fill
             // was applied against rather than one up to a timer tick later.
             let mark = marks.pnl_mark(self.mark_signals.get(&order.instrument));
@@ -290,11 +308,7 @@ impl FillMarkouts {
                 signed_quantity: signed_quantity(*side, *quantity),
                 price: *price,
                 fee_quote: *fee_quote,
-                category: FillCategory::new(
-                    *liquidity,
-                    order.time_in_force,
-                    cycle.filled_while_canceling,
-                ),
+                category,
             };
             self.record(order.instrument.clone(), fill, mark);
         }
