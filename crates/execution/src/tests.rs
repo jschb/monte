@@ -410,6 +410,54 @@ fn modify_cancels_the_parent_and_submits_a_new_order() {
     );
 }
 
+/// A modify cancels the order it replaces, so a fill on that order while the
+/// modify is unanswered counts as canceling. One on the new order does not,
+/// even at the price of an earlier order in the chain.
+#[test]
+fn a_fill_on_an_order_being_modified_was_canceling() {
+    let instrument = "HYPERLIQUID.BTCUSDCP";
+    let [first, second, third] =
+        [1, 2, 3].map(|i| InternalOrderId::from(format!("Strategy:test|Quoter:q1|buy|{i}")));
+    // A confirmed bid at 99.5, modified to 101 and confirmed.
+    let mut manager = live_bid_on(instrument);
+    manager
+        .apply_intents([modify_bid_on(instrument, 101.0)], 120)
+        .unwrap();
+    let replacement = Replacement {
+        parent: first,
+        child: second.clone(),
+    };
+    for event in replacement.accepted(130, VenueOrderId::from("venue-2"), None) {
+        manager.apply_order_event(event).unwrap();
+    }
+    // Modified back to 99.5, with no answer yet.
+    manager
+        .apply_intents([modify_bid_on(instrument, 99.5)], 140)
+        .unwrap();
+    assert_eq!(status(&manager, &second), OrderStatus::PendingCancel);
+    assert_eq!(
+        manager.live_order(&third).unwrap().parent_internal_order_id,
+        Some(second.clone())
+    );
+
+    for (order, price, expected) in [(second, 101.0, true), (third, 99.5, false)] {
+        let fill = OrderEvent::Filled {
+            timestamp: 150,
+            internal_order_id: order.clone(),
+            fill_id: format!("fill-{price}"),
+            liquidity: FillLiquidity::Passive,
+            side: Side::Buy,
+            price,
+            quantity: 4.0,
+            fee_quote: 0.0,
+            transaction_hash: None,
+            left_book: false,
+        };
+        manager.apply_order_event(fill).unwrap();
+        assert_eq!(manager.live_order(&order).unwrap().filled_while_canceling, expected);
+    }
+}
+
 /// Only a modify names a parent. A cancel and a submit sent together, as in
 /// `cancel_and_submit`, are two unrelated orders to the venue, so the new
 /// order must not claim to replace the old one.
