@@ -299,6 +299,11 @@ class StrategySimulationBatch:
     #: order entry: ``{"KURU2.MONUSDC": {"priority_fee_gwei": 2}}``. Unlisted
     #: instruments pay none. See the config schema's Gas section.
     gas: Mapping[str, Mapping[str, Any]] = field(default_factory=dict)
+    #: What each listed venue charges for orders beyond the quota trading earns:
+    #: ``{"LIGHTER": {"earned_per_quote": 1, "price_quote": 0.0005,
+    #: "free_every_s": 15}}``. Reported as ``order_quota_quote``, outside
+    #: ``pnl``. See the config schema's Order quota section.
+    order_quota: Mapping[str, Mapping[str, Any]] = field(default_factory=dict)
     #: Where the run starts, per instrument; unlisted instruments start flat.
     #: Simulation-only: a live run starts from the account.
     starting_positions: Mapping[str, int | float] = field(default_factory=dict)
@@ -376,6 +381,10 @@ class StrategySimulationBatch:
             }
         if self.gas:
             payload["gas"] = {instrument: dict(gas) for instrument, gas in self.gas.items()}
+        if self.order_quota:
+            payload["order_quota"] = {
+                venue: dict(quota) for venue, quota in self.order_quota.items()
+            }
         if self.starting_positions:
             payload["starting_positions"] = dict(self.starting_positions)
         return canonicalize_payload(payload)
@@ -477,6 +486,11 @@ class StrategySimulation:
     #: order entry: ``{"KURU2.MONUSDC": {"priority_fee_gwei": 2}}``. Unlisted
     #: instruments pay none. See the config schema's Gas section.
     gas: Mapping[str, Mapping[str, Any]] = field(default_factory=dict)
+    #: What each listed venue charges for orders beyond the quota trading earns:
+    #: ``{"LIGHTER": {"earned_per_quote": 1, "price_quote": 0.0005,
+    #: "free_every_s": 15}}``. Reported as ``order_quota_quote``, outside
+    #: ``pnl``. See the config schema's Order quota section.
+    order_quota: Mapping[str, Mapping[str, Any]] = field(default_factory=dict)
     #: Where the run starts, per instrument; unlisted instruments start flat.
     #: Simulation-only: a live run starts from the account.
     starting_positions: Mapping[str, int | float] = field(default_factory=dict)
@@ -555,6 +569,10 @@ class StrategySimulation:
             }
         if self.gas:
             payload["gas"] = {instrument: dict(gas) for instrument, gas in self.gas.items()}
+        if self.order_quota:
+            payload["order_quota"] = {
+                venue: dict(quota) for venue, quota in self.order_quota.items()
+            }
         if self.starting_positions:
             payload["starting_positions"] = dict(self.starting_positions)
         return canonicalize_payload(payload)

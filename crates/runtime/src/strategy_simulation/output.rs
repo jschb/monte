@@ -2,6 +2,7 @@ use super::{
     event_groups::{OriginalIds, original_id},
     holder_rewards::HolderRewards,
     order_instruments::OrderInstruments,
+    order_quota::OrderQuotas,
     records::SimulationResponseRecord,
     spec::OutputSpec,
     summary::{SimulationSummary, SimulationSummaryBuilder},
@@ -35,6 +36,7 @@ pub(crate) struct SimulationPostTradeSink {
     summary: SimulationSummaryBuilder,
     counts: SimulationOutputCounts,
     pub(crate) holder_rewards: Option<HolderRewards>,
+    pub(crate) order_quotas: Option<OrderQuotas>,
     order_instruments: OrderInstruments,
     original_ids: OriginalIds,
 }
@@ -56,6 +58,7 @@ impl SimulationPostTradeSink {
             summary: SimulationSummaryBuilder::from_engine(engine),
             counts: SimulationOutputCounts::default(),
             holder_rewards: None,
+            order_quotas: None,
             order_instruments: OrderInstruments::default(),
             original_ids,
         })
@@ -114,9 +117,14 @@ impl SimulationPostTradeSink {
         engine: &StrategyEngine,
         ending_mark_prices: &BTreeMap<InstrumentId, f64>,
     ) -> Result<SimulationSummary> {
-        self.summary
-            .clone()
-            .finish(engine, self.counts.actions, ending_mark_prices)
+        let mut summary =
+            self.summary
+                .clone()
+                .finish(engine, self.counts.actions, ending_mark_prices)?;
+        if let Some(quotas) = &self.order_quotas {
+            quotas.add_to_summary(&mut summary);
+        }
+        Ok(summary)
     }
 
     fn restore_ids(&self, fair_value: &mut SignalId, top_level: &mut [SignalRecord]) {
@@ -136,6 +144,9 @@ impl SimulationPostTradeSink {
                 .insert(internal_order_id, &record.instrument);
         }
         self.summary.record_action(record);
+        if let Some(quotas) = &mut self.order_quotas {
+            quotas.record_action(record);
+        }
     }
 
     fn record_fill(&mut self, record: &FillRecord) {
@@ -143,6 +154,9 @@ impl SimulationPostTradeSink {
         self.summary.record_fill(record);
         if let Some(rewards) = &mut self.holder_rewards {
             rewards.record_fill(record);
+        }
+        if let Some(quotas) = &mut self.order_quotas {
+            quotas.record_fill(record);
         }
     }
 }

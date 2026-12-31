@@ -16,6 +16,7 @@ use super::{
         LookaheadReplayHandler, SimulatorLookaheadCursor, run_replay_with_simulator_lookahead,
         run_streaming_replay_with_venue_time,
     },
+    order_quota::OrderQuotas,
     output::SimulationPostTradeSink,
     spec::{SimulationSpec, SimulationStrategyCaseSpec},
     summary::{
@@ -129,6 +130,7 @@ fn run_single_simulation(
         .cloned()
         .collect();
     post_trade_sink.holder_rewards = HolderRewards::new(spec, &case.starting_positions)?;
+    post_trade_sink.order_quotas = OrderQuotas::new(&spec.order_quota);
     let runner = StrategyRunner::new(engine, simulator, post_trade_sink);
     let replay =
         replay_for_instruments(spec, &instruments, init_ns, replay_end_ns(spec, &timelines))?;
@@ -440,6 +442,7 @@ fn run_multi_simulation(
         )
         .with_context(|| format!("failed to open post-trade CSV logs for {}", case.name))?;
         post_trade_sink.holder_rewards = HolderRewards::new(spec, &case.starting_positions)?;
+        post_trade_sink.order_quotas = OrderQuotas::new(&spec.order_quota);
         let runner = StrategyRunner::new(engine, simulator, post_trade_sink);
         groups[group].1.push(SimulationStrategyCase::new(
             case.name.clone(),

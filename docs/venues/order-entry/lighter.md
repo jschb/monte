@@ -81,6 +81,10 @@ that trading earns back.
 - **Earning more:** fills earn 1 per $1 traded on most markets, or 1 per $2 on
   BTC, ETH, SOL and other majors, up to 15M.
 - **Buying more:** `POST /api/v1/buyVolumeQuota` at 0.0005 USDC each, up to 30M.
+- **In a backtest:** to see this cost, set
+  [`order_quota`](../../reference/config-schema.md#order-quota) to
+  `{"LIGHTER": {"earned_per_quote": 1, "price_quote": 0.0005, "free_every_s": 15}}`,
+  with `0.5` for the markets that earn 1 per $2.
 
 ### Size checks
 
