@@ -234,7 +234,7 @@ impl FillMarkouts {
                 signed_quantity: signed_quantity(*side, *quantity),
                 price: *price,
                 fee_quote: *fee_quote,
-                while_canceling: order.filled_while_canceling,
+                while_canceling: cycle.filled_while_canceling,
             };
             self.record(order.instrument.clone(), fill, mark);
         }

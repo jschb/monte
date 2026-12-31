@@ -1955,6 +1955,21 @@ fn an_order_waiting_for_its_fill_can_expire_after_a_partial_fill() {
 /// of the remainder overtook it. The order stays expired.
 #[test]
 fn a_fill_after_its_order_expired_still_counts() {
+    // Without a cancel, that fill is an ordinary one.
+    let resting = InternalOrderId::from("Strategy:test|Quoter:q1|buy|1");
+    let mut manager = manager_with_live_bid();
+    for event in [
+        OrderEvent::Expired {
+            timestamp: 140,
+            internal_order_id: resting.clone(),
+            transaction_hash: None,
+        },
+        bid_fill(150, &resting, "fill-1", 4.0),
+    ] {
+        manager.apply_order_event(event).unwrap();
+    }
+    assert!(!manager.live_order(&resting).unwrap().filled_while_canceling);
+
     let bid = InternalOrderId::from("Strategy:test|Quoter:q1|buy|1");
     let mut manager = manager_with_live_bid();
     manager.apply_intents([cancel_bid()], 120).unwrap();
@@ -1979,6 +1994,7 @@ fn a_fill_after_its_order_expired_still_counts() {
     let order = manager.live_order(&bid).unwrap();
     assert_eq!(order.status, OrderStatus::Expired);
     assert_eq!(order.filled_quantity, 4.0);
+    assert!(order.filled_while_canceling);
 }
 
 /// A cancel refused as already filled that arrives after the order ended (its

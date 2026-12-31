@@ -55,7 +55,8 @@ pub struct LiveOrder {
     pub fee_quote: f64,
     pub status: OrderStatus,
     /// Whether the latest fill reached us after we sent a cancel, or a modify
-    /// replacing this order.
+    /// replacing this order. An order that expires sets it for the fills still
+    /// to come. Read it as each fill is applied, since the next changes it.
     pub filled_while_canceling: bool,
     pub created_timestamp: Timestamp,
     pub updated_timestamp: Timestamp,
