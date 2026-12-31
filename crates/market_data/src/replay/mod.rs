@@ -68,9 +68,9 @@ pub(crate) use kraken::load_test_packets as load_kraken_test_packets;
 pub use tardis_prefetch::tardis_prefetch_coverage;
 pub use generic::{HistoricalArchiveSource, HistoricalFeedSource};
 pub use size_rules::{
-    RecordedSizeRules, RecordedTicks, recorded_base_asset, recorded_kraken_futures_definition,
-    recorded_phoenix_size_rules, recorded_size_rules, size_units_for_step,
-    units_per_step,
+    RecordedBuilderFees, RecordedSizeRules, RecordedTicks, recorded_base_asset, recorded_kraken_futures_definition,
+    recorded_hyperliquid_builder_fees, recorded_phoenix_size_rules, recorded_size_rules,
+    size_units_for_step, units_per_step,
 };
 
 use crate::aftermath_perps::replay::AftermathPerpsHistoricalSource;
