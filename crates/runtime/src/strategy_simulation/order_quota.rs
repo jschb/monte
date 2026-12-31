@@ -124,7 +124,7 @@ pub(crate) fn order_quota_summaries<'a>(
         .map(|(venue, spec)| {
             let mut activity = by_venue.remove(venue.as_str()).unwrap_or_default();
             // At one time, a fill can only pay for what was sent after it.
-            activity.sort_by_key(|activity| activity.at);
+            activity.sort_by_key(|activity| (activity.at, activity.sequence));
             (venue.clone(), order_quota_summary(spec, &activity))
         })
         .collect()
@@ -163,16 +163,19 @@ mod tests {
     const SECOND: Timestamp = 1_000_000_000;
 
     /// Lighter's summary under `spec`, for each instrument's activity as
-    /// `(seconds, kind)`.
+    /// `(seconds, kind)`. At one time, they are in the order given.
     fn summary(
         spec: serde_json::Value,
         activity: &[(&str, &[(Timestamp, VenueActivityKind)])],
     ) -> OrderQuotaSummary {
         let specs = serde_json::from_value(json!({ "LIGHTER": spec })).unwrap();
-        let activity: Vec<(InstrumentId, Vec<VenueActivity>)> = (activity.iter())
+        let mut sequences = 0..;
+        // By instrument, as the simulator gives them.
+        let activity: BTreeMap<InstrumentId, Vec<VenueActivity>> = (activity.iter())
             .map(|(id, activity)| {
                 let at = |&(at, kind)| VenueActivity {
                     at: at * SECOND,
+                    sequence: sequences.next().unwrap(),
                     kind,
                 };
                 ((*id).into(), activity.iter().map(at).collect())
@@ -230,6 +233,17 @@ mod tests {
         let spec = json!({"earned_per_quote": 1, "price_quote": 1});
         let activity = [(2, Order), (1, Fill { quote: 1.0 })];
         assert_eq!(summary(spec, &[(DOGE, &activity)]).bought, 0.0);
+    }
+
+    /// With no delays, a fill and an order on another instrument can share a
+    /// time.
+    #[test]
+    fn a_fill_pays_only_for_what_follows_it_at_its_time() {
+        let spec = json!({"earned_per_quote": 1, "price_quote": 1});
+        let fill: (&str, &[_]) = (DOGE, &[(1, Fill { quote: 1.0 })]);
+        let order: (&str, &[_]) = ("LIGHTER.BTCUSDCP", &[(1, Order)]);
+        assert_eq!(summary(spec.clone(), &[fill, order]).bought, 0.0);
+        assert_eq!(summary(spec, &[order, fill]).bought, 1.0);
     }
 
     #[test]

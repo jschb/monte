@@ -186,7 +186,7 @@ fn activity_has_when_requests_and_fills_reach_the_venue() {
     use crate::VenueActivityKind::{Cancel, Fill, Order};
     const BYBIT: &str = "BYBIT.BTCUSDTP";
     let mut simulator = simulator(BYBIT, None);
-    simulator.log_activity();
+    simulator.log_activity(Arc::default());
     simulator.submit(request(BYBIT, "quote", 0, true)).unwrap();
     simulator.advance_to(100 * MS);
     simulator.on_trade_update(

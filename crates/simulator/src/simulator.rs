@@ -242,7 +242,7 @@ pub struct OrderBookExchangeSimulator {
     events: VecDeque<QueuedOrderEvent>,
     retain_logs: bool,
     /// `None` unless asked for.
-    activity: Option<Vec<VenueActivity>>,
+    activity: Option<activity::ActivityLog>,
     submitted_order_count: usize,
     fill_count: usize,
     book_cross_fills: BookCrossFills,
