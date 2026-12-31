@@ -23,9 +23,12 @@ impl Kind {
     }
 }
 
-/// How long the book must be silent before a venue's image of it is taken for a
-/// reconnect. Some venues also send images between their updates.
+/// How long the book must be silent before a venue's image of it may come from
+/// a reconnect. Some venues also send images between their updates.
 const RECONNECT_SILENCE_NS: u64 = NS_PER_SECOND;
+
+/// How old a message must be to be taken for a backlog where it may be live.
+const BACKLOG_DELAY_NS: i64 = NS_PER_SECOND as i64;
 
 /// When a message was received, and when the venue stamped it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -47,12 +50,13 @@ pub(crate) struct Delays {
     latest_book: Option<Timestamp>,
     /// When the last book message newer than those before it was received.
     book_received_ns: Option<Timestamp>,
-    /// Whether the book comes as changes, so that an image means a new
-    /// subscription, rather than as images alone.
+    /// Whether the book has come as changes, rather than as images alone.
     sends_changes: bool,
-    /// When the last subscription's image was received. Messages stamped before
-    /// it may be a backlog, whose age is not its delay.
+    /// When the last image that may start a subscription was received. Messages
+    /// stamped before it may be a backlog, whose age is not its delay.
     subscribed_ns: Timestamp,
+    /// The delay from which those messages are taken for a backlog.
+    backlog_delay_ns: i64,
     /// The messages counted, in the order received.
     books: Vec<Times>,
     trades: Vec<Times>,
@@ -78,52 +82,65 @@ impl Delays {
 
     /// Counts a message once, however many trades it carries.
     fn record_trade(&mut self, times: Times) {
-        if times.venue_ns >= self.subscribed_ns {
+        if !self.is_backlog(times) {
             push_message(&mut self.trades, times);
         }
     }
 
     /// Counts a message once, however many levels it carries.
     fn record_change(&mut self, times: Times) {
-        if !self.sends_changes {
-            self.sends_changes = true;
-            // The images so far came from subscribing.
-            self.books.clear();
-        }
+        self.sends_changes = true;
         self.latest_book = self.latest_book.max(Some(times.venue_ns));
         self.book_received_ns = Some(times.received_ns);
-        if times.venue_ns >= self.subscribed_ns {
+        if !self.is_backlog(times) {
             push_message(&mut self.books, times);
         }
     }
 
-    /// Counts a full book image only on a feed that sends nothing else. On
-    /// others it comes from subscribing, and a venue may stamp it with the
-    /// book's last change, however long ago. An image no newer than the book
-    /// before it, or the first, may be one a recorder wrote itself.
+    /// Counts a full book image unless it comes from subscribing: a venue may
+    /// stamp that one with the book's last change, however long ago. An image no
+    /// newer than the book before it, or the first, may be one a recorder wrote
+    /// itself.
     fn record_image(&mut self, times: Times) {
         let latest = self.latest_book;
         if latest.is_some_and(|latest| times.venue_ns <= latest) {
             return;
         }
         self.latest_book = Some(times.venue_ns);
-        let last_received_ns = self.book_received_ns.replace(times.received_ns);
-        if last_received_ns.is_some() && !self.sends_changes {
-            push_message(&mut self.books, times);
+        let is_old = times.delay_ns() >= BACKLOG_DELAY_NS;
+        let Some(last_received_ns) = self.book_received_ns.replace(times.received_ns) else {
+            self.subscribe(times.received_ns, 0, true);
             return;
+        };
+        let silent_ns = last_received_ns + RECONNECT_SILENCE_NS;
+        if self.sends_changes && times.received_ns >= silent_ns {
+            // A quiet market's next image looks the same, unless it is old.
+            self.subscribe(times.received_ns, silent_ns, is_old);
+            if is_old {
+                return;
+            }
         }
-        // The first image starts a subscription, and so does one after a silence.
-        let silent_ns = last_received_ns.map_or(0, |last| last + RECONNECT_SILENCE_NS);
-        if times.received_ns < silent_ns {
-            return;
-        }
-        self.subscribed_ns = times.received_ns;
-        // Resent trades can arrive before the image. A trade missed while
-        // disconnected changed the book, so the image is always newer.
-        let kept = (self.trades).partition_point(|trade| trade.received_ns < silent_ns);
-        let resent = self.trades.split_off(kept);
-        let live = (resent.into_iter()).filter(|trade| trade.venue_ns >= times.received_ns);
+        push_message(&mut self.books, times);
+    }
+
+    /// Notes an image that starts a subscription, for `certain` or perhaps, and
+    /// drops trades resent before it, received from `since_ns`. A trade missed
+    /// while disconnected changed the book, so such an image is always newer.
+    fn subscribe(&mut self, received_ns: Timestamp, since_ns: Timestamp, certain: bool) {
+        self.subscribed_ns = received_ns;
+        self.backlog_delay_ns = BACKLOG_DELAY_NS;
+        let kept = (self.trades).partition_point(|trade| trade.received_ns < since_ns);
+        let recent = self.trades.split_off(kept);
+        let live = (recent.into_iter()).filter(|&trade| !self.is_backlog(trade));
+        let live: Vec<_> = live.collect();
         self.trades.extend(live);
+        if certain {
+            self.backlog_delay_ns = 0;
+        }
+    }
+
+    fn is_backlog(&self, times: Times) -> bool {
+        times.venue_ns < self.subscribed_ns && times.delay_ns() >= self.backlog_delay_ns
     }
 
     fn by_kind(&self) -> [(Kind, &[Times]); 2] {
@@ -331,19 +348,37 @@ mod tests {
     }
 
     #[test]
-    fn images_between_changes_do_not_drop_trades() {
+    fn images_between_changes_count_and_do_not_drop_trades() {
         let delays = delays(&[
             (Kind::Book, UPDATE, 1_000, 10),
             (Kind::Trade, UPDATE, 1_050, 30),
             (Kind::Book, IMAGE, 1_100, 10),
             (Kind::Trade, UPDATE, 1_110, 30),
         ]);
-        assert_eq!(ms(&delays.books), [10]);
+        assert_eq!(ms(&delays.books), [10, 10]);
         assert_eq!(ms(&delays.trades), [30, 30]);
     }
 
     #[test]
-    fn images_count_on_a_feed_that_sends_nothing_else() {
+    fn live_messages_around_a_quiet_markets_image_count() {
+        let delays = delays(&[
+            // A window that starts mid-session, before the first image.
+            (Kind::Trade, UPDATE, 0, 340),
+            (Kind::Book, IMAGE, 100, 400),
+            (Kind::Book, UPDATE, 1_000, 390),
+            // A trade and the image it changed, after a silence.
+            (Kind::Trade, UPDATE, 5_000, 350),
+            (Kind::Book, IMAGE, 5_010, 410),
+            (Kind::Trade, UPDATE, 5_020, 360),
+            // The same image could be from subscribing, which old trades show.
+            (Kind::Trade, UPDATE, 5_030, 3_000),
+        ]);
+        assert_eq!(ms(&delays.books), [390, 410]);
+        assert_eq!(ms(&delays.trades), [340, 350, 360]);
+    }
+
+    #[test]
+    fn images_alone_count() {
         let mut messages = vec![
             (Kind::Book, IMAGE, 1_000, 5_000),
             (Kind::Book, IMAGE, 3_000, 20),
@@ -353,9 +388,9 @@ mod tests {
         let images = delays(&messages);
         assert_eq!(ms(&images.books), [20, 21]);
         assert_eq!(ms(&images.trades), [30]);
-        // A change shows that they came from subscribing.
+        // They still count if a change follows.
         messages.push((Kind::Book, UPDATE, 5_100, 9));
-        assert_eq!(ms(&delays(&messages).books), [9]);
+        assert_eq!(ms(&delays(&messages).books), [20, 21, 9]);
     }
 
     #[test]

@@ -184,8 +184,9 @@ to backtest with delays that vary as yours do. Before relying on it:
   book updates, so a burst of trades does not look like a slowdown.
 - **Reconnects are left out.** When a recorder subscribes, the venue may send
   an old book, then changes and trades from before that. Their age is not a
-  delay, so they do not count. A break in the book of under a second is not
-  noticed.
+  delay, so they do not count. Some up to a second old may still count, since
+  they look like live ones. On a venue that sends only full books, just the
+  first subscription is noticed.
 - **Only your own recording counts.** Gaps are not filled from
   `MARKET_DATA_FALLBACK_ROOT`, which holds another recorder's delays.
 - **It needs precise venue times.** Most on-chain recordings, and some venues,
