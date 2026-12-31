@@ -109,3 +109,42 @@ test("a refused modify's rolled-back cancel counts only if the modify does", () 
   assert.equal(counted(rollback(undefined), modify("post_only_would_cross", undefined)), 1,
     "missing IDs do not match");
 });
+
+const rollbackLine = {
+  level: "error", kind: "cancel_reject", reject_reason: "batch_rolled_back",
+  internal_order_id: "old", timestamp_ns: 100,
+};
+const crossLine = {
+  level: "error", kind: "modify_reject", reject_reason: "post_only_would_cross",
+  replaces_order_id: "old", timestamp_ns: 100,
+};
+
+test("split modify rejects correct only the matching strategy's rollback, in either order", () => {
+  for (const [first, second] of [[rollbackLine, crossLine], [crossLine, rollbackLine]]) {
+    const context = page();
+    const update = (strategy_id, ...lines) => context.applyStrategyLog({ strategy_id, lines });
+    update("a", first);
+    update("b", second);
+    send(context, "a", ["error"]);
+    assert.equal(count(context, "a"), first === rollbackLine ? 2 : 1);
+    update("a", second);
+    assert.equal(count(context, "a"), 1);
+    assert.equal(count(context, "b"), second === rollbackLine ? 1 : 0);
+    update("a", rollbackLine);
+    assert.equal(count(context, "a"), 2, "a match is consumed once");
+  }
+});
+
+test("a later modify, a new session, and opening the log cannot undo unrelated errors", async () => {
+  const context = page();
+  const update = (...lines) => context.applyStrategyLog({ strategy_id: "a", lines });
+  update(rollbackLine);
+  update({ ...crossLine, timestamp_ns: 200 });
+  assert.equal(count(context, "a"), 1);
+  update({ kind: "new_session", level: "info" }, crossLine);
+  assert.equal(count(context, "a"), 1);
+  await context.selectLogStrategy("a");
+  await context.selectLogStrategy("a");
+  update(rollbackLine);
+  assert.equal(count(context, "a"), 1);
+});

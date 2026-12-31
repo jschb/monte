@@ -70,23 +70,47 @@ const FILL_RACE_REASONS = new Set(["order_already_filled", "replaced_order_gone"
 // price first: the venue did what post-only asks.
 const POST_ONLY_KINDS = new Set(["reject", "modify_reject"]);
 
-function countsAsError(line) {
-  if (line.level !== "error") return false;
-  if (FILL_RACE_KINDS.has(line.kind) && FILL_RACE_REASONS.has(line.reject_reason)) return false;
-  return !(POST_ONLY_KINDS.has(line.kind) && line.reject_reason === "post_only_would_cross");
+function isExpectedReject(line) {
+  return (FILL_RACE_KINDS.has(line.kind) && FILL_RACE_REASONS.has(line.reject_reason))
+    || (POST_ONLY_KINDS.has(line.kind) && line.reject_reason === "post_only_would_cross");
 }
 
-// A venue that leaves the old order resting when it refuses a modify also
-// rejects the cancel half, as `batch_rolled_back` on the old order. Both lines
-// come in one update, so that one counts only if the modify's own reject does.
-function countErrors(lines) {
-  const uncountedModifyParents = new Set(lines
-    .filter(line => line.kind === "modify_reject" && line.replaces_order_id && !countsAsError(line))
-    .map(line => line.replaces_order_id));
-  return lines.filter(line => countsAsError(line) && !(
-    line.kind === "cancel_reject" && line.reject_reason === "batch_rolled_back"
-      && uncountedModifyParents.has(line.internal_order_id)
-  )).length;
+// A refused modify can leave the parent resting. Its rolled-back cancel and
+// the modify reject share an event time but can arrive in separate updates.
+// Count a rollback immediately, then undo it once both halves are known.
+const pendingRejects = new Map();
+
+function errorCountDelta(strategyId, lines) {
+  let delta = 0;
+  let pending = pendingRejects.get(strategyId);
+  for (const line of lines) {
+    if (line.kind === "new_session") pending?.clear();
+    if (line.level !== "error") continue;
+    const expected = isExpectedReject(line);
+    if (!expected) delta++;
+
+    const rollback = line.kind === "cancel_reject" && line.reject_reason === "batch_rolled_back";
+    const benignModify = line.kind === "modify_reject" && expected;
+    if (!rollback && !benignModify) continue;
+    const parent = rollback ? line.internal_order_id : line.replaces_order_id;
+    if (!parent) continue;
+
+    if (!pending) {
+      pending = new Map();
+      pendingRejects.set(strategyId, pending);
+    }
+    const key = JSON.stringify([parent, line.timestamp_ns]);
+    const previous = pending.get(key);
+    if (previous && previous !== line.kind) {
+      pending.delete(key);
+      delta--;
+    } else {
+      pending.set(key, line.kind);
+      // Some rejects have no counterpart. Bound their history like the log.
+      if (pending.size > LOG_LINE_LIMIT) pending.delete(pending.keys().next().value);
+    }
+  }
+  return delta;
 }
 const strategyControlDrafts = new Map();
 const strategyControlBusy = new Set();
@@ -1187,7 +1211,10 @@ function toggleStrategyLadders(strategyId) {
 /// Pressing Log on the strategy already showing collapses the viewer.
 async function selectLogStrategy(strategyId) {
   logStrategyId = strategyId === logStrategyId ? "" : strategyId;
-  if (logStrategyId) strategyErrorCounts.delete(logStrategyId);
+  if (logStrategyId) {
+    strategyErrorCounts.delete(logStrategyId);
+    pendingRejects.delete(logStrategyId);
+  }
   logLines = [];
   // A stale request must not repopulate a viewer the user just closed.
   logRequestToken += 1;
@@ -1450,10 +1477,10 @@ window.addEventListener("resize", () => {
 function applyStrategyLog(update) {
   const lines = update.lines || [];
   if (update.strategy_id !== logStrategyId) {
-    const errors = countErrors(lines);
-    if (errors > 0) {
+    const delta = errorCountDelta(update.strategy_id, lines);
+    if (delta !== 0) {
       strategyErrorCounts.set(update.strategy_id,
-        (strategyErrorCounts.get(update.strategy_id) || 0) + errors);
+        (strategyErrorCounts.get(update.strategy_id) || 0) + delta);
       if (els.strategiesPanel.open) renderStrategyPanel();
     }
     return;

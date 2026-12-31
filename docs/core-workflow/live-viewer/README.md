@@ -323,8 +323,10 @@ account balances on each venue (with a block explorer link for on-chain wallets)
   traded at once (`reject` or `modify_reject` with `reject_reason` of
   `post_only_would_cross`). When such a modify leaves the old order resting, the
   old order's own line (`cancel_reject` with `batch_rolled_back`) is excluded
-  too. Every other reject counts, and these benign rejects still appear at error
-  level in the log and under **Errors only**.
+  too. If the rollback arrives first in a separate update, the count rises
+  briefly and drops when the matching modify reject arrives. Every other
+  reject counts, and these benign rejects still appear at error level in the
+  log and under **Errors only**.
 - Kuru rejects carry the decoded revert: the venue traces reverted
   transactions with `debug_traceTransaction` and names the
   OrderBook/MarginAccount custom error, `Error(string)` message, panic code,
