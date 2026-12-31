@@ -32,6 +32,10 @@ impl FeedReplay {
         let market_data =
             MarketDataEngine::from_signal_configs(&[], vec![instrument.clone()], &registry)?;
         let mut reader = HistoricalMarketDataReader::new(Some(args.market_data_root.clone()))?;
+        if args.delays {
+            // Another recorder's messages would show its delays.
+            reader = reader.with_fallback_market_data_root(None);
+        }
         if let Some(feed_source) = args.feed_source() {
             reader = reader.with_feed_sources(std::collections::BTreeMap::from([(
                 instrument.clone(),
@@ -139,7 +143,10 @@ impl FeedReplay {
         print!("{}", delays.report()?);
         if let Some(path) = &self.args.latency_csv {
             delays.write_latency_csv(path)?;
-            println!("wrote {}", path.display());
+            println!(
+                "wrote {}: market data delays, standing in for order latency",
+                path.display()
+            );
         }
         Ok(())
     }

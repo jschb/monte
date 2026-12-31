@@ -166,8 +166,8 @@ hour (UTC)        type     messages    min ms    median       p95       p99     
 2026-12-11 01:00  trade         124      3.64     36.19    114.68    146.77    222.71
 ```
 
-`--latency-csv` also writes one sample per second, the message with the median
-delay, for [`RecordedVenue`](../concepts/execution-and-simulator-semantics.md#recorded-latency),
+`--latency-csv` also writes one sample per second, the book message with the
+median delay, for [`RecordedVenue`](../concepts/execution-and-simulator-semantics.md#recorded-latency),
 to backtest with delays that vary as yours do. Before relying on it:
 
 - **It measures data coming in, not orders going out.** The file gives requests
@@ -180,8 +180,18 @@ to backtest with delays that vary as yours do. Before relying on it:
   it writes no file if that happens for most messages in a second.
 - **Book and trade delays can differ,** because a venue may stamp or send them
   at different steps. In this example, recorded near the venue, the median
-  trade took about 35 ms longer than the median book update.
-- **It needs venue times.** On-chain recordings, and some venues, have none.
+  trade took about 35 ms longer than the median book update. The file uses only
+  book updates, so a burst of trades does not look like a slowdown.
+- **Reconnects are left out.** When a recorder subscribes, the venue may send
+  an old book, then changes and trades from before that. Their age is not a
+  delay, so they do not count. A break in the book of under a second is not
+  noticed.
+- **Only your own recording counts.** Gaps are not filled from
+  `MARKET_DATA_FALLBACK_ROOT`, which holds another recorder's delays.
+- **It needs precise venue times.** Most on-chain recordings, and some venues,
+  have none. Where a venue stamps messages in whole seconds, delays can read up
+  to 1 s too long: the command warns, and writes no file if the book is stamped
+  that way.
 
 ## Data And Config
 
