@@ -359,24 +359,45 @@ the end is scored through `64` seconds but not at `128` or `256`. Check
 `num_unmarked` before comparing horizons: in a short simulation, the long ones
 can cover far fewer fills than the short ones.
 
-Each entry also has `while_canceling`: the same totals (`num_fills`,
-`notional_quote`, `markout_quote`, `fee_quote` and `net_markout_bps`) for only
-the fills that reached the Strategy after it had sent a cancel, or a modify, for
-their order. The Strategy no longer wanted these fills, but the cancel arrived
-too late.
+Each entry also has `by_category`, which splits its fills by how they came about.
+Every fill is in exactly one category, so the counts and sums add up to the
+entry's own:
 
-- **Many of them, with worse markouts than the rest,** means the quotes react
-  too slowly. Lower latency could help, and so could wider quotes.
-- **To see what latency costs,** compare runs that differ only in
-  `latency_model`.
-- **A partial fill does not stop a cancel,** so one order can count here more
-  than once.
+| Category | The fill | What it helps answer |
+| --- | --- | --- |
+| `passive_not_canceling` | Our order was resting, and the Strategy had not sent a cancel or modify for it when the fill arrived | Are the quotes good? |
+| `passive_canceling` | Our order was resting, but the Strategy had already sent a cancel or modify for it | What does canceling too slowly cost? |
+| `aggressive_gtc` | A GTC (Good-Til-Canceled) order crossed the book on arrival, because it was late or priced through the book | What do quotes that take instead of resting cost? |
+| `aggressive_ioc` | An IOC (Immediate-or-Cancel) order, which only ever takes | Is an Aggressor's edge real? |
+
+Order type and liquidity decide the category:
+
+| | Passive, not canceling | Passive, canceling | Aggressive |
+| --- | --- | --- | --- |
+| **ALO** (`post_only: true`) | `passive_not_canceling` | `passive_canceling` | Impossible |
+| **GTC** | `passive_not_canceling` | `passive_canceling` | `aggressive_gtc` |
+| **IOC** | Impossible | Impossible | `aggressive_ioc` |
+
+All four categories are always there, each with `num_fills`, `num_unmarked`,
+`notional_quote`, `markout_quote`, `fee_quote` and `net_markout_bps` (omitted
+when its `num_fills` is `0`):
 
 ```python
 row = stats["markouts"][3]  # 4 seconds
-canceling = row["while_canceling"]
-print(canceling["num_fills"] / row["num_fills"], canceling.get("net_markout_bps"))
+for category, fills in row["by_category"].items():
+    print(category, fills["num_fills"], fills.get("net_markout_bps"))
 ```
+
+- **Compare categories at 1 second or later.** At `0` seconds a passive fill has
+  usually just earned part of the spread and an aggressive one has just paid it,
+  so the gap between them says little about which fills were good.
+- **To see what latency costs,** compare runs that differ only in
+  `latency_model`. With `non_alo_submit_ms` at `0`, most `aggressive_gtc` fills
+  left are from quotes priced through the book.
+- **A partial fill does not stop a cancel,** so one order can count in
+  `passive_canceling` more than once.
+- **An aggressive fill stays aggressive** even if the Strategy had already sent
+  a cancel for its order.
 
 `instr_stats.<instrument>.pnl_mark_signal` names the Signal the fills were
 marked to. When comparing Strategies by markout, check that it matches: a

@@ -1,6 +1,6 @@
-use monte_core::{InstrumentId, Side, SignalId, Timestamp};
+use monte_core::{InstrumentId, Side, SignalId, TimeInForce, Timestamp};
 use monte_engine::MarketDataEngine;
-use monte_execution::OrderEvent;
+use monte_execution::{FillLiquidity, OrderEvent};
 use monte_signals::SignalSnapshot;
 use monte_strategy::{StrategyEngine, StrategyEngineOrderEventCycle};
 use serde::{Deserialize, Serialize};
@@ -84,18 +84,59 @@ struct MarkoutHorizon {
     /// Fills too recent to mark at this horizon, oldest first.
     pending: VecDeque<MarkoutFill>,
     fills: MarkoutTotals,
-    /// The part of `fills` that reached us after we sent a cancel.
-    while_canceling: MarkoutTotals,
-    /// Fills this horizon gave up on, so the total is known to be short of
-    /// the fills rather than wrong about them.
-    unmarked_fills: u64,
+    /// `fills` split by category, indexed by `FillCategory`.
+    by_category: [MarkoutTotals; FillCategory::ALL.len()],
 }
 
 impl MarkoutHorizon {
     fn count(&mut self, fill: &MarkoutFill, mark: f64) {
         self.fills.add(fill, mark);
-        if fill.while_canceling {
-            self.while_canceling.add(fill, mark);
+        self.by_category[fill.category as usize].add(fill, mark);
+    }
+
+    fn give_up(&mut self, fill: &MarkoutFill) {
+        self.fills.num_unmarked += 1;
+        self.by_category[fill.category as usize].num_unmarked += 1;
+    }
+}
+
+/// How a fill came about. Every fill has exactly one category.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum FillCategory {
+    /// The order was resting, and we had not sent a cancel for it when the
+    /// fill reached us.
+    PassiveNotCanceling,
+    /// The order was resting, and the fill reached us after we sent a cancel,
+    /// or a modify, for it.
+    PassiveCanceling,
+    /// A GTC order that crossed the book on arrival, because it was late or
+    /// priced through the book.
+    AggressiveGtc,
+    AggressiveIoc,
+}
+
+impl FillCategory {
+    const ALL: [Self; 4] = [
+        Self::PassiveNotCanceling,
+        Self::PassiveCanceling,
+        Self::AggressiveGtc,
+        Self::AggressiveIoc,
+    ];
+
+    /// A GTC fill of unknown liquidity, which only a live venue reports,
+    /// counts as passive.
+    fn new(liquidity: FillLiquidity, time_in_force: TimeInForce, while_canceling: bool) -> Self {
+        match (time_in_force, liquidity) {
+            (TimeInForce::Ioc, _) => Self::AggressiveIoc,
+            (TimeInForce::Gtc, FillLiquidity::Aggressive) => Self::AggressiveGtc,
+            (TimeInForce::Gtc, FillLiquidity::Passive | FillLiquidity::Unknown) => {
+                if while_canceling {
+                    Self::PassiveCanceling
+                } else {
+                    Self::PassiveNotCanceling
+                }
+            }
         }
     }
 }
@@ -104,6 +145,9 @@ impl MarkoutHorizon {
 #[derive(Clone, Copy, Debug, Default)]
 struct MarkoutTotals {
     num_fills: u64,
+    /// Fills this horizon gave up on, so the total is known to be short of
+    /// the fills rather than wrong about them.
+    num_unmarked: u64,
     notional_quote: f64,
     markout_quote: f64,
     /// The fees of the fills in `markout_quote`, and only those: a fill's fee
@@ -124,6 +168,17 @@ impl MarkoutTotals {
         (self.num_fills > 0 && self.notional_quote > 0.0)
             .then(|| (self.markout_quote - self.fee_quote) / self.notional_quote * 10_000.0)
     }
+
+    fn category_summary(&self) -> MarkoutCategorySummary {
+        MarkoutCategorySummary {
+            num_fills: self.num_fills,
+            num_unmarked: self.num_unmarked,
+            notional_quote: self.notional_quote,
+            markout_quote: self.markout_quote,
+            fee_quote: self.fee_quote,
+            net_markout_bps: self.net_bps(),
+        }
+    }
 }
 
 /// The instrument is the key its queue hangs off, so it is not repeated here.
@@ -135,8 +190,7 @@ struct MarkoutFill {
     price: f64,
     /// As the venue reported it; negative for a rebate.
     fee_quote: f64,
-    /// Whether it reached us after we sent a cancel for its order.
-    while_canceling: bool,
+    category: FillCategory,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -161,14 +215,15 @@ pub(crate) struct MarkoutHorizonSummary {
     pub(crate) fee_quote: f64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) net_markout_bps: Option<f64>,
-    pub(crate) while_canceling: CancelingMarkoutSummary,
+    /// Always every category. Their counts and sums add up to the fields above.
+    pub(crate) by_category: BTreeMap<FillCategory, MarkoutCategorySummary>,
 }
 
-/// The fills of a [`MarkoutHorizonSummary`] that reached us after we sent a
-/// cancel for their order.
+/// The fills of a [`MarkoutHorizonSummary`] in one category.
 #[derive(Clone, Debug, PartialEq, Serialize)]
-pub(crate) struct CancelingMarkoutSummary {
+pub(crate) struct MarkoutCategorySummary {
     pub(crate) num_fills: u64,
+    pub(crate) num_unmarked: u64,
     pub(crate) notional_quote: f64,
     pub(crate) markout_quote: f64,
     pub(crate) fee_quote: f64,
@@ -220,6 +275,7 @@ impl FillMarkouts {
             price,
             quantity,
             fee_quote,
+            liquidity,
             ..
         }) = &cycle.applied_order_event
         else {
@@ -234,7 +290,11 @@ impl FillMarkouts {
                 signed_quantity: signed_quantity(*side, *quantity),
                 price: *price,
                 fee_quote: *fee_quote,
-                while_canceling: cycle.filled_while_canceling,
+                category: FillCategory::new(
+                    *liquidity,
+                    order.time_in_force,
+                    cycle.filled_while_canceling,
+                ),
             };
             self.record(order.instrument.clone(), fill, mark);
         }
@@ -256,7 +316,7 @@ impl FillMarkouts {
             signed_quantity: signed_quantity(side, quantity),
             price,
             fee_quote,
-            while_canceling: false,
+            category: FillCategory::PassiveNotCanceling,
         };
         self.record(instrument, fill, mark_at_fill);
     }
@@ -339,8 +399,8 @@ impl FillMarkouts {
                         let fill = horizon.pending.pop_front().unwrap();
                         horizon.count(&fill, mark);
                     } else if event_ns > due_ns.saturating_add(tolerance_ns) {
-                        horizon.unmarked_fills += 1;
-                        horizon.pending.pop_front();
+                        let fill = horizon.pending.pop_front().unwrap();
+                        horizon.give_up(&fill);
                     } else {
                         break;
                     }
@@ -388,8 +448,8 @@ impl FillMarkouts {
                         break;
                     }
                     if now_ns > due_ns.saturating_add(tolerance_ns) {
-                        horizon.unmarked_fills += 1;
-                        horizon.pending.pop_front();
+                        let fill = horizon.pending.pop_front().unwrap();
+                        horizon.give_up(&fill);
                         continue;
                     }
                     let Some(mark) = *mark.get_or_insert_with(|| markout_mark(instrument)) else {
@@ -436,7 +496,7 @@ impl FillMarkouts {
                     {
                         horizon.count(&fill, mark);
                     } else {
-                        horizon.unmarked_fills += 1;
+                        horizon.give_up(&fill);
                     }
                 }
             }
@@ -461,22 +521,19 @@ impl FillMarkouts {
                 .zip(&markouts.horizons)
                 .map(|(&horizon_seconds, horizon)| {
                     let fills = &horizon.fills;
-                    let canceling = &horizon.while_canceling;
                     MarkoutHorizonSummary {
                         horizon_seconds,
                         num_fills: fills.num_fills,
-                        num_unmarked: horizon.unmarked_fills,
+                        num_unmarked: fills.num_unmarked,
                         notional_quote: fills.notional_quote,
                         markout_quote: fills.markout_quote,
                         fee_quote: fills.fee_quote,
                         net_markout_bps: fills.net_bps(),
-                        while_canceling: CancelingMarkoutSummary {
-                            num_fills: canceling.num_fills,
-                            notional_quote: canceling.notional_quote,
-                            markout_quote: canceling.markout_quote,
-                            fee_quote: canceling.fee_quote,
-                            net_markout_bps: canceling.net_bps(),
-                        },
+                        by_category: FillCategory::ALL
+                            .into_iter()
+                            .zip(&horizon.by_category)
+                            .map(|(category, fills)| (category, fills.category_summary()))
+                            .collect(),
                     }
                 })
                 .collect();
@@ -509,8 +566,8 @@ impl FillMarkouts {
                         break;
                     }
                     if now_ns > due_ns.saturating_add(tolerance_ns) {
-                        horizon.unmarked_fills += 1;
-                        horizon.pending.pop_front();
+                        let fill = horizon.pending.pop_front().unwrap();
+                        horizon.give_up(&fill);
                         continue;
                     }
                     let Some(mark) = *mark.get_or_insert_with(|| markout_mark(instrument)) else {
@@ -535,7 +592,7 @@ impl FillMarkouts {
     /// Fills no horizon could mark in time, for a caller reporting coverage.
     #[cfg(test)]
     fn unmarked_fills(&self) -> Vec<u64> {
-        self.fold_horizons(0, |total, horizon| total + horizon.unmarked_fills)
+        self.fold_horizons(0, |total, horizon| total + horizon.fills.num_unmarked)
     }
 
     /// `f` over every instrument's horizon, one total per horizon.
@@ -761,35 +818,70 @@ mod tests {
         assert_eq!(markouts.unmarked_fills(), [0; 10]);
     }
 
-    /// At every horizon, `while_canceling` is the part of the totals from
-    /// fills that reached us after a cancel, scored at the same marks.
     #[test]
-    fn fills_received_while_canceling_are_also_totaled_apart() {
+    fn each_fill_has_one_category() {
+        use FillCategory::*;
+        use FillLiquidity::{Aggressive, Passive, Unknown};
+        use TimeInForce::{Gtc, Ioc};
+        for (liquidity, time_in_force, not_canceling, canceling) in [
+            (Passive, Gtc, PassiveNotCanceling, PassiveCanceling),
+            (Unknown, Gtc, PassiveNotCanceling, PassiveCanceling),
+            // A cancel sent before the order arrived does not change why it took.
+            (Aggressive, Gtc, AggressiveGtc, AggressiveGtc),
+            (Aggressive, Ioc, AggressiveIoc, AggressiveIoc),
+            (Unknown, Ioc, AggressiveIoc, AggressiveIoc),
+        ] {
+            assert_eq!(FillCategory::new(liquidity, time_in_force, false), not_canceling);
+            assert_eq!(FillCategory::new(liquidity, time_in_force, true), canceling);
+        }
+        for (index, category) in FillCategory::ALL.into_iter().enumerate() {
+            assert_eq!(category as usize, index);
+        }
+    }
+
+    /// Each category totals its own fills at the same marks as the horizon, and
+    /// counts the ones the horizon never marked.
+    #[test]
+    fn each_horizon_is_split_by_fill_category() {
         let mut markouts = FillMarkouts::default();
-        for (while_canceling, price, fee_quote) in [(false, 2.0, 0.1), (true, 2.5, 0.2)] {
+        for (category, price, fee_quote) in [
+            (FillCategory::PassiveNotCanceling, 2.0, 0.1),
+            (FillCategory::PassiveCanceling, 2.5, 0.2),
+            (FillCategory::AggressiveIoc, 4.0, 0.4),
+        ] {
             let fill = MarkoutFill {
                 timestamp_ns: 0,
                 signed_quantity: 10.0,
                 price,
                 fee_quote,
-                while_canceling,
+                category,
             };
             markouts.record("A".into(), fill, Some(2.0));
         }
-        tick_through(&mut markouts, 0, 256 * SECOND, |_| Some(2.0));
+        // The simulation ends before the 128s and 256s horizons.
+        tick_through(&mut markouts, 0, 100 * SECOND, |_| Some(2.0));
+        markouts.finish_at_with(100 * SECOND, |_| Some(2.0));
 
         let summaries = markouts.per_instrument_summaries();
         for row in &summaries[&InstrumentId::from("A")] {
-            assert_eq!((row.num_fills, row.num_unmarked), (2, 0));
-            assert_eq!((row.notional_quote, row.markout_quote), (45.0, -5.0));
-            let canceling = &row.while_canceling;
-            assert_eq!(canceling.num_fills, 1);
-            assert_eq!(
-                (canceling.notional_quote, canceling.markout_quote),
-                (25.0, -5.0)
-            );
-            assert_eq!(canceling.fee_quote, 0.2);
-            assert!((canceling.net_markout_bps.unwrap() + 2_080.0).abs() < 1e-9);
+            let marked = row.horizon_seconds <= 64;
+            let counts = |fills: u64| if marked { (fills, 0) } else { (0, fills) };
+            assert_eq!((row.num_fills, row.num_unmarked), counts(3));
+            for (category, fills, notional, markout, fee, bps) in [
+                (FillCategory::PassiveNotCanceling, 1, 20.0, 0.0, 0.1, Some(-50.0)),
+                (FillCategory::PassiveCanceling, 1, 25.0, -5.0, 0.2, Some(-2_080.0)),
+                (FillCategory::AggressiveGtc, 0, 0.0, 0.0, 0.0, None),
+                (FillCategory::AggressiveIoc, 1, 40.0, -20.0, 0.4, Some(-5_100.0)),
+            ] {
+                let part = &row.by_category[&category];
+                assert_eq!((part.num_fills, part.num_unmarked), counts(fills));
+                let expected = if marked { (notional, markout, fee) } else { (0.0, 0.0, 0.0) };
+                assert_eq!((part.notional_quote, part.markout_quote, part.fee_quote), expected);
+                assert_eq!(
+                    part.net_markout_bps.map(f64::round),
+                    bps.filter(|_| marked)
+                );
+            }
         }
     }
 
