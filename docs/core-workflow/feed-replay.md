@@ -162,12 +162,12 @@ cargo run -q --release -p monte-market-data --bin feed_replay -- \
 
 ```text
 hour (UTC)        type     messages    min ms    median       p95       p99       max
-2026-12-11 01:00  book        16572      0.34      1.00      1.63      3.28     40.61
-2026-12-11 01:00  trade         120      3.64     36.19    114.68    146.77    222.71
+2026-12-11 01:00  book        16580      0.34      1.00      1.63      3.28     40.61
+2026-12-11 01:00  trade         124      3.64     36.19    114.68    146.77    222.71
 ```
 
-`--latency-csv` also writes one sample per second for
-[`RecordedVenue`](../concepts/execution-and-simulator-semantics.md#recorded-latency),
+`--latency-csv` also writes one sample per second, the message with the median
+delay, for [`RecordedVenue`](../concepts/execution-and-simulator-semantics.md#recorded-latency),
 to backtest with delays that vary as yours do. Before relying on it:
 
 - **It measures data coming in, not orders going out.** The file gives requests

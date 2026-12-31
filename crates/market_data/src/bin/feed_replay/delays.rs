@@ -16,12 +16,15 @@ enum Kind {
 
 #[derive(Debug, Default)]
 pub(crate) struct Delays {
-    /// The venue time of the latest message of each kind.
-    latest: BTreeMap<Kind, Timestamp>,
+    /// The latest venue time of the book.
+    latest_book: Option<Timestamp>,
+    /// The receive and venue time of the last message counted of each kind.
+    last: BTreeMap<Kind, (Timestamp, Timestamp)>,
     /// Delays in ns by receive hour, negative where the venue's clock is ahead.
     hours: BTreeMap<(u64, Kind), Vec<i64>>,
-    /// The same by receive second, both kinds together.
-    seconds: BTreeMap<u64, Vec<i64>>,
+    /// The same by receive second, both kinds together, each with when its
+    /// message was received.
+    seconds: BTreeMap<u64, Vec<(i64, Timestamp)>>,
 }
 
 impl Delays {
@@ -34,25 +37,30 @@ impl Delays {
         } else {
             Kind::Book
         };
-        self.record(kind, update.timestamp(), venue_ns);
+        let is_image = update.as_book_snapshot().is_some();
+        self.record(kind, is_image, update.timestamp(), venue_ns);
     }
 
-    /// Counts a message once. Book images that a recorder writes itself repeat
-    /// the venue time of the update before them, so they don't count. Neither
-    /// does the first message of a kind, which may be such an image.
-    fn record(&mut self, kind: Kind, received_ns: Timestamp, venue_ns: Timestamp) {
-        let Some(latest) = self.latest.insert(kind, venue_ns) else {
-            return;
-        };
-        if venue_ns == latest || (kind == Kind::Book && venue_ns < latest) {
-            self.latest.insert(kind, latest);
+    /// Counts a message once, however many levels or trades it carries. A full
+    /// book image counts only if it is newer than the book before it: those a
+    /// recorder writes itself repeat an older venue time. The first one may be
+    /// such an image, so it doesn't count either.
+    fn record(&mut self, kind: Kind, is_image: bool, received_ns: Timestamp, venue_ns: Timestamp) {
+        if kind == Kind::Book {
+            let latest = self.latest_book;
+            self.latest_book = latest.max(Some(venue_ns));
+            if is_image && latest.is_none_or(|latest| venue_ns <= latest) {
+                return;
+            }
+        }
+        if self.last.insert(kind, (received_ns, venue_ns)) == Some((received_ns, venue_ns)) {
             return;
         }
         let delay = received_ns as i64 - venue_ns as i64;
         let hour = received_ns / NS_PER_HOUR;
         self.hours.entry((hour, kind)).or_default().push(delay);
         let second = received_ns / NS_PER_SECOND;
-        self.seconds.entry(second).or_default().push(delay);
+        self.seconds.entry(second).or_default().push((delay, received_ns));
     }
 
     /// A table by hour, then over the whole window.
@@ -86,9 +94,9 @@ impl Delays {
         Ok(out)
     }
 
-    /// Write `RecordedVenue` samples, one per second and leg: the median delay
-    /// for responses, and the same delay for requests, which a recording
-    /// cannot measure.
+    /// Write `RecordedVenue` samples, one per second and leg: the message with
+    /// the median delay for responses, and the same delay for requests, which a
+    /// recording cannot measure.
     pub(crate) fn write_latency_csv(&self, path: &Path) -> Result<()> {
         std::fs::write(path, self.latency_csv()?)
             .with_context(|| format!("failed to write {}", path.display()))
@@ -96,14 +104,14 @@ impl Delays {
 
     fn latency_csv(&self) -> Result<String> {
         let mut out = String::from("leg,departure_ns,latency_ns\n");
-        for (second, delays) in &self.seconds {
-            let mut delays = delays.clone();
-            delays.sort_unstable();
-            let delay = u64::try_from(percentile(&delays, 50)).context(
+        for messages in self.seconds.values() {
+            let mut messages = messages.clone();
+            messages.sort_unstable();
+            let (delay, received_ns) = percentile(&messages, 50);
+            let delay = u64::try_from(delay).context(
                 "messages arrived before the venue stamped them, so the recorder's clock was \
                  behind the venue's and these delays can't be replayed",
             )?;
-            let received_ns = second * NS_PER_SECOND;
             for leg in ["alo_submit", "non_alo_submit", "cancel"] {
                 writeln!(out, "{leg},{received_ns},{delay}")?;
             }
@@ -132,7 +140,7 @@ fn row(label: &str, kind: Kind, delays: &mut [i64]) -> String {
 }
 
 /// The nearest-rank percentile of `sorted`, which must not be empty.
-fn percentile(sorted: &[i64], percent: usize) -> i64 {
+fn percentile<T: Copy>(sorted: &[T], percent: usize) -> T {
     sorted[(sorted.len() * percent).div_ceil(100).max(1) - 1]
 }
 
@@ -143,12 +151,15 @@ mod tests {
     const MS: u64 = 1_000_000;
     const HOUR: u64 = 500_000 * NS_PER_HOUR;
 
-    fn delays(messages: &[(Kind, u64, i64)]) -> Delays {
+    const IMAGE: bool = true;
+    const UPDATE: bool = false;
+
+    fn delays(messages: &[(Kind, bool, u64, i64)]) -> Delays {
         let mut delays = Delays::default();
-        for &(kind, received_ms, delay_ms) in messages {
+        for &(kind, is_image, received_ms, delay_ms) in messages {
             let received = HOUR + received_ms * MS;
             let venue = received as i64 - delay_ms * MS as i64;
-            delays.record(kind, received, venue as u64);
+            delays.record(kind, is_image, received, venue as u64);
         }
         delays
     }
@@ -156,31 +167,35 @@ mod tests {
     #[test]
     fn each_message_counts_once_in_the_hour_it_arrived() {
         let delays = delays(&[
-            // The first of each kind only sets where to start.
-            (Kind::Book, 0, 5_000),
-            (Kind::Trade, 1, 90),
-            (Kind::Book, 1_000, 80),
+            // The first image only sets where to start.
+            (Kind::Book, IMAGE, 0, 5_000),
+            // Two levels of one message.
+            (Kind::Book, UPDATE, 1_000, 80),
+            (Kind::Book, UPDATE, 1_000, 80),
             // The recorder's own image of that book, then one of an older one.
-            (Kind::Book, 60_000, 59_080),
-            (Kind::Book, 60_001, 59_500),
-            // Trades can arrive out of order.
-            (Kind::Trade, 5_000, 4_950),
-            (Kind::Trade, 5_001, 4_970),
-            (Kind::Book, 3_600_000, 100),
+            (Kind::Book, IMAGE, 60_000, 59_080),
+            (Kind::Book, IMAGE, 60_001, 59_500),
+            // A venue's image is newer than the book before it.
+            (Kind::Book, IMAGE, 61_000, 70),
+            // Trades can arrive out of order, or share a venue time.
+            (Kind::Trade, UPDATE, 5_000, 50),
+            (Kind::Trade, UPDATE, 5_001, 90),
+            (Kind::Trade, UPDATE, 5_002, 91),
+            (Kind::Book, UPDATE, 3_600_000, 100),
         ]);
         let ms = |hour, kind| -> Vec<i64> {
             let delays = &delays.hours[&(HOUR / NS_PER_HOUR + hour, kind)];
             delays.iter().map(|delay| delay / MS as i64).collect()
         };
-        assert_eq!(ms(0, Kind::Book), [80]);
-        assert_eq!(ms(0, Kind::Trade), [4_950, 4_970]);
+        assert_eq!(ms(0, Kind::Book), [80, 70]);
+        assert_eq!(ms(0, Kind::Trade), [50, 90, 91]);
         assert_eq!(ms(1, Kind::Book), [100]);
     }
 
     #[test]
     fn the_report_gives_nearest_rank_percentiles() {
-        let messages: Vec<_> = (0..=100)
-            .map(|index| (Kind::Book, 1_000 * (index + 1), index as i64))
+        let messages: Vec<_> = (1..=100)
+            .map(|index| (Kind::Book, UPDATE, 1_000 * index, index as i64))
             .collect();
         let report = delays(&messages).report().unwrap();
         let all: Vec<_> = report.lines().last().unwrap().split_whitespace().collect();
@@ -194,14 +209,14 @@ mod tests {
     }
 
     #[test]
-    fn latency_samples_are_the_median_delay_of_each_second() {
+    fn latency_samples_are_the_message_with_the_median_delay_of_each_second() {
         let delays = delays(&[
-            (Kind::Book, 0, 1),
-            (Kind::Book, 2_000, 80),
-            (Kind::Book, 2_300, 90),
-            (Kind::Book, 2_600, 200),
+            (Kind::Book, UPDATE, 2_200, 80),
+            (Kind::Book, UPDATE, 2_300, 90),
+            (Kind::Book, UPDATE, 2_600, 200),
         ]);
-        let at = HOUR + 2_000 * MS;
+        // When it was really received, so a run shorter than a second has it.
+        let at = HOUR + 2_300 * MS;
         assert_eq!(
             delays.latency_csv().unwrap(),
             format!(
@@ -215,7 +230,7 @@ mod tests {
 
     #[test]
     fn a_clock_behind_the_venue_is_reported_and_not_replayed() {
-        let messages = [(Kind::Book, 0, 1), (Kind::Book, 2_000, -5)];
+        let messages = [(Kind::Book, UPDATE, 2_000, -5)];
         assert!(delays(&messages).latency_csv().is_err());
         let report = delays(&messages).report().unwrap();
         assert!(report.contains("warning: 1 messages"), "{report}");
