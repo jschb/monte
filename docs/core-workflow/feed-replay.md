@@ -25,6 +25,7 @@ Other tools: [Choosing A Tool](#choosing-a-tool).
 - [Quick Start](#quick-start)
 - [Event Filters](#event-filters)
 - [Reading Output](#reading-output)
+- [Measure Feed Delay](#measure-feed-delay)
 - [Data And Config](#data-and-config)
 - [Choosing A Tool](#choosing-a-tool)
 - [Troubleshooting](#troubleshooting)
@@ -144,6 +145,43 @@ book instrument=KURU2.MONUSDC top_10:
   - KURU2 trades also print `trade_id` and `maker_fee_quote`.
   - Level updates with on-chain attributes print `block_number`,
     `transaction_index`, `log_index`, and `transaction_hash`.
+
+## Measure Feed Delay
+
+`--delays` prints, for each hour, how long messages took to reach the recorder
+after the venue stamped them:
+
+```sh
+cargo run -q --release -p monte-market-data --bin feed_replay -- \
+  --instrument LIGHTER.DOGEUSDCP \
+  --date 2026-12-11 \
+  --start-time 01:00 \
+  --stop-time 02:00 \
+  --delays --latency-csv latency.csv
+```
+
+```text
+hour (UTC)        type     messages    min ms    median       p95       p99       max
+2026-12-11 01:00  book        16572      0.34      1.00      1.63      3.28     40.61
+2026-12-11 01:00  trade         120      3.64     36.19    114.68    146.77    222.71
+```
+
+`--latency-csv` also writes one sample per second for
+[`RecordedVenue`](../concepts/execution-and-simulator-semantics.md#recorded-latency),
+to backtest with delays that vary as yours do. Before relying on it:
+
+- **It measures data coming in, not orders going out.** The file gives requests
+  the same delay as responses, and leaves out the venue's processing time. Use
+  your own order timestamps when you have them.
+- **Record where you will trade.** A recording from Tokyo gives the delay to
+  Tokyo.
+- **Check the clock.** An error in the recorder's clock adds to every delay. If
+  messages seem to arrive before the venue stamped them, the command warns, and
+  it writes no file if that happens for most messages in a second.
+- **Book and trade delays can differ,** because a venue may stamp or send them
+  at different steps. In this example, recorded near the venue, the median
+  trade took about 35 ms longer than the median book update.
+- **It needs venue times.** On-chain recordings, and some venues, have none.
 
 ## Data And Config
 

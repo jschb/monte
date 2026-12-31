@@ -1,5 +1,6 @@
 use crate::{
     cli::Args,
+    delays::Delays,
     filter::{EventTypeMatch, FeedBbo},
     output::{print_packet_boundary, print_replay_update},
     time::{format_timestamp, format_timestamp_pair, timestamp_u64},
@@ -7,7 +8,9 @@ use crate::{
 };
 use monte_core::{InstrumentId, Timestamp};
 use monte_engine::MarketDataEngine;
-use monte_market_data::replay::{HistoricalMarketDataReader, HistoricalReplayRun};
+use monte_market_data::replay::{
+    CONTINUOUS_REPLAY_WINDOW_NS, HistoricalMarketDataReader, HistoricalReplayRun,
+};
 use monte_signals::SignalRegistry;
 use anyhow::{Result, anyhow, bail};
 
@@ -53,6 +56,9 @@ impl FeedReplay {
             format_timestamp(self.start_ns),
             format_timestamp(self.stop_ns)
         );
+        if self.args.delays {
+            return self.print_delays();
+        }
 
         let mut printed_packet_index = 0usize;
         let mut in_range_update_count = 0usize;
@@ -115,6 +121,26 @@ impl FeedReplay {
             );
         }
 
+        Ok(())
+    }
+
+    fn print_delays(&self) -> Result<()> {
+        let mut delays = Delays::default();
+        let mut packets =
+            (self.replay).load_continuous_packet_stream(CONTINUOUS_REPLAY_WINDOW_NS)?;
+        for packet in packets.by_ref() {
+            for update in packet.updates() {
+                if (self.start_ns..self.stop_ns).contains(&update.timestamp()) {
+                    delays.observe(update);
+                }
+            }
+        }
+        packets.take_error()?;
+        print!("{}", delays.report()?);
+        if let Some(path) = &self.args.latency_csv {
+            delays.write_latency_csv(path)?;
+            println!("wrote {}", path.display());
+        }
         Ok(())
     }
 }
