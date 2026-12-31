@@ -84,3 +84,28 @@ test("fill races and post-only crosses are not counted, other rejects are", () =
     ["error", undefined],
   ]) assert.equal(counted(kind, reason), 1, `${kind} ${reason}`);
 });
+
+test("a refused modify's rolled-back cancel counts only if the modify does", () => {
+  const counted = (...lines) => {
+    const context = page();
+    context.applyStrategyLog({
+      strategy_id: "a", lines: lines.map(line => ({ level: "error", ...line })),
+    });
+    return count(context, "a");
+  };
+  const rollback = internal_order_id => ({
+    kind: "cancel_reject", reject_reason: "batch_rolled_back", internal_order_id,
+  });
+  const modify = (reject_reason, replaces_order_id) => ({
+    kind: "modify_reject", reject_reason, internal_order_id: "new", replaces_order_id,
+  });
+  const cross = modify("post_only_would_cross", "old");
+  assert.equal(counted(rollback("old"), cross), 0);
+  assert.equal(counted(cross, rollback("old")), 0, "either order");
+  assert.equal(counted(rollback("old"), modify("venue_error", "old")), 2);
+  assert.equal(counted(rollback("other"), cross), 1, "another order's rollback");
+  assert.equal(counted(rollback("old")), 1, "no modify to explain it");
+  assert.equal(counted({ ...rollback("old"), reject_reason: "venue_error" }, cross), 1);
+  assert.equal(counted(rollback(undefined), modify("post_only_would_cross", undefined)), 1,
+    "missing IDs do not match");
+});

@@ -75,6 +75,19 @@ function countsAsError(line) {
   if (FILL_RACE_KINDS.has(line.kind) && FILL_RACE_REASONS.has(line.reject_reason)) return false;
   return !(POST_ONLY_KINDS.has(line.kind) && line.reject_reason === "post_only_would_cross");
 }
+
+// A venue that leaves the old order resting when it refuses a modify also
+// rejects the cancel half, as `batch_rolled_back` on the old order. Both lines
+// come in one update, so that one counts only if the modify's own reject does.
+function countErrors(lines) {
+  const uncountedModifyParents = new Set(lines
+    .filter(line => line.kind === "modify_reject" && line.replaces_order_id && !countsAsError(line))
+    .map(line => line.replaces_order_id));
+  return lines.filter(line => countsAsError(line) && !(
+    line.kind === "cancel_reject" && line.reject_reason === "batch_rolled_back"
+      && uncountedModifyParents.has(line.internal_order_id)
+  )).length;
+}
 const strategyControlDrafts = new Map();
 const strategyControlBusy = new Set();
 const strategyDetailsOpen = new Map();
@@ -1437,7 +1450,7 @@ window.addEventListener("resize", () => {
 function applyStrategyLog(update) {
   const lines = update.lines || [];
   if (update.strategy_id !== logStrategyId) {
-    const errors = lines.filter(countsAsError).length;
+    const errors = countErrors(lines);
     if (errors > 0) {
       strategyErrorCounts.set(update.strategy_id,
         (strategyErrorCounts.get(update.strategy_id) || 0) + errors);
