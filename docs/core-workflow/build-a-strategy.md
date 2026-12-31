@@ -373,7 +373,7 @@ each hour, and how the total compares with how much those changes vary:
 
 ```python
 periods = result.summary["pnl_periods"]
-print(sum(periods["changes"]), periods["total_std"], periods["t_stat"])
+print(sum(periods["changes"]), periods["total_std"], periods.get("t_stat"))
 ```
 
 - **`total_std`** is the PnL volatility over the whole run: the standard deviation
@@ -381,7 +381,8 @@ print(sum(periods["changes"]), periods["total_std"], periods["t_stat"])
   $39 says more.
 - **`t_stat`** is the total divided by `total_std`. Below about 2, the PnL isn't
   statistically distinguishable from zero. If you tried many settings, the best
-  one needs a higher `t_stat`, because of selection bias.
+  one needs a higher `t_stat`, because of selection bias. It's left out when every
+  period changed by the same amount, as in a run without fills.
 - **Choose a period longer than most positions last,** and a run with at least 20
   to 30 of them. The formula assumes that one period says nothing about the next.
 - **To compare two strategies,** run them in one batch and look at the difference
@@ -392,7 +393,8 @@ from statistics import mean, stdev
 
 a, b = (batch.summary["strategies"][name]["pnl_periods"]["changes"] for name in ("a", "b"))
 gaps = [x - y for x, y in zip(a, b)]
-print(sum(gaps), mean(gaps) / stdev(gaps) * len(gaps) ** 0.5)
+spread = stdev(gaps)  # zero if both did exactly the same
+print(sum(gaps), mean(gaps) / spread * len(gaps) ** 0.5 if spread else None)
 ```
 
 A high `t_stat` doesn't make up for a simulator that is wrong. It only covers
@@ -400,8 +402,9 @@ how PnL varied within this run, so also
 [stress-test the simulator settings](#stress-test-simulator-settings) and test on
 days you didn't use to choose the strategy.
 
-A last period cut short by the end of the run is left out. Like `pnl`, the
-changes don't include gas or rewards.
+A last period cut short by the end of the run is left out. While an instrument has
+no valid mark, all positions are valued at the last marks from when each had one.
+Like `pnl`, the changes don't include gas or rewards.
 
 ### Compare strategies without drawdown limits
 

@@ -1,8 +1,11 @@
 //! How much a case's PnL changed in each period of the run, such as each hour,
 //! and how large its total is next to how much those changes vary.
+use super::summary::pnl_at_last_marks;
 use anyhow::{Result, ensure};
-use monte_core::Timestamp;
+use monte_core::{InstrumentId, Timestamp};
+use monte_strategy::{StrategyEngine, StrategyMetrics};
 use serde::Serialize;
+use std::collections::BTreeMap;
 
 /// The most periods a run may have.
 const MAX_PERIODS: u64 = 100_000;
@@ -43,9 +46,28 @@ impl PnlPeriods {
         })
     }
 
+    /// Records a strategy cycle. It has no `metrics` while an instrument has no
+    /// valid mark, but a fill or a settlement can still change the PnL then, so
+    /// it is taken at the last marks.
+    pub(crate) fn record_cycle(
+        &mut self,
+        at: Timestamp,
+        metrics: Option<StrategyMetrics>,
+        engine: &StrategyEngine,
+        last_marks: Option<&BTreeMap<InstrumentId, f64>>,
+        last_metrics: Option<StrategyMetrics>,
+    ) {
+        let pnl = metrics
+            .map(|metrics| metrics.pnl)
+            .or_else(|| pnl_at_last_marks(engine, last_marks, last_metrics));
+        if let Some(pnl) = pnl {
+            self.record(at, pnl);
+        }
+    }
+
     /// The PnL is `pnl` from `at` on. A period without a record, as when
     /// nothing changed it, ends with the PnL it began with.
-    pub(crate) fn record(&mut self, at: Timestamp, pnl: f64) {
+    fn record(&mut self, at: Timestamp, pnl: f64) {
         if !pnl.is_finite() {
             return;
         }

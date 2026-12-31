@@ -124,6 +124,13 @@ impl SimulationReplayHandler {
         }
     }
 
+    fn record_pnl_period(&mut self, at: Timestamp, metrics: Option<StrategyMetrics>) {
+        if let Some(periods) = &mut self.pnl_periods {
+            let marks = self.last_pnl_marks.as_ref();
+            periods.record_cycle(at, metrics, &self.runner.engine, marks, self.last_metrics);
+        }
+    }
+
     fn record_strategy_cycle(&mut self, timestamp: Timestamp, cycle: &StrategyEngineCycle) {
         #[cfg(feature = "profiling")]
         let record_start = profile_start(self.profile.enabled());
@@ -133,9 +140,9 @@ impl SimulationReplayHandler {
             &self.runner.engine.strategy,
             &mut self.last_metrics,
             &mut self.max_drawdown,
-            &mut self.pnl_periods,
             &mut self.state_records,
         );
+        self.record_pnl_period(timestamp, cycle.metrics);
         self.record_latest_pnl_mark_signals(cycle.pnl_mark_values.as_ref());
         count_order_requests(
             &cycle.order_requests,
@@ -226,9 +233,9 @@ impl SimulationReplayHandler {
             &self.runner.engine.strategy,
             &mut self.last_metrics,
             &mut self.max_drawdown,
-            &mut self.pnl_periods,
             &mut self.state_records,
         );
+        self.record_pnl_period(event_timestamp, cycle.metrics);
         self.record_latest_pnl_marks_from_engine();
         #[cfg(feature = "profiling")]
         record_profile_counter(&mut self.profile.record_order_event_cycle, record_start);
@@ -599,6 +606,13 @@ impl SimulationStrategyCase {
         )
     }
 
+    fn record_pnl_period(&mut self, at: Timestamp, metrics: Option<StrategyMetrics>) {
+        if let Some(periods) = &mut self.pnl_periods {
+            let marks = self.last_pnl_marks.as_ref();
+            periods.record_cycle(at, metrics, &self.runner.engine, marks, self.last_metrics);
+        }
+    }
+
     fn record_strategy_cycle(
         &mut self,
         timestamp: Timestamp,
@@ -612,9 +626,9 @@ impl SimulationStrategyCase {
             &self.runner.engine.strategy,
             &mut self.last_metrics,
             &mut self.max_drawdown,
-            &mut self.pnl_periods,
             &mut self.state_records,
         );
+        self.record_pnl_period(timestamp, cycle.metrics);
         // The engine has already resolved the marks, including any signal tail.
         // Warmup cycles can be empty even with valid snapshots.
         if let Some(marks) = cycle.pnl_mark_values.take() {
@@ -719,9 +733,9 @@ impl SimulationStrategyCase {
             &self.runner.engine.strategy,
             &mut self.last_metrics,
             &mut self.max_drawdown,
-            &mut self.pnl_periods,
             &mut self.state_records,
         );
+        self.record_pnl_period(event_timestamp, cycle.metrics);
         self.record_latest_pnl_marks_from(fair_values);
         Ok(())
     }

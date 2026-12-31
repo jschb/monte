@@ -2486,7 +2486,6 @@ mod tests {
             &runner.engine.strategy,
             &mut None,
             &mut None,
-            &mut None,
             &mut records,
         );
         assert_eq!(records[0].mode, StrategyMode::Stopped);
@@ -2495,7 +2494,6 @@ mod tests {
             2,
             None,
             &runner.engine.strategy,
-            &mut None,
             &mut None,
             &mut None,
             &mut records,
