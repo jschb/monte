@@ -1,18 +1,24 @@
 //! What a venue charges for orders beyond the quota that trading earns, as
 //! Lighter Premium and Hyperliquid do. The spec gives each venue's rates, and
 //! the summary reports the cost apart from `pnl`. It never refuses an order.
+use super::spec::{AccountTypeSpec, SimulatorSpec};
 use anyhow::{Result, ensure};
 use monte_core::{InstrumentId, Timestamp};
-use monte_simulator::{VenueActivity, VenueActivityKind};
+use monte_simulator::{
+    MultiInstrumentOrderBookExchangeSimulator, VenueActivity, VenueActivityKind,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// One venue's rates. All of its instruments share one quota.
-#[derive(Clone, Copy, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct OrderQuotaSpec {
     /// Quota earned per unit of quote traded, maker or taker.
     earned_per_quote: f64,
+    /// Replaces `earned_per_quote` for the instruments it lists.
+    #[serde(default)]
+    earned_per_quote_by_instrument: BTreeMap<InstrumentId, f64>,
     /// What one more unit of quota costs, in quote.
     price_quote: f64,
     /// The quota held at the start of the run.
@@ -26,9 +32,16 @@ pub(crate) struct OrderQuotaSpec {
     count_cancels: bool,
 }
 
+impl OrderQuotaSpec {
+    fn earned_per_quote(&self, instrument: &InstrumentId) -> f64 {
+        (self.earned_per_quote_by_instrument.get(instrument))
+            .map_or(self.earned_per_quote, |&rate| rate)
+    }
+}
+
 pub(crate) type OrderQuotaSpecs = BTreeMap<String, OrderQuotaSpec>;
 
-/// Check every entry's rates, and that its venue is simulated.
+/// Check every entry's rates, and that its venue and instruments are simulated.
 pub(crate) fn check_order_quota(
     specs: &OrderQuotaSpecs,
     simulated: &BTreeSet<&InstrumentId>,
@@ -46,6 +59,17 @@ pub(crate) fn check_order_quota(
             ensure!(
                 value.is_finite() && value >= 0.0,
                 "order_quota.{venue}.{name} must be finite and not negative, not {value}"
+            );
+        }
+        for (instrument, rate) in &spec.earned_per_quote_by_instrument {
+            let field = format!("order_quota.{venue}.earned_per_quote_by_instrument.{instrument}");
+            ensure!(
+                venue_of(instrument) == venue && simulated.contains(instrument),
+                "{field} is not a simulated instrument of {venue}"
+            );
+            ensure!(
+                rate.is_finite() && *rate >= 0.0,
+                "{field} must be finite and not negative, not {rate}"
             );
         }
         if let Some(seconds) = spec.free_every_s {
@@ -101,48 +125,66 @@ impl VenueQuota<'_> {
         self.left = (self.left - 1.0).max(0.0);
     }
 
-    fn trade(&mut self, quote: f64) {
-        let earned = quote * self.spec.earned_per_quote;
+    fn trade(&mut self, instrument: &InstrumentId, quote: f64) {
+        let earned = quote * self.spec.earned_per_quote(instrument);
         self.totals.earned += earned;
         self.left += earned;
     }
 }
 
-/// The quota a case used at each venue the spec lists, from what its requests
+/// The quota a case used at each venue the spec lists. Lighter's Standard
+/// accounts have no quota, so their orders cost nothing.
+pub(crate) fn case_order_quota(
+    specs: &OrderQuotaSpecs,
+    simulators: &[SimulatorSpec],
+    venue: &MultiInstrumentOrderBookExchangeSimulator,
+) -> BTreeMap<String, OrderQuotaSummary> {
+    let standard: BTreeSet<&InstrumentId> = (simulators.iter())
+        .filter(|simulator| simulator.account_type == Some(AccountTypeSpec::Standard))
+        .map(|simulator| &simulator.instrument)
+        .collect();
+    let activity = (venue.activity()).filter(|(instrument, _)| !standard.contains(instrument));
+    order_quota_summaries(specs, activity)
+}
+
+/// The quota used at each venue the spec lists, from what its requests
 /// and fills were there. The venue's own times decide what a fill can pay for,
 /// so it counts before the strategy hears of it.
-pub(crate) fn order_quota_summaries<'a>(
+fn order_quota_summaries<'a>(
     specs: &OrderQuotaSpecs,
     activity: impl Iterator<Item = (&'a InstrumentId, &'a [VenueActivity])>,
 ) -> BTreeMap<String, OrderQuotaSummary> {
-    let mut by_venue: BTreeMap<&str, Vec<VenueActivity>> = BTreeMap::new();
+    let mut by_venue: BTreeMap<&str, Vec<(&InstrumentId, VenueActivity)>> = BTreeMap::new();
     for (instrument, activity) in activity {
         let venue = by_venue.entry(venue_of(instrument)).or_default();
-        venue.extend_from_slice(activity);
+        venue.extend(activity.iter().map(|&activity| (instrument, activity)));
     }
     (specs.iter())
         .map(|(venue, spec)| {
             let mut activity = by_venue.remove(venue.as_str()).unwrap_or_default();
             // At one time, a fill can only pay for what was sent after it.
-            activity.sort_by_key(|activity| (activity.at, activity.sequence));
+            activity.sort_by_key(|(_, activity)| (activity.at, activity.sequence));
             (venue.clone(), order_quota_summary(spec, &activity))
         })
         .collect()
 }
 
-fn order_quota_summary(spec: &OrderQuotaSpec, activity: &[VenueActivity]) -> OrderQuotaSummary {
+fn order_quota_summary(
+    spec: &OrderQuotaSpec,
+    activity: &[(&InstrumentId, VenueActivity)],
+) -> OrderQuotaSummary {
     let mut quota = VenueQuota {
         spec,
         left: spec.starting,
         last_free: None,
         totals: OrderQuotaSummary::default(),
     };
-    for activity in activity {
+    for (instrument, activity) in activity {
         match activity.kind {
             VenueActivityKind::Order => quota.request(activity.at),
             VenueActivityKind::Cancel if spec.count_cancels => quota.request(activity.at),
             VenueActivityKind::Cancel => {}
-            VenueActivityKind::Fill { quote } => quota.trade(quote),
+            VenueActivityKind::Fill { quote } => quota.trade(instrument, quote),
         }
     }
     quota.totals.cost_quote = quota.totals.bought * spec.price_quote;
@@ -226,6 +268,20 @@ mod tests {
         assert_eq!(summary(spec, &activity), expected);
     }
 
+    #[test]
+    fn instruments_earn_at_their_own_rates_into_one_quota() {
+        let spec = json!({
+            "earned_per_quote": 0.5,
+            "earned_per_quote_by_instrument": {DOGE: 1},
+            "price_quote": 1
+        });
+        let doge = [(1, Fill { quote: 2.0 }), (2, Order), (2, Order)];
+        // The two orders above leave none of DOGE's quota, so these use BTC's.
+        let btc = [(1, Fill { quote: 2.0 }), (3, Order), (3, Order)];
+        let totals = summary(spec, &[(DOGE, &doge), ("LIGHTER.BTCUSDCP", &btc)]);
+        assert_eq!((totals.earned, totals.used, totals.bought), (3.0, 4, 1.0));
+    }
+
     /// The strategy sends an order after a fill at the venue, but before it
     /// hears of the fill.
     #[test]
@@ -284,6 +340,19 @@ mod tests {
             let mut spec = json!({"earned_per_quote": 1, "price_quote": 0.0005});
             spec[field] = json!(value);
             assert!(error("LIGHTER", spec).contains(&format!("order_quota.LIGHTER.{field}")));
+        }
+        for (instrument, rate, expected) in [
+            (DOGE, -1.0, "must be finite and not negative"),
+            ("LIGHTER.BTCUSDCP", 1.0, "is not a simulated instrument of LIGHTER"),
+            ("BYBIT.DOGEUSDTP", 1.0, "is not a simulated instrument of LIGHTER"),
+        ] {
+            let spec = json!({
+                "earned_per_quote": 1,
+                "earned_per_quote_by_instrument": {instrument: rate},
+                "price_quote": 0.0005
+            });
+            let error = error("LIGHTER", spec);
+            assert!(error.contains(instrument) && error.contains(expected), "{error}");
         }
         let none = order_quota_summaries(&BTreeMap::new(), std::iter::empty());
         assert_eq!(total_quota_cost(&none), None);

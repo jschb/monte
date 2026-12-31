@@ -300,7 +300,7 @@ class StrategySimulationBatch:
     #: instruments pay none. See the config schema's Gas section.
     gas: Mapping[str, Mapping[str, Any]] = field(default_factory=dict)
     #: What each listed venue charges for orders beyond the quota trading earns:
-    #: ``{"LIGHTER": {"earned_per_quote": 1, "price_quote": 0.0005,
+    #: ``{"LIGHTER": {"earned_per_quote": 0.5, "price_quote": 0.0005,
     #: "free_every_s": 15}}``. Reported as ``order_quota_quote``, outside
     #: ``pnl``. See the config schema's Order quota section.
     order_quota: Mapping[str, Mapping[str, Any]] = field(default_factory=dict)
@@ -487,7 +487,7 @@ class StrategySimulation:
     #: instruments pay none. See the config schema's Gas section.
     gas: Mapping[str, Mapping[str, Any]] = field(default_factory=dict)
     #: What each listed venue charges for orders beyond the quota trading earns:
-    #: ``{"LIGHTER": {"earned_per_quote": 1, "price_quote": 0.0005,
+    #: ``{"LIGHTER": {"earned_per_quote": 0.5, "price_quote": 0.0005,
     #: "free_every_s": 15}}``. Reported as ``order_quota_quote``, outside
     #: ``pnl``. See the config schema's Order quota section.
     order_quota: Mapping[str, Mapping[str, Any]] = field(default_factory=dict)

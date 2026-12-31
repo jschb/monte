@@ -16,7 +16,7 @@ use super::{
         LookaheadReplayHandler, SimulatorLookaheadCursor, run_replay_with_simulator_lookahead,
         run_streaming_replay_with_venue_time,
     },
-    order_quota::{order_quota_summaries, total_quota_cost},
+    order_quota::{case_order_quota, total_quota_cost},
     output::SimulationPostTradeSink,
     spec::{SimulationSpec, SimulationStrategyCaseSpec},
     summary::{
@@ -290,7 +290,8 @@ fn run_single_simulation(
         .maker_rewards
         .as_ref()
         .map(|rewards| rewards.quote(&handler.runner.venue));
-    summary.order_quota = order_quota_summaries(&spec.order_quota, handler.runner.venue.activity());
+    summary.order_quota =
+        case_order_quota(&spec.order_quota, &case.simulators, &handler.runner.venue);
     summary.order_quota_quote = total_quota_cost(&summary.order_quota);
     let rewards = &handler.runner.post_trade_sink.holder_rewards;
     summary.holder_rewards_quote = rewards.as_ref().map(HolderRewards::total_quote);
@@ -640,7 +641,8 @@ fn run_multi_simulation(
                 .maker_rewards
                 .as_ref()
                 .map(|rewards| rewards.quote(&case.runner.venue));
-            summary.order_quota = order_quota_summaries(&spec.order_quota, case.runner.venue.activity());
+            summary.order_quota =
+                case_order_quota(&spec.order_quota, &case_spec.simulators, &case.runner.venue);
             summary.order_quota_quote = total_quota_cost(&summary.order_quota);
             let rewards = &case.runner.post_trade_sink.holder_rewards;
             summary.holder_rewards_quote = rewards.as_ref().map(HolderRewards::total_quote);
@@ -1995,7 +1997,7 @@ mod tests {
     }
 
     #[test]
-    fn per_case_lighter_account_types_charge_different_fees_in_one_batch() {
+    fn per_case_lighter_account_types_charge_different_fees_and_quota_in_one_batch() {
         use std::path::Path;
         use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -2051,6 +2053,8 @@ mod tests {
         batch_spec.as_object_mut().unwrap().remove("output");
         batch_spec.as_object_mut().unwrap().remove("simulator");
         batch_spec["simulators"] = json!([standard_sim.clone()]);
+        batch_spec["order_quota"] =
+            json!({"LIGHTER": {"earned_per_quote": 0, "price_quote": 0.0005}});
         batch_spec["strategy_cases"] = json!([
             {
                 "name": "standard",
@@ -2096,6 +2100,11 @@ mod tests {
             (std_pnl - prem_pnl).abs() > 1e-6,
             "expected different PnL for standard ({std_pnl}) vs premium ({prem_pnl})"
         );
+        // Only Premium has a volume quota to pay for.
+        let quota_cost =
+            |case: &str| summary_json["strategies"][case]["order_quota_quote"].as_f64().unwrap();
+        assert_eq!(quota_cost("standard"), 0.0);
+        assert!(quota_cost("premium") > 0.0);
 
         std::fs::remove_dir_all(scratch).unwrap();
     }

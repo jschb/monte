@@ -555,6 +555,18 @@ class StrategySimulationTests(unittest.TestCase):
         self.assertNotIn("order_quota", simulation.to_dict())
         quota = {"KURU2": {"earned_per_quote": 1, "price_quote": 0.0005}}
         self.assertEqual(replace(simulation, order_quota=quota).to_dict()["order_quota"], quota)
+        for name in ("KURU.MONUSDC", "KURU1.MONUSDC"):
+            quota = {
+                "KURU1": {
+                    "earned_per_quote": 1,
+                    "earned_per_quote_by_instrument": {name: 0.5},
+                    "price_quote": 0.0005,
+                }
+            }
+            payload = replace(simulation, order_quota=quota).to_dict()["order_quota"]
+            self.assertEqual(
+                payload["KURU1"]["earned_per_quote_by_instrument"], {"KURU1.MONUSDC": 0.5}
+            )
 
     def test_fee_overrides_replace_an_instrument_s_default_fees(self) -> None:
         """At zero fees the aggressor fixture pays nothing, and makes what it

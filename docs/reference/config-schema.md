@@ -529,29 +529,37 @@ but not both.
 
 Some venues let you send only as many orders as your trading earns, and sell you
 more. A strategy that reprices often can spend more on orders than it makes.
-Set `order_quota` to see what that would cost. For example, for a strategy on
-Lighter markets that earn 1 quota per USDC traded:
+Set `order_quota` to see what that would cost. For example, on Lighter
+trading earns 1 quota per 2 USDC by default, and 1 per USDC on DOGE:
 
 ```json
 "order_quota": {
-  "LIGHTER": {"earned_per_quote": 1, "price_quote": 0.0005, "free_every_s": 15}
+  "LIGHTER": {
+    "earned_per_quote": 0.5,
+    "earned_per_quote_by_instrument": {"LIGHTER.DOGEUSDCP": 1},
+    "price_quote": 0.0005,
+    "free_every_s": 15
+  }
 }
 ```
 
 | Field | Default | Meaning |
 | --- | --- | --- |
 | `earned_per_quote` | required | Quota earned per unit of quote currency traded, as maker or taker. |
+| `earned_per_quote_by_instrument` | None | Map of instrument to the rate it earns at instead of `earned_per_quote`. Each must be a simulated instrument of the venue. |
 | `price_quote` | required | The price of one more unit of quota, in the quote currency. |
 | `starting` | `0` | The quota held when the run starts. Leave it at 0 to see what the strategy costs once the starting quota is gone. |
 | `free_every_s` | None | One request in every this many seconds needs no quota. |
 | `count_cancels` | `false` | Whether a cancel uses quota too. A new order or a modify always uses 1. |
 
-- **One quota per venue:** all of a venue's instruments share it. If they earn at
-  different rates, give the lowest, which overstates the cost.
+- **One quota per venue:** all of a venue's instruments share it, even if they earn
+  at different rates.
 - **Bought as needed:** when none is left as a request reaches the venue, its quota
   is bought at once. Quota earned later doesn't pay for it.
 - **On the venue's clock:** a fill earns quota when it happens at the venue, even if
   the Strategy hasn't heard of it yet.
+- **No quota on Lighter Standard:** instruments with `account_type` `"standard"` cost
+  nothing, so a batch can compare account types.
 - **Cost only:** it never refuses or delays an order.
 
 Each venue's rates are on its page: [Lighter](../venues/order-entry/lighter.md)
