@@ -3997,6 +3997,57 @@ fn grouped_fill_is_accounted_once_without_assigning_a_modify() {
     }
 }
 
+/// A fill that matches several modifies counts as canceling only if we were
+/// canceling every one of them. The newest one of a chain is still wanted.
+#[test]
+fn grouped_fill_was_canceling_only_if_every_candidate_was() {
+    let instrument = "HYPERLIQUID.BTCUSDCP";
+    for (candidates, expected) in [([2, 3], true), ([2, 4], false)] {
+        let mut manager = live_bid_on(instrument);
+        // Orders 2, 3 and 4, at prices the venue cannot tell apart.
+        for price in [99.4, 99.4_f64.next_up(), 99.4] {
+            manager
+                .apply_intents([modify_bid_on(instrument, price)], 120)
+                .unwrap();
+        }
+        let candidates =
+            candidates.map(|i| InternalOrderId::from(format!("Strategy:test|Quoter:q1|buy|{i}")));
+        let quantity = manager.live_order(&candidates[0]).unwrap().quantity / 4.0;
+        let trade = |fill_id: &str| GroupFill {
+            candidates: candidates.to_vec(),
+            venue_order_id: "88".into(),
+            fill_id: fill_id.into(),
+            liquidity: FillLiquidity::Passive,
+            price: 99.4,
+            side: Side::Buy,
+            quantity,
+            fee_quote: 0.0,
+            transaction_hash: None,
+        };
+        let first = trade("first").into_event(126);
+        let record = first.internal_order_id().clone();
+        manager.apply_order_event(first).unwrap().unwrap();
+        assert_eq!(manager.live_order(&record).unwrap().filled_while_canceling, expected);
+
+        // Canceling the newest one too does not change the answer.
+        let cancel = OrderIntent::Cancel {
+            actor_id: ActorId::from("Quoter:q1"),
+            instrument: InstrumentId::from(instrument),
+            side: Side::Buy,
+        };
+        manager.apply_intents([cancel], 127).unwrap();
+        let newest = InternalOrderId::from("Strategy:test|Quoter:q1|buy|4");
+        assert_eq!(status(&manager, &newest), OrderStatus::PendingSubmitAndCancel);
+        manager
+            .apply_order_event(trade("second").into_event(128))
+            .unwrap()
+            .unwrap();
+        let record = manager.live_order(&record).unwrap();
+        assert_eq!(record.filled_quantity, quantity * 2.0);
+        assert_eq!(record.filled_while_canceling, expected);
+    }
+}
+
 #[test]
 fn late_ack_after_pre_ack_cancel_was_accepted_changes_nothing() {
     let mut manager = OrderManager::new("Strategy:test");

@@ -367,8 +367,10 @@ fn apply_fill_after_cancel(
     order.fill_ids.insert(fill_id);
     order.filled_quantity += quantity;
     order.fee_quote += fee_quote;
-    // Once expired, it depends on what the order was before.
-    order.filled_while_canceling |= order.status == OrderStatus::Canceled;
+    // Once expired, it depends on what the order was before. The record of an
+    // ambiguous fill is created canceled, so it keeps what its candidates were.
+    order.filled_while_canceling |=
+        order.status == OrderStatus::Canceled && order.group_members.is_none();
     order.updated_timestamp = timestamp;
     Ok(true)
 }

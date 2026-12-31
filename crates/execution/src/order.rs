@@ -57,6 +57,9 @@ pub struct LiveOrder {
     /// Whether the latest fill reached us after we sent a cancel, or a modify
     /// replacing this order. An order that expires sets it for the fills still
     /// to come. Read it as each fill is applied, since the next changes it.
+    ///
+    /// A fill that matches several modifies sets it only if we were canceling
+    /// all of them at the first such fill, and later ones keep that answer.
     pub filled_while_canceling: bool,
     pub created_timestamp: Timestamp,
     pub updated_timestamp: Timestamp,
