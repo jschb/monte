@@ -247,7 +247,10 @@ struct SharedVenueState {
     sequence_number: i64,
     emitted_opening_seed: bool,
     next_image_ns: i64,
-    min_book_received_ns: Option<i64>,
+    /// Receive time of the last message that changed the book. Files can list a
+    /// message after one received later, so a later message never gets an
+    /// earlier time: replay needs rows in receive order.
+    last_book_received_ns: i64,
     /// Venue time of the last message in `book`. Images of the book carry it,
     /// so they don't move venue-time replay ahead to the collector's clock.
     last_book_venue_ns: i64,
@@ -302,7 +305,7 @@ impl SharedVenueState {
             sequence_number: 0,
             emitted_opening_seed: false,
             next_image_ns: next_utc_minute_after(config.write_start_ns),
-            min_book_received_ns: None,
+            last_book_received_ns: i64::MIN,
             last_book_venue_ns: 0,
             active_outage_start_ns: None,
             summary: MarketBackfillSummary {
@@ -316,13 +319,7 @@ impl SharedVenueState {
     }
 
     fn effective_ob_received_ns(&self, msg: &OrderbookMessage) -> i64 {
-        match msg {
-            OrderbookMessage::Snapshot(s) => s.received_time_ns,
-            OrderbookMessage::Update(u) => match self.min_book_received_ns {
-                Some(min_ns) if u.received_time_ns < min_ns => min_ns,
-                _ => u.received_time_ns,
-            },
-        }
+        msg.received_time_ns().max(self.last_book_received_ns)
     }
 
     fn write_event(
@@ -430,7 +427,6 @@ impl SharedVenueState {
         self.seeded = false;
         self.last_update_id = None;
         self.just_seeded = false;
-        self.min_book_received_ns = None;
     }
 
     fn begin_outage_at(&mut self, last_good_ns: i64, is_chain_break: bool) -> Result<()> {
@@ -558,9 +554,6 @@ impl SharedVenueState {
     fn handle_orderbook_message(&mut self, msg: OrderbookMessage) -> Result<Option<i64>> {
         let raw_received_ns = msg.received_time_ns();
         let received_ns = self.effective_ob_received_ns(&msg);
-        if matches!(msg, OrderbookMessage::Update(_)) && received_ns > raw_received_ns {
-            self.summary.clamped_book_updates += 1;
-        }
         let in_window = received_ns >= self.write_start_ns && received_ns < self.write_end_ns;
         let snapshot_sides = match &msg {
             OrderbookMessage::Snapshot(snap) => (
@@ -570,6 +563,11 @@ impl SharedVenueState {
             OrderbookMessage::Update(_) => Default::default(),
         };
         let seeds_book = is_valid_book(&snapshot_sides.0, &snapshot_sides.1);
+        // Updates skipped while there is no book leave no row to stay behind.
+        if seeds_book || self.seeded {
+            self.summary.clamped_book_updates += usize::from(received_ns > raw_received_ns);
+            self.last_book_received_ns = received_ns;
+        }
         if in_window {
             self.ensure_opening_seed(received_ns, seeds_book)?;
             let skip = msg.is_snapshot().then_some(received_ns);
@@ -611,7 +609,6 @@ impl SharedVenueState {
                 self.seeded = true;
                 self.last_update_id = Some(sid);
                 self.just_seeded = true;
-                self.min_book_received_ns = Some(received_ns);
                 self.last_book_venue_ns = time_ns;
                 if in_window {
                     self.write_event(

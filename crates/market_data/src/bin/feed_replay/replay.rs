@@ -43,7 +43,7 @@ impl FeedReplay {
             )]));
         }
         if args.delays {
-            (reader.check_own_receive_times(&instrument))
+            (reader.check_own_receive_times(&instrument, start_ns, stop_ns))
                 .context("--delays cannot measure this feed")?;
         }
         let replay = HistoricalReplayRun::new(reader, vec![instrument], start_ns, stop_ns)?;

@@ -16,7 +16,7 @@ Live-only full-book delta and trade feed for Lighter perpetual and spot markets.
 | **Units** | Base units (markets with size `multiplier != 1` are refused; no `instrument-metadata.json` entry needed) |
 | **Config hot-reload** | Yes — editing `MARKET_DATA_RECORDED_INSTRUMENTS` adds new markets without a restart |
 | **Tardis support** | [Yes](tardis.md) |
-| **CryptoHFTData support** | [Yes](cryptohftdata.md) (perpetuals only, separate `chft` archive; whole-book snapshots, no `ticker` BBO stream) |
+| **CryptoHFTData support** | [Yes](cryptohftdata.md) (perpetuals only, separate `chft` archive; whole-book snapshots; `ticker` best bid/ask updates only [since December 29, 2026](cryptohftdata.md#best-bid-and-ask-updates)) |
 
 ::: warning Watch out
 - **No minute book snapshots (late joiners never get a full image):** Lighter sends a snapshot only on subscribe, so a consumer that joins later seeds from 30 level updates and never holds a book it can prove complete (slower and shallower in quiet markets).
@@ -70,7 +70,7 @@ Live-only full-book delta and trade feed for Lighter perpetual and spot markets.
 ### CryptoHFTData Backfill
 
 - **Separate archive:** `cryptohftdata_backfill` imports Lighter perpetuals (`lighter`, bare base symbol such as `SOL` to `LIGHTER.SOLUSDCP`) into Monte's shared format under a separate archive; see [CryptoHFTData Backfill](cryptohftdata.md). Its snapshots are the whole book and continuity checks `prev_final_update_id == previous final_update_id`, ignoring `last_update_id`.
-- **Not for exact queue position, comparing arrival times with recordings made elsewhere, or fast reactions:** CryptoHFTData's collector sits in Europe, about 120 ms from the Tokyo matching engines, and its Lighter files contain only the batched `order_book` stream, not the per-nonce `ticker` BBO stream. Use receive time (`ConstantReceive`); do not compare its arrival times with Tokyo recordings.
+- **Not for exact queue position, comparing arrival times with recordings made elsewhere, or fast reactions:** CryptoHFTData's collector sits in Europe, about 120 ms from the Tokyo matching engines, and its Lighter files from before December 29, 2026, 21:29 UTC contain only the batched `order_book` stream, not the faster `ticker` best bid/ask stream (see [Best Bid and Ask Updates](cryptohftdata.md#best-bid-and-ask-updates)). Use receive time (`ConstantReceive`); do not compare its arrival times with Tokyo recordings.
 - **Files before 2026-10-05 16:00 UTC:** Lighter's book `event_time` was the collector's clock, not Lighter's, so those files cannot be used on venue time; liquidation trades were missing. Older files can also contain extra snapshots that are not part of the update chain; the importer ignores and counts them when the next update continues from before the snapshot.
 - **Trades:** `liquidation` rows are kept. Zero-price `deleveraging` rows are archived as in the live recorder, and replay drops trades without a positive price and size.
 - **Simulation configuration:** the shared-format definition does not carry tick size or order minimums. Set `tick_sizes`, `size_steps`, and `min_order_notionals` in the simulation config from Lighter's `orderBooks` metadata (for SOL: tick and size step `0.001`, minimum notional `10` USDC; minimum base `0.055` SOL).

@@ -295,6 +295,29 @@ pub(super) fn recorded_hyperliquid_builder_fees(
     Ok(recorded)
 }
 
+/// The provider that `instrument`'s segments in its venue's native archive were
+/// imported from over `[start, end)`, or `None` if our recorder wrote them.
+pub(super) fn imported_data_source(
+    market_data_root: &Path,
+    instrument: &str,
+    start: u64,
+    end: u64,
+) -> Result<Option<String>> {
+    let Some((stream, recorded_name, _)) = tick_stream_and_reader(instrument) else {
+        return Ok(None);
+    };
+    let stream_root = market_data_root.join(stream);
+    let Some(dir) = super::recorded_markets::market_dir_name(&stream_root, &recorded_name)? else {
+        return Ok(None);
+    };
+    for path in overlapping_segments(&stream_root.join(dir), start, end)? {
+        if let Some(raw) = crate::avro_decode::read_header_metadata(&path, "data_source")? {
+            return Ok(Some(String::from_utf8_lossy(&raw).into_owned()));
+        }
+    }
+    Ok(None)
+}
+
 fn overlapping_segments(
     market_dir: &Path,
     start: u64,

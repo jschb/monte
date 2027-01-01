@@ -167,9 +167,10 @@ struct AsterMarketState {
     sequence_number: i64,
     emitted_opening_seed: bool,
     next_image_ns: i64,
-    /// Minimum `received_ns` allowed for book updates following the latest
-    /// snapshot, so updates never go backward behind the snapshot they follow.
-    min_book_received_ns: Option<i64>,
+    /// Receive time of the last message that changed the book. Files can list a
+    /// message after one received later, so a later message never gets an
+    /// earlier time: replay needs rows in receive order.
+    last_book_received_ns: i64,
     /// Start timestamp of an active outage (cleared when a recovery snapshot
     /// arrives or at `write_end_ns`).
     active_outage_start_ns: Option<i64>,
@@ -216,7 +217,7 @@ impl AsterMarketState {
             sequence_number: 0,
             emitted_opening_seed: false,
             next_image_ns: next_utc_minute_after(config.write_start_ns),
-            min_book_received_ns: None,
+            last_book_received_ns: i64::MIN,
             active_outage_start_ns: None,
             summary: MarketBackfillSummary {
                 exchange: SupportedExchange::AsterFutures.as_str().into(),
@@ -229,13 +230,7 @@ impl AsterMarketState {
     }
 
     fn effective_ob_received_ns(&self, msg: &OrderbookMessage) -> i64 {
-        match msg {
-            OrderbookMessage::Snapshot(s) => s.received_time_ns,
-            OrderbookMessage::Update(u) => match self.min_book_received_ns {
-                Some(min_ns) if u.received_time_ns < min_ns => min_ns,
-                _ => u.received_time_ns,
-            },
-        }
+        msg.received_time_ns().max(self.last_book_received_ns)
     }
 
     fn write_row(&mut self, row: AsterRow, received_ns: i64, is_minute_image: bool) -> Result<()> {
@@ -323,7 +318,6 @@ impl AsterMarketState {
         {
             self.write_row(invalidation, last_good_ns, false)?;
         }
-        self.min_book_received_ns = None;
         Ok(())
     }
 
@@ -378,9 +372,6 @@ impl AsterMarketState {
     fn handle_orderbook_message(&mut self, msg: OrderbookMessage) -> Result<Option<i64>> {
         let raw_received_ns = msg.received_time_ns();
         let received_ns = self.effective_ob_received_ns(&msg);
-        if matches!(msg, OrderbookMessage::Update(_)) && received_ns > raw_received_ns {
-            self.summary.clamped_book_updates += 1;
-        }
         let in_window = received_ns >= self.write_start_ns && received_ns < self.write_end_ns;
         let seeds_book = match &msg {
             OrderbookMessage::Snapshot(snap) => is_valid_book(
@@ -389,6 +380,11 @@ impl AsterMarketState {
             ),
             OrderbookMessage::Update(_) => false,
         };
+        // Updates skipped while there is no book leave no row to stay behind.
+        if seeds_book || self.book.is_seeded() {
+            self.summary.clamped_book_updates += usize::from(received_ns > raw_received_ns);
+            self.last_book_received_ns = received_ns;
+        }
         if in_window {
             self.ensure_opening_seed(received_ns, seeds_book)?;
             let skip = msg.is_snapshot().then_some(received_ns);
@@ -426,7 +422,6 @@ impl AsterMarketState {
                     time_ns,
                     event_ns,
                 )?;
-                self.min_book_received_ns = Some(received_ns);
                 if in_window {
                     self.write_row(row, received_ns, false)?;
                 }
@@ -475,7 +470,6 @@ impl AsterMarketState {
                             }
                         }
                     }
-                    self.min_book_received_ns = None;
                 }
                 if let Some(row) = maybe_row
                     && in_window

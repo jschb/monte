@@ -607,15 +607,34 @@ impl HistoricalMarketDataReader {
 
     /// Fail if replay gives `instrument` receive times other than those of our
     /// own recorder, so that they cannot show how late messages reached it.
-    pub fn check_own_receive_times(&self, instrument: &InstrumentId) -> Result<()> {
+    pub fn check_own_receive_times(
+        &self,
+        instrument: &InstrumentId,
+        start_ns: Timestamp,
+        end_ns: Timestamp,
+    ) -> Result<()> {
         if self.is_external(instrument) {
             return Ok(());
         }
-        if let Some(dir) = tardis::find_tardis_market_dir(&self.market_data_root, instrument)? {
+        if let Some(dir) = tardis::find_shared_market_dir(&self.market_data_root, instrument)? {
+            let provider = if dir.starts_with(self.market_data_root.join("tardis")) {
+                "Tardis"
+            } else {
+                "CryptoHFTData"
+            };
             bail!(
-                "{instrument} replays from Tardis's recording in {}, not your own",
+                "{instrument} replays from {provider}'s recording in {}, not your own",
                 dir.display()
             );
+        }
+        // An import in a venue's native format is only marked in its headers.
+        if let Some(source) = size_rules::imported_data_source(
+            &self.market_data_root,
+            instrument.as_str(),
+            start_ns,
+            end_ns,
+        )? {
+            bail!("{instrument} replays from a recording imported from {source}, not your own");
         }
         let venue = instrument
             .as_str()
@@ -628,8 +647,8 @@ impl HistoricalMarketDataReader {
     }
 
     /// The tick sizes recorded in the archives this reader replays
-    /// `instrument` from over `[start_ns, end_ns)`. External and Tardis
-    /// archives record none.
+    /// `instrument` from over `[start_ns, end_ns)`. External, Tardis and
+    /// shared-format CryptoHFTData archives record none.
     pub fn recorded_ticks(
         &self,
         instrument: &InstrumentId,
@@ -637,7 +656,7 @@ impl HistoricalMarketDataReader {
         end_ns: Timestamp,
     ) -> Result<RecordedTicks> {
         if self.is_external(instrument)
-            || tardis::find_tardis_market_dir(&self.market_data_root, instrument)?.is_some()
+            || tardis::find_shared_market_dir(&self.market_data_root, instrument)?.is_some()
         {
             return Ok(RecordedTicks::default());
         }

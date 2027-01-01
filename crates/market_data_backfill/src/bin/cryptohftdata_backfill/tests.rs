@@ -3967,3 +3967,156 @@ async fn lighter_updates_without_previous_ids_are_refused() {
         .unwrap_err();
     assert!(error.to_string().contains("September 2026"), "{error}");
 }
+
+/// A book message listed after one received later gets that one's time, so rows
+/// stay in receive order, trades between them included. So does the snapshot
+/// that opens the next hour.
+#[tokio::test]
+async fn book_receive_times_never_go_backward() {
+    let h0 = hour_ns(2026, 12, 30, 12);
+    let h1 = h0 + NS_PER_HOUR;
+    for case in SHARED_CASES {
+        let tmp = TempDir::new(&format!("receive_order_{}", case.spec.chd_exchange));
+        let (src, out) = (tmp.path().join("src"), tmp.path().join("archive"));
+        let path = |hour, kind| shared_parquet_path_on(&src, case, "2026-12-30", hour, kind);
+        let step = if case.bybit_mode { 1 } else { 5 };
+        let mut ob = shared_snap_rows(case.symbol, h1 - 40 * NS_PER_SEC, 100, BIDS, ASKS);
+        for (i, seconds) in [-30, -10, -12, -8, 2].into_iter().enumerate() {
+            let prev = 100 + step * i as i64;
+            let size = format!("{}.0", 6 + i);
+            ob.extend(shared_upd_rows(
+                case,
+                h1 + seconds * NS_PER_SEC,
+                prev + step,
+                prev,
+                &[("100.0", &size)],
+                &[],
+            ));
+        }
+        let last = 100 + 5 * step;
+        write_orderbook_parquet(&path(12, "orderbook"), &ob);
+        let opening = |at| shared_snap_rows(case.symbol, at, last, &[("100.0", "10.0")], ASKS);
+        write_orderbook_parquet(&path(13, "orderbook"), &opening(h1));
+        write_orderbook_parquet(&path(14, "orderbook"), &opening(h1 + NS_PER_HOUR));
+        let trade_ns = h1 - 11 * NS_PER_SEC;
+        write_trades_parquet(
+            &path(12, "trades"),
+            &[SyntheticTradeRow {
+                received_time: trade_ns,
+                event_time: trade_ns / NS_PER_MS,
+                trade_time: trade_ns / NS_PER_MS,
+                symbol: case.symbol,
+                trade_id: 1,
+                price: "100.0".to_owned(),
+                quantity: "1.0".to_owned(),
+                is_buyer_maker: true,
+                order_type: "MARKET",
+            }],
+        );
+        let (start, end) = (h1 - 40 * NS_PER_SEC, h1 + 30 * NS_PER_SEC);
+        let summary = run_local_shared(&src, &out, case.spec, case.symbol, start, end)
+            .await
+            .unwrap();
+        let label = case.spec.chd_exchange;
+        assert_eq!(summary.clamped_book_updates, 2, "{label}");
+        assert_eq!((summary.chain_breaks, summary.outages), (0, 0), "{label}");
+        let times: Vec<i64> = HistoricalMarketDataReader::new(Some(out))
+            .unwrap()
+            .load_packets(
+                &InstrumentId::new(case.instrument),
+                start as u64,
+                end as u64,
+            )
+            .unwrap()
+            .iter()
+            .map(|packet| (packet.timestamp() as i64 - h1) / NS_PER_SEC)
+            .collect();
+        // The one at 0 is the minute book image.
+        assert_eq!(times, [-40, -30, -11, -10, -8, 0, 2], "{label}");
+    }
+}
+
+#[tokio::test]
+async fn aster_receive_times_never_go_backward() {
+    let tmp = TempDir::new("receive_order_aster");
+    let (src, out) = (tmp.path().join("src"), tmp.path().join("archive"));
+    let h0 = hour_ns(2026, 12, 20, 12);
+    let path = |hour| {
+        src.join(format!(
+            "aster_futures/2026-12-20/{hour}/TESTUSDT_orderbook.parquet"
+        ))
+    };
+    let mut ob = snap_rows(h0, 100, BIDS, ASKS);
+    for (i, seconds) in [1, 31, 29, 32].into_iter().enumerate() {
+        let prev = 100 + 5 * i as i64;
+        let size = format!("{}.0", 6 + i);
+        let at = h0 + seconds * NS_PER_SEC;
+        ob.extend(upd_rows(
+            at,
+            prev + 1,
+            prev + 5,
+            prev,
+            &[("100.0", &size)],
+            &[],
+        ));
+    }
+    write_orderbook_parquet(&path(12), &ob);
+    write_orderbook_parquet(
+        &path(13),
+        &snap_rows(h0 + NS_PER_HOUR, 120, &[("100.0", "9.0")], ASKS),
+    );
+    let end = h0 + 50 * NS_PER_SEC;
+    let summary = run_local(&src, &out, h0, end).await.unwrap();
+    assert_eq!(summary.clamped_book_updates, 1);
+    assert_eq!((summary.chain_breaks, summary.outages), (0, 0));
+    let times: Vec<i64> = HistoricalMarketDataReader::new(Some(out))
+        .unwrap()
+        .load_packets(&InstrumentId::new("ASTER.TESTUSDTP"), h0 as u64, end as u64)
+        .unwrap()
+        .iter()
+        .map(|packet| (packet.timestamp() as i64 - h0) / NS_PER_SEC)
+        .collect();
+    assert_eq!(times, [0, 1, 31, 32]);
+}
+
+/// CryptoHFTData's receive times are not our recorder's, in either format.
+#[tokio::test]
+async fn imports_are_refused_as_our_own_receive_times() {
+    let h0 = hour_ns(2026, 12, 20, 12);
+    let end = h0 + 30 * NS_PER_SEC;
+    let tmp = TempDir::new("own_receive_times");
+    let (src, out) = (tmp.path().join("src"), tmp.path().join("archive"));
+    for hour in [12, 13] {
+        let at = h0 + i64::from(hour - 12) * NS_PER_HOUR;
+        write_orderbook_parquet(
+            &src.join(format!(
+                "aster_futures/2026-12-20/{hour}/TESTUSDT_orderbook.parquet"
+            )),
+            &snap_rows(at, 100, BIDS, ASKS),
+        );
+        for case in SHARED_CASES {
+            write_orderbook_parquet(
+                &shared_parquet_path(&src, case, hour, "orderbook"),
+                &shared_snap_rows(case.symbol, at, 100, BIDS, ASKS),
+            );
+        }
+    }
+    run_local(&src, &out, h0, end).await.unwrap();
+    for case in SHARED_CASES {
+        run_local_shared(&src, &out, case.spec, case.symbol, h0, end)
+            .await
+            .unwrap();
+    }
+    let reader = HistoricalMarketDataReader::new(Some(out)).unwrap();
+    for instrument in SHARED_CASES
+        .iter()
+        .map(|case| case.instrument)
+        .chain(["ASTER.TESTUSDTP"])
+    {
+        let error = reader
+            .check_own_receive_times(&InstrumentId::new(instrument), h0 as u64, end as u64)
+            .unwrap_err()
+            .to_string();
+        assert!(error.to_lowercase().contains("cryptohftdata"), "{error}");
+    }
+}

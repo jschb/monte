@@ -170,6 +170,8 @@ hour (UTC)        type     messages    min ms    median       p95       p99     
 median delay, for [`RecordedVenue`](../concepts/execution-and-simulator-semantics.md#recorded-latency),
 to backtest with delays that vary as yours do. Before relying on it:
 
+- **It needs your own recording.** It refuses archives from Tardis or
+  CryptoHFTData, whose delays are those of the provider's recorder.
 - **It measures data coming in, not orders going out.** The file gives requests
   the same delay as responses, and leaves out the venue's processing time. Use
   your own order timestamps when you have them.

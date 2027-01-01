@@ -41,8 +41,8 @@ Never commit CryptoHFTData files or excerpts to git, fixtures, docs, or PRs.
 CryptoHFTData is useful for mid-price, spread, and trade-flow research,
 multi-venue signal prototyping, and coarse backtests when live or Tardis
 archives are unavailable. Keep original receive timestamps as recorded —
-`cryptohftdata_backfill` does not reorder them (aside from the narrow
-post-reconnect clamping rule below).
+`cryptohftdata_backfill` changes one only when a book message would
+otherwise go back in time (see below).
 
 **Do not rely on CryptoHFTData archives for:**
 
@@ -96,14 +96,13 @@ archives:
    [Trades and book alignment](aster.md#trades-and-book-alignment). Do not read
    the arrival order as Aster's matching-engine behavior.
 
-**Post-reconnect timestamp clamping:** After a collector reconnect, CryptoHFTData
-occasionally writes the first depth update(s) following a new snapshot with a
-`received_time` earlier than the snapshot's `received_time` (for example,
-`197 ms` earlier at `01:18:14 UTC` on `2026-12-23`, occurring after 3 of 6
-reconnects that day). `cryptohftdata_backfill` never writes a book update with a
-`receivedTimestampNs` earlier than the snapshot it follows: it clamps those
-updates' `receivedTimestampNs` to the snapshot's `receivedTimestampNs` and
-reports the count as `clamped_book_updates`.
+**Book receive times never go backward:** Replay needs rows in the order they
+were received, but CryptoHFTData can list a book message after one it received
+later. For example, at `01:18:14 UTC` on `2026-12-23`, the first Aster update
+after a reconnect snapshot has a `received_time` `197 ms` before the snapshot's.
+This happened after 3 of 6 reconnects that day. `cryptohftdata_backfill` keeps the
+messages in file order and gives such a message the `receivedTimestampNs` of the
+book message before it. The summary counts them in `clamped_book_updates`.
 
 ## Depth Far from the Price
 
