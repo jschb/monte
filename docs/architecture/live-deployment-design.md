@@ -106,6 +106,10 @@ flowchart LR
   `MARKET_DATA_NATS_BACKLOG_BYTES`; an envelope that would overflow it, or
   that comes while NATS is disconnected, is dropped. A slow or unavailable
   NATS server can lose the live copy; recording continues.
+- A recorder can also serve its envelopes to processes on the same host
+  through shared memory, without NATS in between. A strategy chooses this per
+  feed. See
+  [Reading a Recorder Directly](../operations/live-strategies.md#reading-a-recorder-directly).
 - Recorders can queue Avro appends on background threads before publication,
   so a successful live publish does not confirm a durable disk write.
   Rotation and clean shutdown wait for pending archive work.
@@ -271,7 +275,8 @@ and fetch examples.
   day-based jobs and launches them only with `--execute`. Start from
   [deploy/historical-dispatch.json.example](../../deploy/historical-dispatch.json.example).
 - Separate day shards do not share signal state. Use an explicit warmup
-  interval for stateful signals.
+  interval for stateful signals. A lookahead that reaches past midnight
+  stays empty, and `EndSampler` works only in a job within one day.
 - Backfills use isolated staging and checkpoint paths; finalize and inspect
   their files before promotion. See
   [Data backfill](../operations/data-backfill/README.md).

@@ -3,7 +3,7 @@
 - **A backfill writes the same segments a recorder would,** so replay,
   signal sampling, and simulation read it like live recording.
 - **Live-only venues without a historical backfill source** (ATLAS, Based,
-  Extended, Gum, HelloTrade, QFEX, Travix) cannot be backfilled directly. The 13
+  Extended, Gum, HelloTrade, PENDLELOB, QFEX, Travix) cannot be backfilled directly. The 13
   Tardis-covered crypto venues (Binance, Bitget, Bybit, CDC, Coinbase, Gate,
   Hyperliquid, Kraken, KuCoin, Lighter, OKX, Polymarket, Upbit) cannot be
   backfilled directly into live colos (`fal`/`tok`), but can be backfilled into
@@ -126,7 +126,7 @@ day's remote manifest, the list of segments that downloads read:
 - **Other on-chain venues**, such as KURU2, backfill by running their recorder
   with `END_BLOCK` (or `END_CHECKPOINT` for Aftermath Perps).
 - **Live-only colos (`fal`/`tok`)** cannot be backfilled directly (and ATLAS,
-  Based, Extended, Gum, HelloTrade, QFEX, Travix have no external backfill source).
+  Based, Extended, Gum, HelloTrade, PENDLELOB, QFEX, Travix have no external backfill source).
   For the 13 Tardis-covered crypto venues, backfill into `trds` (and for the 11
   venues with a known Tardis recording colo — all except Crypto.com and KuCoin —
   enable `fallback_colos=["trds"]` for replay gap filling). See
@@ -325,7 +325,7 @@ path and native ID. Numeric IDs come from the recorder configuration.
 | Aftermath | `afperps/funding/<clearing_house_id>` | Per-period change in the cumulative funding index, in USD per base unit. The price multiplier is one. Different long and short rates fail collection. |
 | Atlas | `atlas/perp/funding/<market_id>` | Completed session basis points divided by 10,000 |
 | Based | `based/perp/funding/<symbol>` | Settled rate |
-| Binance USD-M | `binance/usdm/funding/<symbol>` | Settled rate. A stock perpetual pays a dividend as an extra settlement within about a second of the regular one, and replay applies both. A second settlement is accepted only if it is within 10 s of the first and has a different rate. Any other in the same hour fails collection. |
+| Binance USD-M | `binance/usdm/funding/<symbol>` | Settled rate. A stock perpetual pays a dividend as an extra settlement within about a second of the regular one, and replay applies both. A second settlement is accepted only if it is within 10 s of the first and has a different rate. Any other in the same hour fails collection. When a rate looks overdue, the collector also checks the interval Binance lists, because a market can slow from hourly to 8 h funding. |
 | Bitget | `bitget/perp/funding/<symbol>` | USDT futures history |
 | Bybit linear | `bybit/linear/funding/<symbol>` | Linear funding history |
 | Crypto.com | `cdc/funding/<instrument_name>` | Hourly `funding_hist` valuation |

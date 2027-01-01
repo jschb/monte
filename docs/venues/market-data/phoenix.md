@@ -39,6 +39,11 @@ definition is written into every segment's Avro `market_definition` header.
   `price`, `size`, `liquidity_source` (`fifo` or `spline`),
   `trade_sequence_number`, and `is_liquidation`. Multi-level spline sweeps
   report an average execution `price` that can fall between ticks.
+- **Engine book:** the Engine keeps every level it receives
+  (`caps_book_depth` is off) and does not subtract trades from the book. Trades
+  arrive first, but subtracting them made the best price worse on 12 of 15
+  markets; see
+  [Per-Venue Decisions](../../analysis/leading-trades.md#per-venue-decisions).
 - **[RPI trades](../../checklists/new-market-data-source.md#rpi-trades):** none in the
   venue's API docs on 2026-12-27.
 - **Causal Ordering & Clock:** Trades are ordered by
@@ -108,13 +113,6 @@ each destination partition for overlapping segment windows.
   supervisor's restart shows as a gap in segment names.
 - **Subscription cap:** the server allows 128 subscriptions per socket, and
   each market takes two, so one recorder records at most 64 markets.
-- **Production entry** (`recorders[]`, hot-reloads added symbols; an entry
-  may pin `asset_id`, a `u32`):
-
-  ```json
-  { "name": "phoenix", "binary": "phoenix_recorder", "instruments": [{ "symbol": "SOL" }] }
-  ```
-
 - **Environment:** `MARKET_DATA_ROOT`, `MARKET_DATA_SEGMENT_SPOOL` (required),
   `MARKET_DATA_RECORDED_INSTRUMENTS` (required), `PHOENIX_REST_URL` (or
   its alias `PHOENIX_API_URL`, read when `PHOENIX_REST_URL` is unset; default
@@ -129,10 +127,22 @@ MARKET_DATA_ROOT=/data/market_data/fal \
 MARKET_DATA_SEGMENT_SPOOL=none \
 MARKET_DATA_RECORDED_INSTRUMENTS=/path/to/phoenix_instruments.json \
 RUN_SECONDS=60 \
-cargo run -p monte-market-data-recorder --bin phoenix_recorder
+cargo run -p monte-market-data-recorder --bin recorder -- phoenix
 ```
 
 ## Recording and Development
+
+### Configuration
+
+`production-services.json` recorder entry. An entry may pin `asset_id`, a `u32`.
+Added symbols hot-reload within 60 s by default; restart the recorder to remove
+one.
+
+```json
+{ "name": "phoenix", "binary": "phoenix_recorder", "instruments": [{ "symbol": "SOL" }] }
+```
+
+The recorder's environment variables are under [Live Recorder](#live-recorder).
 
 ### Recorded Instruments File
 

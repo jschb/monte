@@ -1,5 +1,6 @@
 pub mod aftermath_perps;
 mod asset_symbol;
+pub mod arcus;
 pub mod aster;
 pub mod atlas;
 pub mod based;
@@ -7,6 +8,7 @@ pub mod binance;
 mod binance_compat;
 pub mod bitget;
 pub mod bullet;
+pub mod bulk;
 pub mod bybit;
 pub mod cdc;
 pub mod clmm;
@@ -29,6 +31,9 @@ pub mod kuru;
 pub mod kuru2;
 pub mod lighter;
 mod live_session;
+pub use live_session::{
+    Socket as Websocket, WebsocketConnector, open_websocket, set_websocket_connector,
+};
 #[cfg(test)]
 mod recovery_conformance;
 mod recovery;

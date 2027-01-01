@@ -9,6 +9,7 @@ across the transition. Read [Recording](../architecture/recording.md) first.
 - [Validation on recorded data](#validation-on-recorded-data)
 - [Profiling and delivery](#profiling-and-delivery)
 - [PR description](#pr-description)
+- [Where venue details go](#where-venue-details-go)
 - [Market data page standard](#market-data-page-standard)
 
 ## Source semantics and compatibility
@@ -170,17 +171,36 @@ but still report their trades, so an RPI trade must not change the visible book.
   earlier segment where that run stopped and starts a new one where the restart
   began, so the gap shows in the names. Recorders finalize their open segments on SIGINT and
   SIGTERM, and on start finalize any segment a crashed run left open.
-- For a live-only recorder using the shared [in-process reconnect policy](../operations/recorder-setup/README.md#reconnects),
-  test that each loss invalidates every affected book in the archive and live
-  stream, a new image seeds it again, and exhausting the retry limit stops
-  the recorder. Document how to identify gaps within a segment.
-- Other live-only recorders must exit with an error when any required connection
-  closes (including a WebSocket Close frame), fails or times out. Multiple
-  sockets may share a process if each has independent liveness checks and any
-  failure stops the whole recorder. Test that closing one socket while another
-  remains healthy ends the process and finalizes all open segments. Use
-  separate units when independent restarts matter. See
-  [Connections](../architecture/recording.md#connections).
+- Reconnect in process when a live-only feed loses its websocket: the venue
+  closes it, it fails, or it goes silent past its limit. Use
+  `record_connections` in `crates/market_data/src/recorder_websocket.rs`,
+  which applies the shared [reconnect policy](../operations/recorder-setup/README.md#reconnects),
+  instead of writing a new retry loop. Exiting instead splits the open
+  segments and usually loses more data while the service restarts.
+  - Still exit with an error when a new connection cannot help, such as a
+    refused login, or when retries run out.
+  - If the recorder must exit on every disconnect, explain why on the venue
+    page. It must then finalize all open segments, so the gap shows in their
+    names.
+- With several websockets, decide what one loss affects by which books the
+  connections feed. See [Connections](../architecture/recording.md#connections).
+  - **Same book:** replace all of its connections together and clear every book
+    they feed, so old and new data cannot mix. Count the group as healthy only
+    if each connection still carried market data 30 s after it opened. Bybit
+    and OKX are the reference.
+  - **No shared book:** a loss should not interrupt the other connections'
+    markets. Prefer a separate unit per connection.
+  - Either way, give each connection its own silence limit. Traffic on one must
+    not hide a stalled one.
+- Test reconnects by losing each connection in turn, by a close and by silence:
+  - every affected book is cleared in the archive and the live stream, and no
+    change is applied until a new image seeds it;
+  - every market is subscribed again, including ones added after startup;
+  - the current segment stays whole, and live and replay give the same book;
+  - reaching the retry limit stops the recorder, even if only one connection
+    keeps failing.
+- Document on the venue page how to find a gap within a segment, and whether
+  trades missed during it are lost or sent again.
 - On multiplexed streams, test one stalled market while another remains
   active. For continuous depth streams, track progress per market. Pongs,
   trades and duplicate depth IDs cannot establish book freshness. For
@@ -324,7 +344,9 @@ but still report their trades, so an RPI trade must not change the visible book.
 - Wire the recorder into deployment and UI lists:
   `src/monte/deployment/recorded_instruments.py`,
   `src/monte/deployment/services.py`, `src/monte/deployment/cpu_isolation.py`,
-  and `supportedExchanges` in `data-dashboard/index.html`.
+  and `supportedExchanges` in `data-dashboard/coverage.html`. If its book or trades
+  are in a stream named like one of `SIDE_STREAMS` in
+  `data-dashboard/lib/instruments-core.js`, change that list too.
 
 ## Validation on recorded data
 
@@ -466,15 +488,19 @@ clock samples. Exclude warm-up and check counter baselines at hour boundaries.
 - Add `docs/venues/market-data/<venue>.md` using the
   [Market data page standard](#market-data-page-standard) below.
   Link it from `docs/venues/market-data/README.md`, the venue table in `docs/README.md`,
-  and the sidebar in `apps/docs/.vitepress/config.mts`.
+  the [recorder table](../operations/recorder-setup/README.md#venues), and the
+  sidebar in `apps/docs/.vitepress/config.mts`. CI fails if the recorder table
+  has no row for the recorder or lists the wrong required fields. Follow
+  [Where venue details go](#where-venue-details-go) before editing any other
+  shared page.
 
 ### Tests and handoff
 
 Run parser and replay tests, all signal sampling tests and, when changing
 hourly integration or aggregation, the hourly stats tests. Follow the
 [testing workflow](../core-workflow/testing.md#suites) for simulation
-fixtures and full suites. Before opening a PR run `cargo test --workspace`
-first, then `PYTHONPATH=src python3 -m unittest discover -s tests`.
+fixtures and full suites. Before opening a PR run `scripts/test_rust.sh`
+first, then `scripts/test_python.sh`.
 
 Report supported versions, recording and fixture locations, reproduction
 commands and a few packets of `feed_replay` output. Include snapshot comparisons,
@@ -499,6 +525,33 @@ Include the following in the PR description.
   IDs. Show concrete native ID → instrument ID examples from the new venue
   for each supported product type. Include any fields or suffixes needed to
   distinguish markets that share a ticker.
+
+## Where venue details go
+
+Put what is true of one venue on that venue's page, and what is true of many
+venues on a shared page. A fact copied to several pages goes stale on some of
+them: the recorder entry shapes were once listed on two shared pages as well as
+the venue pages, and both shared lists were missing venues.
+
+| What you are documenting | Where it goes |
+| --- | --- |
+| Feed quirks, precision, limits, recorder entries, environment variables | The venue's market data page |
+| Order types, signing, credentials, fees, rejects, startup and shutdown, wallet locks, latency timestamps, `runtime.json` fields | The venue's order entry page, in the section the [page standard](order-entry-page-standard.md) gives |
+| A rule or concept that applies to many venues | The shared page, without a paragraph per venue |
+| A venue that breaks the shared rule | A row in a small table beside that rule: the venue, a few words, and a link to its page |
+| A comparison across venues, such as simulator measurements | The shared page, since the comparison is the point |
+
+For example, a recorder that needs a restart to add a market gets **No** under
+*Hot-reloads* in the [recorder table](../operations/recorder-setup/README.md#venues).
+Its page explains how to restart it.
+
+- **Give each rule its own table.** One table of every venue's exceptions would
+  be too large to read.
+- **Don't write a count of venues**, such as "the 16 recorders that hot-reload".
+  It is wrong as soon as someone adds one.
+- **Don't add to older venue lists beyond a name and a link.** Some shared pages
+  still explain venues one by one. If a list must be complete, add the venue's
+  name, its category, and a link, and put the explanation on the venue's page.
 
 ## Market data page standard
 

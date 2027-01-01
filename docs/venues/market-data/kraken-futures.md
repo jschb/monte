@@ -11,6 +11,7 @@ Kraken Futures streams USD linear perpetual books and aggressor trades over the 
 | Trades | Base quantity, aggressor side, numeric trade ID. [RPI trades](../../checklists/new-market-data-source.md#rpi-trades): none in the venue's API docs on 2026-12-27 |
 | Recovery | CRC32, resubscribe and minute images |
 | **Simulation & trading** | `Levels` queue model (53 ms book lead) · [Kraken Futures order entry](../order-entry/kraken-futures.md) |
+| **Config hot-reload** | Yes — adding instruments to `MARKET_DATA_RECORDED_INSTRUMENTS` takes effect within 60 s. Restart to remove markets |
 
 ::: warning Watch out
 Use native product IDs in the recorder. The instrument uses the base from the instruments API, so `XBT` becomes `BTC`. Inverse, dated and negative-precision products are unsupported.
@@ -26,11 +27,13 @@ The recorder resolves each pair against [instruments](https://futures.kraken.com
 
 The [book](https://docs.kraken.com/exchange/api-reference/unified-ws/book) subscription requests a snapshot. Deltas replace quantities, zero deletes a level and levels outside the selected depth are dropped. The recorder hashes the original decimal digits for the top ten asks and bids. The recorder verifies each update before publishing it. All frames for a product from one socket read share one live envelope, matching replay packet boundaries. It archives a verified image every minute.
 
+The Engine keeps only levels within 200 bps of the midpoint by default; see [How Much Book The Engine Keeps](../../concepts/market-data.md#how-much-book-the-engine-keeps).
+
 A trade can arrive before the first verified snapshot. The recorder includes an empty book before that first trade so both live and replay consumers discard any prior book. A failed checksum also clears the book at the time the recorder detects the failure. Only a verified, nonempty image restores it. Each product must receive a verified snapshot and either a trade subscription acknowledgment or a trade within 15 seconds. Heartbeats cannot satisfy either requirement.
 
 ### Trades and book alignment
 
-The [trade](https://docs.kraken.com/exchange/api-reference/unified-ws/trade) subscription skips historical prints. [Measured ordering](../../analysis/leading-trades.md#kraken-futures) varies, so the Feed relies on book updates for displayed quantities. The [simulator](../../concepts/simulator-fill-model/level-venue-measurements.md#kraken-futures) uses venue timestamps to match delayed trades to reductions at the same price and resting side.
+The [trade](https://docs.kraken.com/exchange/api-reference/unified-ws/trade) subscription skips historical prints. [Measured ordering](../../analysis/leading-trades.md#kraken-futures) varies, so the Feed relies on book updates for displayed quantities and does not subtract trades from its book. The [simulator](../../concepts/simulator-fill-model/level-venue-measurements.md#kraken-futures) uses venue timestamps to match delayed trades to reductions at the same price and resting side.
 
 ### Clock and latency
 

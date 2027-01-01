@@ -53,7 +53,7 @@ Live-only 20-level book, per-block BBO, and trade feed for Hyperliquid main-dex 
 - **Renamed markets:** `xyz:ANT` and `xyz:GOLD`, recorded before the rule as `ANTUSDCP` and `GOLDUSDCP`, are now `XYZ.ANTUSDCP` and `XYZ.GOLDUSDCP`; their older segments' sidecars name them the same way.
 - **Trading scope:** main-dex perps and HIP-4 outcomes can be traded live; builder-dex perps and spot pairs are recorded for research and simulation.
 - **Validation:** at startup and whenever the instruments file changes, the recorder looks each coin up on the info API (`HYPERLIQUID_INFO_URL`, including `outcomeMeta` when any `#<encoding>` coin is configured) and refuses any coin the venue does not list.
-- **Market definitions:** each segment header carries instrument, coin, kind, dex, base, quote, size and price decimals (plus `outcome_id`, `outcome_side`, `outcome_name`, `outcome_description`, and `deployer_fee_scale` for HIP-4 outcomes) under `market_definition`. Older segments name their market through their market directory's sidecar (`legacy-market.json`). Hyperliquid is the reference implementation of [Market Definitions](../../architecture/market-definitions.md).
+- **Market definitions:** each segment header carries instrument, coin, kind, dex, base, quote, size and price decimals (plus `outcome_id`, `outcome_side`, `outcome_name`, `outcome_description`, and `deployer_fee_scale` for HIP-4 outcomes, and `deployer_fee_scale` and `growth_mode` for builder-dex perps) under `market_definition`. Older segments name their market through their market directory's sidecar (`legacy-market.json`). Hyperliquid is the reference implementation of [Market Definitions](../../architecture/market-definitions.md).
 
 ### Book
 
@@ -61,6 +61,7 @@ Live-only 20-level book, per-block BBO, and trade feed for Hyperliquid main-dex 
 - **`l2` stream -> `L2Book` rows:** the recorder subscribes to Hyperliquid's `l2` channel (`{"type": "l2", "c": "<coin>"}`), which sends an initial 20-level venue snapshot (`s`) followed by incremental diffs (`u` uncompressed or `c` base64-encoded raw DEFLATE, RFC 1951) every ~540 ms. The recorder maintains the raw `l2` book separately from `bbo` corrections (so index-based removals in `r` always match the prior `l2` message) and emits each update as a full `L2Book` row for both the live stream and Avro archive. On BTC, levels are whole dollars.
 - **Duplicate/older `l2` states are ignored:** a subscription can send its initial snapshot and then the diff that already produced that same venue timestamp. Applying that diff twice corrupts positional removal indexes. Only strictly newer `l2` diffs advance the raw book; `bbo` timestamps remain independent.
 - **Book reach:** 20 levels reach only about 2 bps on BTC, 8 bps on ETH, and 15 to 19 bps on MON. Not capped by `max_book_depth_bps` — Hyperliquid is a shallow 20-level venue; see [How far a book reaches](../../architecture/venue-book-messages.md#how-far-a-book-reaches).
+- **Rate:** about 4 book messages/s on ETH and 2 on MON (2026-10-24, on the older `l2Book` stream).
 - **Order counts (`numOrders`):** `l2` diffs (`WsL2Diff`) carry only price and size, not per-level order count `n`. The initial `s` venue snapshot preserves `numOrders`; diff-derived `L2Book` rows write `numOrders = -1`, which replay and live publishing decode as `order_count: None` so stale counts are never reported.
 - **`bbo` top-of-book overlay (perps & spot only):** `bbo` updates on every block that changes the top (~80–130 ms on BTC) and is applied atomically to the latest `L2Book` baseline — setting the reported best levels and removing stale levels better than them. Once seeded by an `L2Book` row, `bbo` emits compact level updates (`MultiLevelBookUpdate` in replay, `BookDelta`s on the live stream); a `bbo` before the first `L2Book` emits a `BookSnapshot`. Top-of-book signals stay consistent between `l2` updates. On HIP-4 outcomes, `bbo` is not subscribed (and ignored on replay) because it omits complemented dual-side liquidity.
 - **Live/replay parity:** the recorder runs each message through the shared replay normalizer on receive time and publishes what it builds. A `bbo` that repeats the top publishes an envelope with no updates, which consumers parse to no packet; it still takes a publisher sequence number.
@@ -114,6 +115,15 @@ HIP-4 outcomes receive only the slower snapshots. With a
 [book lead of 0 ms](../../concepts/simulator-fill-model/level-venue-measurements.md#hyperliquid),
 the simulator treats reductions as cancellations without waiting for a
 delayed trade.
+
+**Builder-dex fees:** a builder dex's perp pays the
+[fee its deployer set](https://hyperliquid.gitbook.io/hyperliquid-docs/trading/fees),
+usually 3 bps maker and 9 bps taker, or a tenth of that in **growth mode**. The
+simulator reads it from the recording. The recorder checks it at startup, so a
+later change shows only after a restart. If part of the run was recorded before
+Monte saved it, it changed during the run, or the run replays an external
+or Tardis archive, the simulator warns and charges the standard 3 / 9 bps. Set
+[`fees_bps`](../../reference/config-schema.md#fields) to choose the fees yourself.
 
 ## Recording and Development
 

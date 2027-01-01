@@ -56,7 +56,7 @@ other MON markets.
 | Strategy process | Prod | Load JSON, subscribe to live market data, and submit orders. |
 | LiveViewer | Prod, opened through an SSH tunnel | Show live order-book ladders (price levels with resting bid/ask sizes) and strategy status, and send operator controls. |
 
-- Recorders (`<venue>_recorder`), signal sampling and strategy simulation,
+- Recorders (`recorder <venue>`), signal sampling and strategy simulation,
   the strategy process (`monte_bot`), and LiveViewer are Rust binaries built
   from this repo on prod. Recorders run as systemd services; Based, Binance,
   Bitget, Bybit, Gate, KuCoin, and OKX get one per category (`spot` for direct
@@ -207,7 +207,7 @@ the prediction target, and the reference instruments the signals read:
   config) and catch up from there; later runs seed from the archive's newest
   book snapshot. Starting anywhere later means an empty book, which the
   recorder refuses unless `ALLOW_EMPTY_BOOK_START=true`. See
-  [How each venue seeds](../architecture/market-data-feeds.md#how-each-venue-seeds).
+  [KURU2 seeding](../venues/market-data/kuru2.md#seeding).
 - A running recorder is not enough: verify the segment index advances. Coverage
   appears only after segments are finalized and the ingestion job runs.
 - Upload to object storage is separate from registering local segments in
@@ -223,7 +223,9 @@ npm run dev
 
 - Open [http://127.0.0.1:8789](http://127.0.0.1:8789); Ctrl-C stops it.
   Return to the repo root (`cd ..`) for the remaining steps.
-- Select venues, instrument families, and UTC dates, and confirm overlapping
+- Confirm every instrument you record is listed with data from the last 24
+  hours.
+- On the Availability page, select venues, instrument families, and UTC dates, and confirm overlapping
   coverage for every model input.
 - It queries Postgres directly; you do not need local copies of the segments.
 - For a persistent dashboard, import the repo into Vercel with Root Directory

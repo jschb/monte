@@ -49,7 +49,7 @@ When adding a venue or changing fill rules, use the
 | Venue kind | Venues | Queue position |
 | --- | --- | --- |
 | Order-by-order | Aftermath Perps, Kuru, KURU2, Crystal | Behind the named resting orders ([Queue Model](#queue-model)) |
-| Level | ATLAS, Based, Binance, Bitget, Bullet, Bybit, CDC, Coinbase, EdgeX, Extended, Gate, HelloTrade, Hyperliquid, Kalshi, Kraken (spot), Kraken Futures, KuCoin, Lighter, OKX, Ondo, Polymarket, QFEX, Travix, Upbit | Estimated from the levels ([Level Venues](level-venues.md)) |
+| Level | Arcus, ATLAS, Based, Binance, Bitget, Bullet, Bybit, CDC, Coinbase, EdgeX, Extended, Gate, HelloTrade, Hyperliquid, Kalshi, Kraken (spot), Kraken Futures, KuCoin, Lighter, OKX, Ondo, Polymarket, QFEX, Travix, Upbit | Estimated from the levels ([Level Venues](level-venues.md)) |
 | Pendle LOB | PENDLELOB | Estimated by implied-APY bucket ([Level Venues](level-venues.md#pendle-lob-apy-keyed-levels)) |
 | AMM curve | UNIV3, UNIV4 (`Clmm`), PENDLE (`PendleAmm`, IOC swaps only) | No FIFO queue; IOC swaps walk the drawn curve levels (UNIV3/UNIV4 also allow resting range orders with no queue ahead; PENDLE rejects passive orders) |
 
@@ -83,7 +83,7 @@ orders.
 ## Passive Fills
 
 Passive simulated orders fill from source trades in two ways. On a level venue
-a book message can fill them too; see
+a book message can fill them too, except on PENDLELOB; see
 [Level Venues](level-venues.md#book-messages-that-cross-our-orders).
 
 ### Trade-throughs
@@ -195,6 +195,10 @@ Simulator rejection reason IDs:
 - `duplicate_simulated_order`
 - `post_only_would_cross_resting_liquidity`
 - `post_only_would_cross_simulated_liquidity`
+- `price_out_of_range`: a resting PENDLELOB order priced outside `(0, 1)`,
+  which no implied rate can give.
+- `passive_order_unsupported`: a resting or post-only order on the PENDLE
+  AMM, which takes only IOC swaps.
 - `unknown_simulated_order`
 - `order already filled`: a cancel of an order that has already fully
   filled, as a live venue refuses it.
