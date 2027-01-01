@@ -510,7 +510,12 @@ async fn normal_hour_imports_and_replays_through_aster_reader() {
     );
     write_orderbook_parquet(
         &src.join("aster_futures/2026-12-20/11/TESTUSDT_orderbook.parquet"),
-        &snap_rows(h0 + NS_PER_HOUR, 1004, &[("100.0", "2.5")], &[("100.8", "1.2")]),
+        &snap_rows(
+            h0 + NS_PER_HOUR,
+            1004,
+            &[("100.0", "2.5")],
+            &[("100.8", "1.2")],
+        ),
     );
 
     let trades = vec![
@@ -706,7 +711,12 @@ async fn chain_break_invalidates_book_until_next_snapshot() {
     );
     write_orderbook_parquet(
         &src.join("aster_futures/2026-12-20/13/TESTUSDT_orderbook.parquet"),
-        &snap_rows(h0 + NS_PER_HOUR, 112, &[("10.1", "5.5")], &[("10.9", "6.0")]),
+        &snap_rows(
+            h0 + NS_PER_HOUR,
+            112,
+            &[("10.1", "5.5")],
+            &[("10.9", "6.0")],
+        ),
     );
 
     let summary = run_local(&src, &out, h0, h0 + 10 * NS_PER_SEC)
@@ -957,7 +967,12 @@ async fn book_message_split_over_many_rows_groups_correctly() {
     );
     write_orderbook_parquet(
         &src.join("aster_futures/2026-12-20/20/TESTUSDT_orderbook.parquet"),
-        &snap_rows(h0 + NS_PER_HOUR, 1005, &[("100.0", "1.0")], &[("200.0", "1.0")]),
+        &snap_rows(
+            h0 + NS_PER_HOUR,
+            1005,
+            &[("100.0", "1.0")],
+            &[("200.0", "1.0")],
+        ),
     );
 
     let summary = run_local(&src, &out, h0, h0 + 30 * NS_PER_SEC)
@@ -1242,7 +1257,12 @@ async fn outage_emits_invalidation_after_last_good_update_with_no_stale_minute_i
     );
     write_orderbook_parquet(
         &src.join("aster_futures/2026-12-20/23/TESTUSDT_orderbook.parquet"),
-        &snap_rows(h0 + NS_PER_HOUR, 2002, &[("100.5", "3.500")], &[("101.5", "3.000")]),
+        &snap_rows(
+            h0 + NS_PER_HOUR,
+            2002,
+            &[("100.5", "3.500")],
+            &[("101.5", "3.000")],
+        ),
     );
 
     let summary = run_local(&src, &out, h0, h0 + 130 * NS_PER_SEC)
@@ -1351,7 +1371,12 @@ async fn post_snapshot_update_with_earlier_received_time_is_clamped_to_snapshot(
     );
     write_orderbook_parquet(
         &src.join("aster_futures/2026-12-21/00/TESTUSDT_orderbook.parquet"),
-        &snap_rows(h0 + NS_PER_HOUR, 504, &[("250.0", "3.0")], &[("251.0", "1.0")]),
+        &snap_rows(
+            h0 + NS_PER_HOUR,
+            504,
+            &[("250.0", "3.0")],
+            &[("251.0", "1.0")],
+        ),
     );
 
     let summary = run_local(&src, &out, h0, h0 + 60 * NS_PER_SEC)
@@ -1442,7 +1467,12 @@ async fn updates_beyond_the_snapshot_extend_the_book_until_a_side_is_empty() {
     write_orderbook_parquet(&orderbook, &ob);
     write_orderbook_parquet(
         &src.join("aster_futures/2026-12-20/11/TESTUSDT_orderbook.parquet"),
-        &snap_rows(h0 + NS_PER_HOUR, 104, &[("98.0", "5.0")], &[("101.0", "1.0")]),
+        &snap_rows(
+            h0 + NS_PER_HOUR,
+            104,
+            &[("98.0", "5.0")],
+            &[("101.0", "1.0")],
+        ),
     );
     let end = h0 + 10 * NS_PER_SEC;
     let summary = run_local(&src, &tmp.path().join("kept"), h0, end)
@@ -1496,7 +1526,12 @@ async fn two_separate_imports_with_missing_hour_emit_opening_empty_snapshot() {
     );
     write_orderbook_parquet(
         &src.join("aster_futures/2026-12-20/13/TESTUSDT_orderbook.parquet"),
-        &snap_rows(h2 + NS_PER_HOUR, 50, &[("105.0", "2.0")], &[("106.0", "2.0")]),
+        &snap_rows(
+            h2 + NS_PER_HOUR,
+            50,
+            &[("105.0", "2.0")],
+            &[("106.0", "2.0")],
+        ),
     );
 
     // Import 1: [h0, h1)
@@ -1698,7 +1733,12 @@ async fn first_hour_missing_second_hour_present_emits_opening_empty_snapshot_the
     );
     write_orderbook_parquet(
         &src.join("aster_futures/2026-12-20/16/TESTUSDT_orderbook.parquet"),
-        &snap_rows(h1 + NS_PER_HOUR, 200, &[("100.0", "1.5")], &[("101.0", "1.5")]),
+        &snap_rows(
+            h1 + NS_PER_HOUR,
+            200,
+            &[("100.0", "1.5")],
+            &[("101.0", "1.5")],
+        ),
     );
 
     let summary = run_local(&src, &out, h0, h1 + 60 * NS_PER_SEC)
@@ -1744,14 +1784,7 @@ async fn final_hour_boundary_peeks_next_hour_for_missing_broken_and_clean() {
 
     let make_h0 = || {
         let mut ob = snap_rows(h0, 100, &[("100.0", "1.0")], &[("101.0", "1.0")]);
-        ob.extend(upd_rows(
-            last_good,
-            101,
-            105,
-            100,
-            &[("100.0", "2.0")],
-            &[],
-        ));
+        ob.extend(upd_rows(last_good, 101, 105, 100, &[("100.0", "2.0")], &[]));
         ob
     };
 
@@ -1875,23 +1908,37 @@ async fn exchange_info_enforces_content_length_and_streamed_byte_cap() {
     }
 
     // 1. Small response within cap succeeds.
-    let (url, h) = serve_once(b"HTTP/1.1 200 OK\r\nContent-Length: 14\r\nConnection: close\r\n\r\n{\"symbols\":[]}").await;
+    let (url, h) = serve_once(
+        b"HTTP/1.1 200 OK\r\nContent-Length: 14\r\nConnection: close\r\n\r\n{\"symbols\":[]}",
+    )
+    .await;
     let body = crate::fetch_exchange_info_from_url(&url, 64).await.unwrap();
     assert_eq!(body, br#"{"symbols":[]}"#);
     h.await.unwrap();
 
     // 2. Oversized Content-Length is rejected.
-    let (url, h) = serve_once(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\nConnection: close\r\n\r\n").await;
-    let err = crate::fetch_exchange_info_from_url(&url, 32).await.unwrap_err();
-    assert!(format!("{err:#}").contains("Content-Length"), "got: {err:#}");
+    let (url, h) =
+        serve_once(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\nConnection: close\r\n\r\n").await;
+    let err = crate::fetch_exchange_info_from_url(&url, 32)
+        .await
+        .unwrap_err();
+    assert!(
+        format!("{err:#}").contains("Content-Length"),
+        "got: {err:#}"
+    );
     h.await.unwrap();
 
     // 3. Chunked response (no Content-Length) exceeding cap is rejected while streaming.
     let (url, h) = serve_once(
         b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n28\r\n0123456789012345678901234567890123456789\r\n0\r\n\r\n",
     ).await;
-    let err = crate::fetch_exchange_info_from_url(&url, 32).await.unwrap_err();
-    assert!(format!("{err:#}").contains("exceeds 32-byte cap"), "got: {err:#}");
+    let err = crate::fetch_exchange_info_from_url(&url, 32)
+        .await
+        .unwrap_err();
+    assert!(
+        format!("{err:#}").contains("exceeds 32-byte cap"),
+        "got: {err:#}"
+    );
     h.await.unwrap();
 }
 
@@ -2705,7 +2752,10 @@ async fn shared_venues_final_hour_boundary_peeks_next_hour() {
         let tmp = TempDir::new("shared_final_missing");
         let src = tmp.path().join("src");
         let out = tmp.path().join("archive");
-        write_orderbook_parquet(&shared_parquet_path(&src, case, 13, "orderbook"), &make_h0());
+        write_orderbook_parquet(
+            &shared_parquet_path(&src, case, 13, "orderbook"),
+            &make_h0(),
+        );
         let summary = run_local_shared(&src, &out, case.spec, case.symbol, h0, h1)
             .await
             .unwrap();
@@ -2721,7 +2771,10 @@ async fn shared_venues_final_hour_boundary_peeks_next_hour() {
         let tmp = TempDir::new("shared_final_broken");
         let src = tmp.path().join("src");
         let out = tmp.path().join("archive");
-        write_orderbook_parquet(&shared_parquet_path(&src, case, 13, "orderbook"), &make_h0());
+        write_orderbook_parquet(
+            &shared_parquet_path(&src, case, 13, "orderbook"),
+            &make_h0(),
+        );
         let ob1 = shared_snap_rows(
             case.symbol,
             h1,
@@ -2746,7 +2799,10 @@ async fn shared_venues_final_hour_boundary_peeks_next_hour() {
         let tmp = TempDir::new("shared_final_clean");
         let src = tmp.path().join("src");
         let out = tmp.path().join("archive");
-        write_orderbook_parquet(&shared_parquet_path(&src, case, 13, "orderbook"), &make_h0());
+        write_orderbook_parquet(
+            &shared_parquet_path(&src, case, 13, "orderbook"),
+            &make_h0(),
+        );
         let ob1 = shared_snap_rows(
             case.symbol,
             h1,
@@ -2794,9 +2850,10 @@ async fn shared_venues_opening_late_snapshot_counts_outage_and_empty_writes_no_f
             &[("101.0", "5.0")],
         );
         write_orderbook_parquet(&shared_parquet_path(&src, case, 16, "orderbook"), &ob1);
-        let summary = run_local_shared(&src, &out, case.spec, case.symbol, h0, h0 + 60 * NS_PER_SEC)
-            .await
-            .unwrap();
+        let summary =
+            run_local_shared(&src, &out, case.spec, case.symbol, h0, h0 + 60 * NS_PER_SEC)
+                .await
+                .unwrap();
         assert_eq!(summary.outages, 1);
         assert_eq!(summary.total_outage_ns, 10 * NS_PER_SEC);
         assert_eq!(summary.snapshots_written, 2);
@@ -2817,12 +2874,12 @@ async fn shared_venues_opening_late_snapshot_counts_outage_and_empty_writes_no_f
     }
 }
 
-
 #[tokio::test]
 async fn legacy_extra_snapshot_in_unbroken_chain_is_ignored_for_bybit_and_lighter() {
-    for case in SHARED_CASES.iter().filter(|case| {
-        matches!(case.spec.chd_exchange, "bybit" | "lighter")
-    }) {
+    for case in SHARED_CASES
+        .iter()
+        .filter(|case| matches!(case.spec.chd_exchange, "bybit" | "lighter"))
+    {
         let tmp = TempDir::new(&format!("extra_snap_{}", case.spec.chd_exchange));
         let src = tmp.path().join("src");
         let out = tmp.path().join("archive");
@@ -2863,7 +2920,10 @@ async fn legacy_extra_snapshot_in_unbroken_chain_is_ignored_for_bybit_and_lighte
             &[("100.0", "7.0")],
             &[],
         ));
-        write_orderbook_parquet(&shared_parquet_path_on(&src, case, "2026-10-04", 12, "orderbook"), &ob);
+        write_orderbook_parquet(
+            &shared_parquet_path_on(&src, case, "2026-10-04", 12, "orderbook"),
+            &ob,
+        );
         write_orderbook_parquet(
             &shared_parquet_path_on(&src, case, "2026-10-04", 13, "orderbook"),
             &shared_snap_rows(
@@ -2875,10 +2935,15 @@ async fn legacy_extra_snapshot_in_unbroken_chain_is_ignored_for_bybit_and_lighte
             ),
         );
 
-        let summary = run_local_shared(&src, &out, case.spec, case.symbol, h0, h0 + 60 * NS_PER_SEC)
-            .await
-            .unwrap();
-        assert_eq!(summary.extra_snapshots_ignored, 1, "{}", case.spec.chd_exchange);
+        let summary =
+            run_local_shared(&src, &out, case.spec, case.symbol, h0, h0 + 60 * NS_PER_SEC)
+                .await
+                .unwrap();
+        assert_eq!(
+            summary.extra_snapshots_ignored, 1,
+            "{}",
+            case.spec.chd_exchange
+        );
         assert_eq!(summary.chain_breaks, 0, "{}", case.spec.chd_exchange);
         assert_eq!(summary.outages, 0, "{}", case.spec.chd_exchange);
         assert_eq!(summary.snapshots_written, 1, "{}", case.spec.chd_exchange);
@@ -2911,7 +2976,13 @@ async fn legacy_snapshot_opening_an_hour_is_ignored_only_when_extra() {
             let src = tmp.path().join("src");
             let path = |hour| shared_parquet_path_on(&src, case, "2026-10-04", hour, "orderbook");
             let snapshot = |at, id| {
-                shared_snap_rows(case.symbol, at, id, &[("100.0", "5.0")], &[("101.0", "5.0")])
+                shared_snap_rows(
+                    case.symbol,
+                    at,
+                    id,
+                    &[("100.0", "5.0")],
+                    &[("101.0", "5.0")],
+                )
             };
             let update = |at, follows, size| {
                 shared_upd_rows(case, at, follows + step, follows, &[("100.0", size)], &[])
@@ -2923,16 +2994,12 @@ async fn legacy_snapshot_opening_an_hour_is_ignored_only_when_extra() {
             ob.extend(update(h1 + NS_PER_SEC, follows, "7.0"));
             ob.extend(update(h1 + 2 * NS_PER_SEC, follows + step, "8.0"));
             write_orderbook_parquet(&path(13), &ob);
-            write_orderbook_parquet(
-                &path(14),
-                &snapshot(h1 + NS_PER_HOUR, follows + 2 * step),
-            );
+            write_orderbook_parquet(&path(14), &snapshot(h1 + NS_PER_HOUR, follows + 2 * step));
 
             let breaks = usize::from(!extra && snapshot_id == 999);
-            for (end_ns, updates, skipped) in [
-                (h1 + 30 * NS_PER_SEC, 3, usize::from(extra)),
-                (h1, 1, 0),
-            ] {
+            for (end_ns, updates, skipped) in
+                [(h1 + 30 * NS_PER_SEC, 3, usize::from(extra)), (h1, 1, 0)]
+            {
                 let out = tmp.path().join(format!("archive_{updates}"));
                 let summary = run_local_shared(&src, &out, case.spec, case.symbol, h0, end_ns)
                     .await
@@ -2962,13 +3029,32 @@ async fn shared_venue_book_images_keep_the_last_message_s_venue_time() {
         let out = tmp.path().join("archive");
         let h0 = hour_ns(2026, 12, 20, 10);
         let id = if case.bybit_mode { 101 } else { 105 };
-        let mut ob = shared_snap_rows(case.symbol, h0, 100, &[("100.0", "5.0")], &[("101.0", "5.0")]);
+        let mut ob = shared_snap_rows(
+            case.symbol,
+            h0,
+            100,
+            &[("100.0", "5.0")],
+            &[("101.0", "5.0")],
+        );
         let minute = 60 * NS_PER_SEC;
-        ob.extend(shared_upd_rows(case, h0 + 90 * NS_PER_SEC, id, 100, &[("100.0", "6.0")], &[]));
+        ob.extend(shared_upd_rows(
+            case,
+            h0 + 90 * NS_PER_SEC,
+            id,
+            100,
+            &[("100.0", "6.0")],
+            &[],
+        ));
         write_orderbook_parquet(&shared_parquet_path(&src, case, 10, "orderbook"), &ob);
         write_orderbook_parquet(
             &shared_parquet_path(&src, case, 11, "orderbook"),
-            &shared_snap_rows(case.symbol, h0 + NS_PER_HOUR, id, &[("100.0", "6.0")], &[("101.0", "5.0")]),
+            &shared_snap_rows(
+                case.symbol,
+                h0 + NS_PER_HOUR,
+                id,
+                &[("100.0", "6.0")],
+                &[("101.0", "5.0")],
+            ),
         );
         // Starting inside the hour opens with a seed: the book as of the snapshot.
         let start = h0 + 30 * NS_PER_SEC;
@@ -3009,9 +3095,10 @@ async fn shared_venue_book_images_keep_the_last_message_s_venue_time() {
 
 #[tokio::test]
 async fn legacy_reconnect_snapshot_is_not_ignored_for_bybit_and_lighter() {
-    for case in SHARED_CASES.iter().filter(|case| {
-        matches!(case.spec.chd_exchange, "bybit" | "lighter")
-    }) {
+    for case in SHARED_CASES
+        .iter()
+        .filter(|case| matches!(case.spec.chd_exchange, "bybit" | "lighter"))
+    {
         let tmp = TempDir::new(&format!("reconnect_snap_{}", case.spec.chd_exchange));
         let src = tmp.path().join("src");
         let out = tmp.path().join("archive");
@@ -3051,7 +3138,10 @@ async fn legacy_reconnect_snapshot_is_not_ignored_for_bybit_and_lighter() {
             &[("100.5", "7.0")],
             &[],
         ));
-        write_orderbook_parquet(&shared_parquet_path_on(&src, case, "2026-10-04", 14, "orderbook"), &ob);
+        write_orderbook_parquet(
+            &shared_parquet_path_on(&src, case, "2026-10-04", 14, "orderbook"),
+            &ob,
+        );
         write_orderbook_parquet(
             &shared_parquet_path_on(&src, case, "2026-10-04", 15, "orderbook"),
             &shared_snap_rows(
@@ -3063,13 +3153,23 @@ async fn legacy_reconnect_snapshot_is_not_ignored_for_bybit_and_lighter() {
             ),
         );
 
-        let summary = run_local_shared(&src, &out, case.spec, case.symbol, h0, h0 + 30 * NS_PER_SEC)
-            .await
-            .unwrap();
-        assert_eq!(summary.extra_snapshots_ignored, 0, "{}", case.spec.chd_exchange);
+        let summary =
+            run_local_shared(&src, &out, case.spec, case.symbol, h0, h0 + 30 * NS_PER_SEC)
+                .await
+                .unwrap();
+        assert_eq!(
+            summary.extra_snapshots_ignored, 0,
+            "{}",
+            case.spec.chd_exchange
+        );
         assert_eq!(summary.chain_breaks, 1, "{}", case.spec.chd_exchange);
         assert_eq!(summary.outages, 1, "{}", case.spec.chd_exchange);
-        assert_eq!(summary.total_outage_ns, 4 * NS_PER_SEC, "{}", case.spec.chd_exchange);
+        assert_eq!(
+            summary.total_outage_ns,
+            4 * NS_PER_SEC,
+            "{}",
+            case.spec.chd_exchange
+        );
         assert_eq!(summary.snapshots_written, 3, "{}", case.spec.chd_exchange);
     }
 }
@@ -3185,7 +3285,13 @@ async fn lighter_keeps_liquidations_and_archives_but_hides_zero_price_deleveragi
     write_orderbook_parquet(&shared_parquet_path(&src, case, 20, "orderbook"), &ob);
     write_orderbook_parquet(
         &shared_parquet_path(&src, case, 21, "orderbook"),
-        &shared_snap_rows(case.symbol, h1, 100, &[("100.0", "5.0")], &[("101.0", "5.0")]),
+        &shared_snap_rows(
+            case.symbol,
+            h1,
+            100,
+            &[("100.0", "5.0")],
+            &[("101.0", "5.0")],
+        ),
     );
 
     let tr = vec![
@@ -3246,7 +3352,10 @@ async fn lighter_keeps_liquidations_and_archives_but_hides_zero_price_deleveragi
             _ => None,
         })
         .collect();
-    assert_eq!(trades, vec![(Side::Sell, 100.0, 1.0), (Side::Buy, 100.5, 2.0)]);
+    assert_eq!(
+        trades,
+        vec![(Side::Sell, 100.0, 1.0), (Side::Buy, 100.5, 2.0)]
+    );
 }
 
 fn shared_case(chd_exchange: &str) -> &'static SharedVenueCase {
@@ -3268,7 +3377,12 @@ fn without_levels(mut rows: Vec<SyntheticObRow>) -> Vec<SyntheticObRow> {
 
 /// Venue time and best bid price of every book row, in order. The price is
 /// `None` for an empty book and for updates.
-fn shared_book_rows(out: &Path, case: &SharedVenueCase, from: i64, to: i64) -> Vec<(i64, Option<f64>)> {
+fn shared_book_rows(
+    out: &Path,
+    case: &SharedVenueCase,
+    from: i64,
+    to: i64,
+) -> Vec<(i64, Option<f64>)> {
     HistoricalMarketDataReader::new(Some(out.to_path_buf()))
         .unwrap()
         .load_packets(&InstrumentId::new(case.instrument), from as u64, to as u64)
@@ -3298,7 +3412,16 @@ async fn binance_updates_older_than_the_snapshot_are_skipped() {
     let (src, out) = (tmp.path().join("src"), tmp.path().join("archive"));
     let h0 = hour_ns(2026, 12, 20, 12);
     let case = shared_case("binance_futures");
-    let update = |at, id, prev, size| shared_upd_rows(case, h0 + at * NS_PER_SEC, id, prev, &[("100.0", size)], &[]);
+    let update = |at, id, prev, size| {
+        shared_upd_rows(
+            case,
+            h0 + at * NS_PER_SEC,
+            id,
+            prev,
+            &[("100.0", size)],
+            &[],
+        )
+    };
     let mut ob = shared_snap_rows(case.symbol, h0, 1000, BIDS, ASKS);
     ob.extend(update(1, 980, 970, "1.0"));
     ob.extend(update(2, 990, 980, "2.0"));
@@ -3307,7 +3430,13 @@ async fn binance_updates_older_than_the_snapshot_are_skipped() {
     write_orderbook_parquet(&shared_parquet_path(&src, case, 12, "orderbook"), &ob);
     write_orderbook_parquet(
         &shared_parquet_path(&src, case, 13, "orderbook"),
-        &shared_snap_rows(case.symbol, h0 + NS_PER_HOUR, 1010, &[("100.0", "8.0")], ASKS),
+        &shared_snap_rows(
+            case.symbol,
+            h0 + NS_PER_HOUR,
+            1010,
+            &[("100.0", "8.0")],
+            ASKS,
+        ),
     );
     let summary = run_local_shared(&src, &out, case.spec, case.symbol, h0, h0 + 30 * NS_PER_SEC)
         .await
@@ -3324,8 +3453,22 @@ async fn binance_lower_id_after_a_linked_update_is_a_break() {
     let h0 = hour_ns(2026, 12, 20, 12);
     let case = shared_case("binance_futures");
     let mut ob = shared_snap_rows(case.symbol, h0, 1000, BIDS, ASKS);
-    ob.extend(shared_upd_rows(case, h0 + NS_PER_SEC, 1005, 1000, &[("100.0", "6.0")], &[]));
-    ob.extend(shared_upd_rows(case, h0 + 2 * NS_PER_SEC, 990, 980, &[("100.0", "7.0")], &[]));
+    ob.extend(shared_upd_rows(
+        case,
+        h0 + NS_PER_SEC,
+        1005,
+        1000,
+        &[("100.0", "6.0")],
+        &[],
+    ));
+    ob.extend(shared_upd_rows(
+        case,
+        h0 + 2 * NS_PER_SEC,
+        990,
+        980,
+        &[("100.0", "7.0")],
+        &[],
+    ));
     write_orderbook_parquet(&shared_parquet_path(&src, case, 12, "orderbook"), &ob);
     let summary = run_local_shared(&src, &out, case.spec, case.symbol, h0, h0 + 30 * NS_PER_SEC)
         .await
@@ -3351,7 +3494,10 @@ async fn shared_venue_book_rows_use_the_matching_time() {
             }
             rows
         };
-        let mut ob = matched(shared_snap_rows(case.symbol, snapshot_ns, 100, BIDS, ASKS), snapshot_ns);
+        let mut ob = matched(
+            shared_snap_rows(case.symbol, snapshot_ns, 100, BIDS, ASKS),
+            snapshot_ns,
+        );
         ob.extend(matched(
             shared_upd_rows(case, update_ns, id, 100, &[("100.0", "6.0")], &[]),
             update_ns,
@@ -3390,7 +3536,11 @@ async fn shared_unusable_snapshot_is_an_outage() {
     let h0 = hour_ns(2026, 12, 20, 12);
     let crossed: &[(&str, &str)] = &[("99.0", "5.0")];
     for case in SHARED_CASES {
-        for (label, bids, asks) in [("no_asks", BIDS, &[][..]), ("no_bids", &[][..], ASKS), ("crossed", BIDS, crossed)] {
+        for (label, bids, asks) in [
+            ("no_asks", BIDS, &[][..]),
+            ("no_bids", &[][..], ASKS),
+            ("crossed", BIDS, crossed),
+        ] {
             // As the first message of the range, and over a good book.
             for first in [true, false] {
                 let tmp = TempDir::new(&format!("{label}_{first}_{}", case.spec.chd_exchange));
@@ -3402,7 +3552,13 @@ async fn shared_unusable_snapshot_is_an_outage() {
                     bad_ns += 2 * NS_PER_SEC;
                 }
                 ob.extend(shared_snap_rows(case.symbol, bad_ns, 100, bids, asks));
-                ob.extend(shared_snap_rows(case.symbol, h0 + 5 * NS_PER_SEC, 500, BIDS, ASKS));
+                ob.extend(shared_snap_rows(
+                    case.symbol,
+                    h0 + 5 * NS_PER_SEC,
+                    500,
+                    BIDS,
+                    ASKS,
+                ));
                 write_orderbook_parquet(&shared_parquet_path(&src, case, 12, "orderbook"), &ob);
                 write_orderbook_parquet(
                     &shared_parquet_path(&src, case, 13, "orderbook"),
@@ -3414,12 +3570,20 @@ async fn shared_unusable_snapshot_is_an_outage() {
                     .unwrap();
                 assert_eq!(summary.crossed_books, 1, "{label}");
                 assert_eq!(summary.outages, 1, "{label}");
-                assert_eq!(summary.total_outage_ns, h0 + 5 * NS_PER_SEC - bad_ns, "{label}");
+                assert_eq!(
+                    summary.total_outage_ns,
+                    h0 + 5 * NS_PER_SEC - bad_ns,
+                    "{label}"
+                );
                 let prices: Vec<_> = shared_book_rows(&out, case, h0, end)
                     .into_iter()
                     .map(|(_, price)| price)
                     .collect();
-                let expected: &[_] = if first { &[None, Some(100.0)] } else { &[Some(100.0), None, Some(100.0)] };
+                let expected: &[_] = if first {
+                    &[None, Some(100.0)]
+                } else {
+                    &[Some(100.0), None, Some(100.0)]
+                };
                 assert_eq!(prices, expected, "{label}");
             }
         }
@@ -3435,29 +3599,78 @@ async fn update_without_levels_keeps_the_chain() {
         let (src, out) = (tmp.path().join("src"), tmp.path().join("archive"));
         let step = if case.bybit_mode { 1 } else { 5 };
         let mut ob = shared_snap_rows(case.symbol, h0, 100, BIDS, ASKS);
-        ob.extend(without_levels(shared_upd_rows(case, h0 + NS_PER_SEC, 100 + step, 100, BIDS, &[])));
-        ob.extend(shared_upd_rows(case, h0 + 2 * NS_PER_SEC, 100 + 2 * step, 100 + step, &[("100.0", "6.0")], &[]));
+        ob.extend(without_levels(shared_upd_rows(
+            case,
+            h0 + NS_PER_SEC,
+            100 + step,
+            100,
+            BIDS,
+            &[],
+        )));
+        ob.extend(shared_upd_rows(
+            case,
+            h0 + 2 * NS_PER_SEC,
+            100 + 2 * step,
+            100 + step,
+            &[("100.0", "6.0")],
+            &[],
+        ));
         write_orderbook_parquet(&shared_parquet_path(&src, case, 12, "orderbook"), &ob);
         write_orderbook_parquet(
             &shared_parquet_path(&src, case, 13, "orderbook"),
-            &shared_snap_rows(case.symbol, h0 + NS_PER_HOUR, 100 + 2 * step, &[("100.0", "6.0")], ASKS),
+            &shared_snap_rows(
+                case.symbol,
+                h0 + NS_PER_HOUR,
+                100 + 2 * step,
+                &[("100.0", "6.0")],
+                ASKS,
+            ),
         );
-        let summary = run_local_shared(&src, &out, case.spec, case.symbol, h0, h0 + 30 * NS_PER_SEC)
-            .await
-            .unwrap();
-        assert_eq!((summary.chain_breaks, summary.outages), (0, 0), "{}", case.spec.chd_exchange);
+        let summary =
+            run_local_shared(&src, &out, case.spec, case.symbol, h0, h0 + 30 * NS_PER_SEC)
+                .await
+                .unwrap();
+        assert_eq!(
+            (summary.chain_breaks, summary.outages),
+            (0, 0),
+            "{}",
+            case.spec.chd_exchange
+        );
         assert_eq!(summary.l2_updates_written, 1, "{}", case.spec.chd_exchange);
     }
 
     let tmp = TempDir::new("noop_update_aster");
     let (src, out) = (tmp.path().join("src"), tmp.path().join("archive"));
-    let path = |hour| src.join(format!("aster_futures/2026-12-20/{hour}/TESTUSDT_orderbook.parquet"));
+    let path = |hour| {
+        src.join(format!(
+            "aster_futures/2026-12-20/{hour}/TESTUSDT_orderbook.parquet"
+        ))
+    };
     let mut ob = snap_rows(h0, 100, BIDS, ASKS);
-    ob.extend(without_levels(upd_rows(h0 + NS_PER_SEC, 101, 105, 100, BIDS, &[])));
-    ob.extend(upd_rows(h0 + 2 * NS_PER_SEC, 106, 110, 105, &[("100.0", "6.0")], &[]));
+    ob.extend(without_levels(upd_rows(
+        h0 + NS_PER_SEC,
+        101,
+        105,
+        100,
+        BIDS,
+        &[],
+    )));
+    ob.extend(upd_rows(
+        h0 + 2 * NS_PER_SEC,
+        106,
+        110,
+        105,
+        &[("100.0", "6.0")],
+        &[],
+    ));
     write_orderbook_parquet(&path(12), &ob);
-    write_orderbook_parquet(&path(13), &snap_rows(h0 + NS_PER_HOUR, 110, &[("100.0", "6.0")], ASKS));
-    let summary = run_local(&src, &out, h0, h0 + 30 * NS_PER_SEC).await.unwrap();
+    write_orderbook_parquet(
+        &path(13),
+        &snap_rows(h0 + NS_PER_HOUR, 110, &[("100.0", "6.0")], ASKS),
+    );
+    let summary = run_local(&src, &out, h0, h0 + 30 * NS_PER_SEC)
+        .await
+        .unwrap();
     assert_eq!((summary.chain_breaks, summary.outages), (0, 0));
 }
 
@@ -3468,17 +3681,27 @@ async fn aster_unusable_snapshot_is_an_outage() {
     for (label, bad, crossed_books) in [
         ("noop", without_levels(snap_rows(bad_ns, 100, BIDS, &[])), 0),
         ("no_asks", snap_rows(bad_ns, 100, BIDS, &[]), 1),
-        ("crossed", snap_rows(bad_ns, 100, BIDS, &[("99.0", "5.0")]), 1),
+        (
+            "crossed",
+            snap_rows(bad_ns, 100, BIDS, &[("99.0", "5.0")]),
+            1,
+        ),
     ] {
         let tmp = TempDir::new(&format!("aster_{label}"));
         let (src, out) = (tmp.path().join("src"), tmp.path().join("archive"));
-        let path = |hour| src.join(format!("aster_futures/2026-12-20/{hour}/TESTUSDT_orderbook.parquet"));
+        let path = |hour| {
+            src.join(format!(
+                "aster_futures/2026-12-20/{hour}/TESTUSDT_orderbook.parquet"
+            ))
+        };
         let mut ob = snap_rows(h0, 100, BIDS, ASKS);
         ob.extend(bad);
         ob.extend(snap_rows(h0 + 5 * NS_PER_SEC, 500, BIDS, ASKS));
         write_orderbook_parquet(&path(12), &ob);
         write_orderbook_parquet(&path(13), &snap_rows(h0 + NS_PER_HOUR, 500, BIDS, ASKS));
-        let summary = run_local(&src, &out, h0, h0 + 30 * NS_PER_SEC).await.unwrap();
+        let summary = run_local(&src, &out, h0, h0 + 30 * NS_PER_SEC)
+            .await
+            .unwrap();
         assert_eq!(summary.crossed_books, crossed_books, "{label}");
         assert_eq!(summary.outages, 1, "{label}");
         assert_eq!(summary.total_outage_ns, 3 * NS_PER_SEC, "{label}");
@@ -3496,7 +3719,8 @@ async fn legacy_extra_snapshots_in_a_row_are_ignored() {
     for case in [shared_case("bybit"), shared_case("lighter")] {
         let step = if case.bybit_mode { 1 } else { 5 };
         let snapshot = |at, id| shared_snap_rows(case.symbol, at, id, BIDS, ASKS);
-        let update = |at, prev, size| shared_upd_rows(case, at, prev + step, prev, &[("100.0", size)], &[]);
+        let update =
+            |at, prev, size| shared_upd_rows(case, at, prev + step, prev, &[("100.0", size)], &[]);
         let good = 100 + step;
         let late = h1 - 5 * NS_PER_SEC;
         // Messages after the first update, the next hour's, and the expected
@@ -3504,7 +3728,12 @@ async fn legacy_extra_snapshots_in_a_row_are_ignored() {
         let cases = [
             (
                 "update",
-                [snapshot(late, 999), snapshot(late + 1, 1999), update(late + 2, good, "7.0")].concat(),
+                [
+                    snapshot(late, 999),
+                    snapshot(late + 1, 1999),
+                    update(late + 2, good, "7.0"),
+                ]
+                .concat(),
                 snapshot(h1, good + step),
                 (2, 0, 2),
             ),
@@ -3522,7 +3751,12 @@ async fn legacy_extra_snapshots_in_a_row_are_ignored() {
             ),
             (
                 "reconnect",
-                [snapshot(late, 500), snapshot(late + 1, 999), update(late + 2, 500, "7.0")].concat(),
+                [
+                    snapshot(late, 500),
+                    snapshot(late + 1, 999),
+                    update(late + 2, 500, "7.0"),
+                ]
+                .concat(),
                 snapshot(h1, 500 + step),
                 (1, 1, 2),
             ),
@@ -3537,11 +3771,16 @@ async fn legacy_extra_snapshots_in_a_row_are_ignored() {
             ob.extend(rest);
             write_orderbook_parquet(&path(12), &ob);
             write_orderbook_parquet(&path(13), &next_hour);
-            let last = if label.ends_with("reconnect") { 500 + step } else { good + step };
+            let last = if label.ends_with("reconnect") {
+                500 + step
+            } else {
+                good + step
+            };
             write_orderbook_parquet(&path(14), &snapshot(h1 + NS_PER_HOUR, last));
-            let summary = run_local_shared(&src, &out, case.spec, case.symbol, h0, h1 + 30 * NS_PER_SEC)
-                .await
-                .unwrap();
+            let summary =
+                run_local_shared(&src, &out, case.spec, case.symbol, h0, h1 + 30 * NS_PER_SEC)
+                    .await
+                    .unwrap();
             assert_eq!(summary.extra_snapshots_ignored, extra, "{label}");
             assert_eq!(summary.chain_breaks, breaks, "{label}");
             assert_eq!(summary.outages, breaks, "{label}");
@@ -3559,21 +3798,34 @@ async fn legacy_hour_of_only_extra_snapshots_keeps_the_book() {
     for case in [shared_case("bybit"), shared_case("lighter")] {
         let step = if case.bybit_mode { 1 } else { 5 };
         let snapshot = |at, id| shared_snap_rows(case.symbol, at, id, BIDS, ASKS);
-        let update = |at, prev, size| shared_upd_rows(case, at, prev + step, prev, &[("100.0", size)], &[]);
+        let update =
+            |at, prev, size| shared_upd_rows(case, at, prev + step, prev, &[("100.0", size)], &[]);
         let good = 100 + step;
         for (label, third_hour, extra) in [
-            ("same_book", [snapshot(h2, good), update(h2 + 1, good, "7.0")].concat(), 2),
-            ("extra", [snapshot(h2, 2999), update(h2 + 1, good, "7.0")].concat(), 3),
+            (
+                "same_book",
+                [snapshot(h2, good), update(h2 + 1, good, "7.0")].concat(),
+                2,
+            ),
+            (
+                "extra",
+                [snapshot(h2, 2999), update(h2 + 1, good, "7.0")].concat(),
+                3,
+            ),
         ] {
             // The range ends in the third hour, then right before the second.
             for (end, extra, updates) in [(h2 + 30 * NS_PER_SEC, extra, 2), (h1, 0, 1)] {
                 let label = format!("{} {label} {updates}", case.spec.chd_exchange);
                 let tmp = TempDir::new(&label.replace(' ', "_"));
                 let (src, out) = (tmp.path().join("src"), tmp.path().join("archive"));
-                let path = |hour| shared_parquet_path_on(&src, case, "2026-10-04", hour, "orderbook");
+                let path =
+                    |hour| shared_parquet_path_on(&src, case, "2026-10-04", hour, "orderbook");
                 let first = [snapshot(h0, 100), update(h1 - 10 * NS_PER_SEC, 100, "6.0")].concat();
                 write_orderbook_parquet(&path(12), &first);
-                write_orderbook_parquet(&path(13), &[snapshot(h1, 999), snapshot(h1 + 1, 1999)].concat());
+                write_orderbook_parquet(
+                    &path(13),
+                    &[snapshot(h1, 999), snapshot(h1 + 1, 1999)].concat(),
+                );
                 write_orderbook_parquet(&path(14), &third_hour);
                 write_orderbook_parquet(&path(15), &snapshot(h2 + NS_PER_HOUR, good + step));
                 let summary = run_local_shared(&src, &out, case.spec, case.symbol, h0, end)
@@ -3637,12 +3889,19 @@ async fn late_trades_do_not_hold_back_newer_ones() {
     for case in SHARED_CASES {
         let tmp = TempDir::new(&format!("late_trades_{}", case.spec.chd_exchange));
         let (src, out) = (tmp.path().join("src"), tmp.path().join("archive"));
-        for (hour, at, rows) in [(12, h0, &first[..]), (13, h1, &second[..]), (14, h1 + NS_PER_HOUR, &[][..])] {
+        for (hour, at, rows) in [
+            (12, h0, &first[..]),
+            (13, h1, &second[..]),
+            (14, h1 + NS_PER_HOUR, &[][..]),
+        ] {
             write_orderbook_parquet(
                 &shared_parquet_path(&src, case, hour, "orderbook"),
                 &shared_snap_rows(case.symbol, at, 100, BIDS, ASKS),
             );
-            write_trades_parquet(&shared_parquet_path(&src, case, hour, "trades"), &trades(case.symbol, rows));
+            write_trades_parquet(
+                &shared_parquet_path(&src, case, hour, "trades"),
+                &trades(case.symbol, rows),
+            );
         }
         let split = tmp.path().join("split");
         for (out, start, end) in [(&out, h0, end), (&split, h0, h1), (&split, h1, end)] {
@@ -3651,14 +3910,27 @@ async fn late_trades_do_not_hold_back_newer_ones() {
                 .unwrap();
         }
         for out in [out, split] {
-            assert_eq!(received(out, case.instrument), expected, "{}", case.spec.chd_exchange);
+            assert_eq!(
+                received(out, case.instrument),
+                expected,
+                "{}",
+                case.spec.chd_exchange
+            );
         }
     }
 
     let tmp = TempDir::new("late_trades_aster");
     let (src, out) = (tmp.path().join("src"), tmp.path().join("archive"));
-    for (hour, at, rows) in [(12, h0, &first[..]), (13, h1, &second[..]), (14, h1 + NS_PER_HOUR, &[][..])] {
-        let path = |kind| src.join(format!("aster_futures/2026-12-20/{hour}/TESTUSDT_{kind}.parquet"));
+    for (hour, at, rows) in [
+        (12, h0, &first[..]),
+        (13, h1, &second[..]),
+        (14, h1 + NS_PER_HOUR, &[][..]),
+    ] {
+        let path = |kind| {
+            src.join(format!(
+                "aster_futures/2026-12-20/{hour}/TESTUSDT_{kind}.parquet"
+            ))
+        };
         write_orderbook_parquet(&path("orderbook"), &snap_rows(at, 100, BIDS, ASKS));
         write_trades_parquet(&path("trades"), &trades("TESTUSDT", rows));
     }
@@ -3686,7 +3958,10 @@ async fn lighter_updates_without_previous_ids_are_refused() {
         row.prev_final_update_id = None;
     }
     ob.extend(update);
-    write_orderbook_parquet(&shared_parquet_path_on(&src, case, "2026-09-10", 12, "orderbook"), &ob);
+    write_orderbook_parquet(
+        &shared_parquet_path_on(&src, case, "2026-09-10", 12, "orderbook"),
+        &ob,
+    );
     let error = run_local_shared(&src, &out, case.spec, case.symbol, h0, h0 + 30 * NS_PER_SEC)
         .await
         .unwrap_err();

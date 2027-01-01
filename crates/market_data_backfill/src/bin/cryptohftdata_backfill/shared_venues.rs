@@ -7,7 +7,8 @@
 
 use crate::backfill::{
     BackfillConfig, DATA_GAPS_DOC_URL, MarketBackfillSummary, NS_PER_HOUR, NS_PER_MINUTE,
-    late_trades_from_hour_before, ms_to_ns, next_utc_minute_after, open_hour_orderbook, peek_hour_orderbook, utc_hours_covering,
+    late_trades_from_hour_before, ms_to_ns, next_utc_minute_after, open_hour_orderbook,
+    peek_hour_orderbook, utc_hours_covering,
 };
 use crate::client::CryptoHftDataClient;
 use crate::parquet_reader::{
