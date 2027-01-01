@@ -706,7 +706,9 @@ Each instrument in `instr_stats` has:
   `num_book_cross_fills` and `book_cross_volume` are the part that came from
   [the book crossing an order](../concepts/simulator-fill-model/level-venues.md#turning-book-cross-fills-off)
   before any trade reached it. Where the book leads its trades, they are an
-  upper bound on the fills no trade explains.
+  upper bound on the fills no trade explains. `passive_fills_by_evidence` splits
+  the passive fills by
+  [what filled them](../concepts/simulator-fill-model/level-venues.md#what-filled-each-order).
 - **Requests:** `num_submit_attempts`, `num_submit_successes` and
   `num_submit_rejects`, and the same three for cancels. A modify counts as one
   submit attempt and one cancel attempt.

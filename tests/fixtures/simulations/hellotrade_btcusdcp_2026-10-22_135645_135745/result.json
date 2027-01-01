@@ -35,6 +35,20 @@
       "num_submit_rejects": 0,
       "num_submit_successes": 109,
       "pass_volume": 0.0012300000000000002,
+      "passive_fills_by_evidence": {
+        "book_cross": {
+          "num_fills": 0,
+          "volume": 0.0
+        },
+        "traded_at_price": {
+          "num_fills": 0,
+          "volume": 0.0
+        },
+        "traded_through": {
+          "num_fills": 6,
+          "volume": 0.0012300000000000002
+        }
+      },
       "volume": 0.0012300000000000002
     }
   },

@@ -14,6 +14,7 @@ use monte_post_trade::{
     ActionRecord, BboRecord, FillRecord, PostTradeRecord, PostTradeResponseRecord, PostTradeSink,
     SignalRecord, SimulationCsvWriter,
 };
+use monte_simulator::FillEvidence;
 use monte_strategy::StrategyEngine;
 use std::{
     collections::BTreeMap,
@@ -107,6 +108,10 @@ impl SimulationPostTradeSink {
 
     pub(crate) fn record_fill_category(&mut self, fill: &FillRecord, category: FillCategory) {
         self.summary.record_fill_category(fill, category);
+    }
+
+    pub(crate) fn record_fill_evidence(&mut self, fill: &FillRecord, evidence: FillEvidence) {
+        self.summary.record_fill_evidence(fill, evidence);
     }
 
     pub(crate) fn flush(&mut self) -> io::Result<()> {

@@ -2,6 +2,7 @@ use monte_core::{InstrumentId, Side, SignalId, TimeInForce, Timestamp};
 use monte_engine::MarketDataEngine;
 use monte_execution::{FillLiquidity, OrderEvent};
 use monte_signals::SignalSnapshot;
+use monte_simulator::FillEvidence;
 use monte_strategy::{StrategyEngine, StrategyEngineOrderEventCycle};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -86,17 +87,26 @@ struct MarkoutHorizon {
     fills: MarkoutTotals,
     /// `fills` split by category, indexed by `FillCategory`.
     by_category: [MarkoutTotals; FillCategory::ALL.len()],
+    /// The passive fills of a simulated level venue split by what filled them,
+    /// indexed by `FillEvidence`.
+    passive_by_evidence: [MarkoutTotals; FillEvidence::ALL.len()],
 }
 
 impl MarkoutHorizon {
     fn count(&mut self, fill: &MarkoutFill, mark: f64) {
         self.fills.add(fill, mark);
         self.by_category[fill.category as usize].add(fill, mark);
+        if let Some(evidence) = fill.evidence {
+            self.passive_by_evidence[evidence as usize].add(fill, mark);
+        }
     }
 
     fn give_up(&mut self, fill: &MarkoutFill) {
         self.fills.num_unmarked += 1;
         self.by_category[fill.category as usize].num_unmarked += 1;
+        if let Some(evidence) = fill.evidence {
+            self.passive_by_evidence[evidence as usize].num_unmarked += 1;
+        }
     }
 }
 
@@ -222,6 +232,8 @@ struct MarkoutFill {
     /// As the venue reported it; negative for a rebate.
     fee_quote: f64,
     category: FillCategory,
+    /// Only for a passive fill on a simulated level venue.
+    evidence: Option<FillEvidence>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -249,9 +261,13 @@ pub(crate) struct MarkoutHorizonSummary {
     /// Every category, except `Unknown` when it has no fills. Their counts and
     /// sums add up to the fields above.
     pub(crate) by_category: BTreeMap<FillCategory, MarkoutCategorySummary>,
+    /// The passive fills by [`FillEvidence::id`]. Only on a level venue.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) passive_by_evidence: Option<BTreeMap<&'static str, MarkoutCategorySummary>>,
 }
 
-/// The fills of a [`MarkoutHorizonSummary`] in one category.
+/// The fills of a [`MarkoutHorizonSummary`] in one category, or with one kind
+/// of evidence.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub(crate) struct MarkoutCategorySummary {
     pub(crate) num_fills: u64,
@@ -291,7 +307,7 @@ impl FillMarkouts {
         engine: &StrategyEngine,
         now_ns: Timestamp,
     ) {
-        self.record_cycle_with_marks(cycle, engine, &engine.market_data, now_ns);
+        self.record_cycle_with_marks(cycle, engine, &engine.market_data, now_ns, None);
     }
 
     pub(crate) fn record_cycle_with_marks(
@@ -300,6 +316,7 @@ impl FillMarkouts {
         engine: &StrategyEngine,
         marks: &impl PnlMarks,
         now_ns: Timestamp,
+        evidence: Option<FillEvidence>,
     ) {
         let Some(OrderEvent::Filled {
             internal_order_id,
@@ -324,6 +341,7 @@ impl FillMarkouts {
                 price: *price,
                 fee_quote: *fee_quote,
                 category,
+                evidence,
             };
             self.record(order.instrument.clone(), fill, mark);
         }
@@ -346,6 +364,7 @@ impl FillMarkouts {
             price,
             fee_quote,
             category: FillCategory::PassiveNotCanceling,
+            evidence: None,
         };
         self.record(instrument, fill, mark_at_fill);
     }
@@ -566,6 +585,13 @@ impl FillMarkouts {
                             })
                             .map(|(category, fills)| (category, fills.category_summary()))
                             .collect(),
+                        passive_by_evidence: Some(
+                            FillEvidence::ALL
+                                .into_iter()
+                                .zip(&horizon.passive_by_evidence)
+                                .map(|(evidence, fills)| (evidence.id(), fills.category_summary()))
+                                .collect(),
+                        ),
                     }
                 })
                 .collect();
@@ -917,6 +943,7 @@ mod tests {
                 price,
                 fee_quote,
                 category,
+                evidence: None,
             };
             markouts.record("A".into(), fill, Some(2.0));
         }
@@ -985,6 +1012,7 @@ mod tests {
                 price: 2.5,
                 fee_quote: 0.2,
                 category,
+                evidence: None,
             };
             markouts.record("A".into(), fill, Some(2.0));
         }

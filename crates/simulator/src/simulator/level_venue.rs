@@ -4,7 +4,7 @@
 use super::level_queue::Matching;
 use super::pendle_amm::CurveChange;
 use super::pendle_lob::{PendleLobKind, PendleLobState};
-use super::{LevelKey, LevelQueuePosition, OrderBookExchangeSimulator, QueueModel};
+use super::{FillEvidence, LevelKey, LevelQueuePosition, OrderBookExchangeSimulator, QueueModel};
 use crate::orders::SimulatedOrder;
 use crate::util::{QTY_EPSILON, limit_price_crosses_resting, opposite_side};
 use monte_core::{InternalOrderId, Side, Timestamp};
@@ -326,13 +326,13 @@ impl OrderBookExchangeSimulator {
                     else {
                         break;
                     };
-                    let filled = self.fill_order(
+                    let filled = self.fill_simulated_order(
                         timestamp,
                         &local_order_id,
                         fill_price,
                         available.min(remaining),
                         FillLiquidity::Passive,
-                        true,
+                        Some(FillEvidence::BookCross),
                     );
                     if filled <= QTY_EPSILON {
                         break;
@@ -416,6 +416,7 @@ impl OrderBookExchangeSimulator {
                 fill_price,
                 remaining,
                 FillLiquidity::Passive,
+                Some(FillEvidence::TradedThrough),
             );
         }
         quantity - remaining
@@ -564,6 +565,7 @@ impl OrderBookExchangeSimulator {
                     paid,
                     available.max(0.0),
                     FillLiquidity::Passive,
+                    Some(FillEvidence::TradedAtPrice),
                 );
             }
             if cutoff.is_none() {

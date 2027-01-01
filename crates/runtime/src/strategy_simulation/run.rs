@@ -120,6 +120,7 @@ fn run_single_simulation(
     let timelines = simulator_timelines(spec);
     let mut simulator = simulator_from_spec(spec, case, &engine)?;
     simulator.set_log_retention(false);
+    simulator.retain_fill_evidence();
     let mut post_trade_sink =
         SimulationPostTradeSink::create(&case.output, &engine, OriginalIds::new())
             .with_context(|| "failed to open simulation post-trade CSV logs")?;
@@ -437,6 +438,7 @@ fn run_multi_simulation(
             .then(|| FillMarkouts::for_engine(&engine));
         let mut simulator = simulator_from_spec(spec, case, &engine)?;
         simulator.set_log_retention(false);
+        simulator.retain_fill_evidence();
         let mut post_trade_sink = SimulationPostTradeSink::create(
             &case.output,
             &engine,
@@ -729,6 +731,9 @@ fn summarize_case(
     add_gas_to_summary(&mut summary, gas, runner.venue.gas(), &ending_mark_prices)?;
     for (instrument, stats) in &mut summary.instr_stats {
         let fills = runner.venue.book_cross_fills(instrument);
+        if fills.is_none() {
+            stats.passive_fills_by_evidence = None;
+        }
         stats.num_book_cross_fills = fills.map(|fills| fills.count);
         stats.book_cross_volume = fills.map(|fills| fills.quantity);
     }
@@ -798,10 +803,15 @@ fn attach_markouts(summary: &mut SimulationSummary, markouts: Option<&FillMarkou
     let Some(markouts) = markouts else {
         return;
     };
-    let by_instrument = markouts.per_instrument_summaries();
+    let mut by_instrument = markouts.per_instrument_summaries();
     for (instrument, stats) in &mut summary.instr_stats {
-        if let Some(horizons) = by_instrument.get(instrument) {
-            stats.markouts = Some(horizons.clone());
+        if let Some(mut horizons) = by_instrument.remove(instrument) {
+            if stats.passive_fills_by_evidence.is_none() {
+                for horizon in &mut horizons {
+                    horizon.passive_by_evidence = None;
+                }
+            }
+            stats.markouts = Some(horizons);
             stats.pnl_mark_signal = markouts.mark_signals().get(instrument).cloned();
         }
     }

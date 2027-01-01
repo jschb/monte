@@ -89,6 +89,32 @@ pub struct BookCrossFills {
     pub quantity: f64,
 }
 
+/// What in the recording filled a resting order of ours on a level venue.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum FillEvidence {
+    /// A trade printed at a worse price than ours, so the taker would have met
+    /// our order first.
+    TradedThrough,
+    /// A trade printed at our price and reached us, which depends on the
+    /// estimate of the quantity ahead of us.
+    TradedAtPrice,
+    /// The book showed the other side at or through our price before any trade
+    /// reached us. See [`BookCrossFills`].
+    BookCross,
+}
+
+impl FillEvidence {
+    pub const ALL: [Self; 3] = [Self::TradedThrough, Self::TradedAtPrice, Self::BookCross];
+
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::TradedThrough => "traded_through",
+            Self::TradedAtPrice => "traded_at_price",
+            Self::BookCross => "book_cross",
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 struct QueuedOrderEvent {
     event: OrderEvent,
@@ -246,6 +272,9 @@ pub struct OrderBookExchangeSimulator {
     submitted_order_count: usize,
     fill_count: usize,
     book_cross_fills: BookCrossFills,
+    /// Why each passive fill happened, by fill ID, until the caller takes it.
+    /// `None` unless asked for with `retain_fill_evidence`.
+    fill_evidence: Option<BTreeMap<String, FillEvidence>>,
     order_log: Vec<SimulatedOrderLogRecord>,
     fill_log: Vec<SimulatedFillLogRecord>,
     /// Samples our orders for Pendle's maker rewards, when asked to.
@@ -328,6 +357,7 @@ impl OrderBookExchangeSimulator {
             submitted_order_count: 0,
             fill_count: 0,
             book_cross_fills: BookCrossFills::default(),
+            fill_evidence: None,
             order_log: Vec::new(),
             fill_log: Vec::new(),
             reward_meter: None,
@@ -382,6 +412,20 @@ impl OrderBookExchangeSimulator {
             self.order_log.clear();
             self.fill_log.clear();
         }
+    }
+
+    /// Keep the evidence of each passive fill until [`Self::take_fill_evidence`]
+    /// takes it. Only level venues have any.
+    pub fn retain_fill_evidence(&mut self) {
+        if matches!(self.queue_model, QueueModel::Levels(_)) {
+            self.fill_evidence = Some(BTreeMap::new());
+        }
+    }
+
+    /// Why a passive fill happened. `None` for an aggressive one, on a venue
+    /// without price levels, or without `retain_fill_evidence`.
+    pub fn take_fill_evidence(&mut self, fill_id: &str) -> Option<FillEvidence> {
+        self.fill_evidence.as_mut()?.remove(fill_id)
     }
 
     pub fn submitted_order_count(&self) -> usize {
@@ -1478,6 +1522,7 @@ impl OrderBookExchangeSimulator {
                 key.price(),
                 remaining,
                 FillLiquidity::Passive,
+                Some(FillEvidence::TradedThrough),
             );
         }
         remaining
@@ -1620,6 +1665,7 @@ impl OrderBookExchangeSimulator {
                 price,
                 remaining_trade_size,
                 FillLiquidity::Passive,
+                Some(FillEvidence::TradedAtPrice),
             );
             remaining_trade_size -= fill_quantity;
         }
@@ -1660,6 +1706,7 @@ impl OrderBookExchangeSimulator {
                         price,
                         remaining_trade_size.min(remaining_simulated_size),
                         FillLiquidity::Passive,
+                        Some(FillEvidence::TradedAtPrice),
                     );
                     remaining_trade_size -= fill_quantity;
                     remaining_simulated_size -= fill_quantity;
@@ -1685,20 +1732,7 @@ impl OrderBookExchangeSimulator {
         price: f64,
         quantity: f64,
         liquidity: FillLiquidity,
-    ) -> f64 {
-        self.fill_order(timestamp, local_order_id, price, quantity, liquidity, false)
-    }
-
-    /// `book_cross` marks a fill from a book message rather than a trade, to
-    /// count it apart.
-    fn fill_order(
-        &mut self,
-        timestamp: Timestamp,
-        local_order_id: &InternalOrderId,
-        price: f64,
-        quantity: f64,
-        liquidity: FillLiquidity,
-        book_cross: bool,
+        evidence: Option<FillEvidence>,
     ) -> f64 {
         if quantity <= QTY_EPSILON {
             return 0.0;
@@ -1762,6 +1796,12 @@ impl OrderBookExchangeSimulator {
         let price = self.settled_price(liquidity, side, price, fill_quantity);
         let fee_quote = self.fill_fee_quote(liquidity, side, price, fill_quantity, timestamp);
         self.fill_count += 1;
+        if let Some(evidence) = evidence
+            && let Some(kept) = &mut self.fill_evidence
+        {
+            kept.insert(fill_id.clone(), evidence);
+        }
+        let book_cross = evidence == Some(FillEvidence::BookCross);
         if book_cross {
             self.book_cross_fills.count += 1;
             self.book_cross_fills.quantity += fill_quantity;
@@ -2119,6 +2159,7 @@ impl OrderBookExchangeSimulator {
                 resting_price,
                 fill_quantity,
                 FillLiquidity::Aggressive,
+                None,
             );
         }
     }

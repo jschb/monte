@@ -227,6 +227,42 @@ prints for it, since the venue had no order of ours to trade with.
   two makers. Their orders can rest crossed until a taker comes, and only its
   print fills one.
 
+### What filled each order
+
+A backtest is only as good as its fills, and some are better supported by the
+recording than others. On a level venue, `instr_stats.<instrument>` splits passive
+fills by what filled them, in `passive_fills_by_evidence`:
+
+| Evidence | What the recording shows | What the fill assumes |
+| --- | --- | --- |
+| `traded_through` | A trade at a worse price than ours | The taker would have met our better price first |
+| `traded_at_price` | A trade at our price | The [queue estimate](#queue-estimate) of what was ahead of us |
+| `book_cross` | The other side at or through our price, before any trade reached us | The order there would have traded with ours, not been refused as post-only |
+
+Each has its `num_fills` and `volume`, in base units. Together they are the
+passive fills of [`fills_by_category`](../../core-workflow/build-a-strategy.md#fill-categories);
+aggressive fills are not in them. `book_cross` is the same as
+`num_book_cross_fills` and `book_cross_volume`. On venues whose
+[book can lead its trades](#books-that-lead-their-trades), a trade may still print
+just after one, so `book_cross` is an upper bound.
+
+With `include_markouts`, each horizon has `passive_by_evidence`, with the same
+numbers as `by_category`. A large gap between `book_cross` and the other two means
+the result depends on an assumption the recording cannot check:
+
+```python
+stats = result.summary["instr_stats"]["LIGHTER.DOGEUSDCP"]
+row = stats["markouts"][1]  # 1 second
+for evidence, fills in row["passive_by_evidence"].items():
+    print(evidence, fills["num_fills"], fills.get("net_markout_bps"))
+```
+
+**Do not subtract one kind from `pnl`.** Every fill changes the position, and so
+the quotes and fills after it. To see a run without book cross fills, run it again
+with [`fill_on_book_cross=False`](#turning-book-cross-fills-off).
+
+Order-by-order venues, AMMs and PENDLELOB do not have these fields.
+
 ### Turning book cross fills off
 
 These fills assume that the order on the other side would have traded with
@@ -240,6 +276,10 @@ the assumption:
   [book can lead its trades](#books-that-lead-their-trades), the trade behind
   the move may print moments later, so they are an upper bound on the fills no
   trade explains.
+- `passive_fills_by_evidence` beside them splits all passive fills by
+  [what filled them](#what-filled-each-order), and with
+  [markouts](../../core-workflow/build-a-strategy.md#fill-markouts-in-simulations)
+  on, shows what each kind was worth.
 - `fill_on_book_cross=False` turns the fills off. Orders then wait for a trade:
 
 ```python

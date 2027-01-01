@@ -307,6 +307,9 @@ class SimulationMarkoutsTest(unittest.TestCase):
         )
         self.assertEqual(set(markouts[0]["by_category"]), set(expected))
         self.assertEqual(set(stats["fills_by_category"]), set(expected))
+        # KURU2 names its orders, so nothing is estimated from levels.
+        self.assertNotIn("passive_fills_by_evidence", stats)
+        self.assertNotIn("passive_by_evidence", markouts[0])
         for category, (count, volume, notional) in expected.items():
             fills = stats["fills_by_category"][category]
             self.assertEqual(fills["num_fills"], count, category)

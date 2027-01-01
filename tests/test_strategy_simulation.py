@@ -213,9 +213,27 @@ class StrategySimulationTests(unittest.TestCase):
         )
         for stats in instr_stats.values():
             # Both on a level venue, neither elsewhere.
-            book_cross_fields = {"num_book_cross_fills", "book_cross_volume"}
-            self.assertIn(book_cross_fields & set(stats), (set(), book_cross_fields))
-            self.assertEqual(set(stats) - book_cross_fields, expected_stat_fields)
+            level_fields = {
+                "num_book_cross_fills",
+                "book_cross_volume",
+                "passive_fills_by_evidence",
+            }
+            self.assertIn(level_fields & set(stats), (set(), level_fields))
+            self.assertEqual(set(stats) - level_fields, expected_stat_fields)
+            if evidence := stats.get("passive_fills_by_evidence"):
+                self.assertEqual(
+                    set(evidence), {"traded_through", "traded_at_price", "book_cross"}
+                )
+                self.assertAlmostEqual(
+                    sum(fills["volume"] for fills in evidence.values()), stats["pass_volume"]
+                )
+                self.assertEqual(
+                    evidence["book_cross"],
+                    {
+                        "num_fills": stats["num_book_cross_fills"],
+                        "volume": stats["book_cross_volume"],
+                    },
+                )
             self.assertGreaterEqual(
                 stats["num_submit_attempts"],
                 stats["num_submit_successes"] + stats["num_submit_rejects"],
@@ -444,6 +462,7 @@ class StrategySimulationTests(unittest.TestCase):
                 instruments=[traded],
                 tick_sizes=window["tick_sizes"],
                 config_json=Path(tmp, "simulation.json"),
+                include_markouts=True,
             )
             strategies = batch.run(self.REPO_ROOT, cargo=cargo).summary["strategies"]
             alone = replace(
@@ -459,6 +478,27 @@ class StrategySimulationTests(unittest.TestCase):
         self.assertGreater(traded_only["num_fills"], 0)
         self.assertEqual(traded_only["num_book_cross_fills"], 0)
         self.assertEqual(traded_only["book_cross_volume"], 0)
+        for stats in (crossed, traded_only):
+            fills = stats["passive_fills_by_evidence"]
+            self.assertEqual(fills["book_cross"]["num_fills"], stats["num_book_cross_fills"])
+            self.assertGreater(fills["traded_through"]["num_fills"], 0)
+            self.assertGreater(fills["traded_at_price"]["num_fills"], 0)
+            for row in stats["markouts"]:
+                evidence = row["passive_by_evidence"]
+                for name, split in evidence.items():
+                    self.assertEqual(
+                        split["num_fills"] + split["num_unmarked"], fills[name]["num_fills"]
+                    )
+                passive = [
+                    row["by_category"][category]
+                    for category in ("passive_not_canceling", "passive_canceling")
+                ]
+                for name in ("num_fills", "notional_quote", "markout_quote", "fee_quote"):
+                    self.assertAlmostEqual(
+                        sum(split[name] for split in evidence.values()),
+                        sum(split[name] for split in passive),
+                        places=6,
+                    )
 
     def test_level_queue_models_change_when_a_quote_fills(self) -> None:
         """The more cancels a model takes from ahead of our quotes, the sooner

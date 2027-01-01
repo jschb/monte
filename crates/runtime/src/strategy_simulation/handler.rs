@@ -14,7 +14,7 @@ use monte_engine::{ClockTick, EventLoopHandler, MarketDataEngine, MarketDataPack
 use monte_execution::{ExecutionVenue, OrderEvent, OrderRequest};
 use monte_post_trade::ActionTriggerType;
 use monte_signals::{SignalNotification, SignalSnapshot};
-use monte_simulator::{MultiInstrumentOrderBookExchangeSimulator, SimulatorTimeline};
+use monte_simulator::{FillEvidence, MultiInstrumentOrderBookExchangeSimulator, SimulatorTimeline};
 use monte_strategy::{
     ReplayTrigger, SharedFeeds, StrategyEngineCycle, StrategyEngineOrderEventCycle,
     StrategyMetrics, StrategyRunner, TradedBookPrices, ValuationBatch,
@@ -23,6 +23,20 @@ use std::collections::{BTreeMap, BTreeSet};
 
 type SimulationRunner =
     StrategyRunner<MultiInstrumentOrderBookExchangeSimulator, SimulationPostTradeSink>;
+
+/// Counts a cycle's fill in the summary by its evidence, if it has any, and
+/// returns the evidence for the markouts.
+fn take_fill_evidence(
+    runner: &mut SimulationRunner,
+    cycle: &StrategyEngineOrderEventCycle,
+) -> Option<FillEvidence> {
+    let fill = cycle.fill_record.as_ref()?;
+    let evidence = runner
+        .venue
+        .take_fill_evidence(&fill.instrument, &fill.fill_id)?;
+    runner.post_trade_sink.record_fill_evidence(fill, evidence);
+    Some(evidence)
+}
 
 fn update_last_marks(
     last: &mut Option<BTreeMap<InstrumentId, f64>>,
@@ -212,6 +226,7 @@ impl SimulationReplayHandler {
                 .post_trade_sink
                 .record_fill_category(fill, category);
         }
+        let evidence = take_fill_evidence(&mut self.runner, cycle);
         self.runner.post_trade_sink.write_response_for_event(
             cycle.response_order_event.as_ref(),
             cycle.fill_record.as_ref(),
@@ -233,6 +248,7 @@ impl SimulationReplayHandler {
                 &self.runner.engine,
                 &self.runner.engine.market_data,
                 *timestamp,
+                evidence,
             );
         }
         record_latest_metrics_and_state(
@@ -725,6 +741,7 @@ impl SimulationStrategyCase {
                 .post_trade_sink
                 .record_fill_category(fill, category);
         }
+        let evidence = take_fill_evidence(&mut self.runner, cycle);
         self.runner.post_trade_sink.write_response_for_event(
             cycle.response_order_event.as_ref(),
             cycle.fill_record.as_ref(),
@@ -741,7 +758,13 @@ impl SimulationStrategyCase {
             && let Some(OrderEvent::Filled { timestamp, .. }) = &cycle.applied_order_event
         {
             markouts.mark_before(*timestamp, fair_values);
-            markouts.record_cycle_with_marks(cycle, &self.runner.engine, fair_values, *timestamp);
+            markouts.record_cycle_with_marks(
+                cycle,
+                &self.runner.engine,
+                fair_values,
+                *timestamp,
+                evidence,
+            );
         }
         record_latest_metrics_and_state(
             event_timestamp,

@@ -361,6 +361,24 @@ impl MultiInstrumentOrderBookExchangeSimulator {
             .and_then(OrderBookExchangeSimulator::book_cross_fills)
     }
 
+    /// See [`OrderBookExchangeSimulator::retain_fill_evidence`].
+    pub fn retain_fill_evidence(&mut self) {
+        for simulator in self.simulators.values_mut() {
+            simulator.retain_fill_evidence();
+        }
+    }
+
+    /// `instrument`'s [`OrderBookExchangeSimulator::take_fill_evidence`].
+    pub fn take_fill_evidence(
+        &mut self,
+        instrument: &InstrumentId,
+        fill_id: &str,
+    ) -> Option<crate::FillEvidence> {
+        self.simulators
+            .get_mut(instrument)?
+            .take_fill_evidence(fill_id)
+    }
+
     /// Check only emitted events. Scheduled actions become visible when
     /// the replay advances their simulator. No cutoff means a full poll.
     pub fn has_pollable_events(&self, until: Option<Timestamp>) -> bool {

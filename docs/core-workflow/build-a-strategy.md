@@ -362,6 +362,11 @@ When the liquidity is known, it and the order type decide the category:
 For what each category's fills were worth, turn on
 [markouts](#fill-markouts-in-simulations).
 
+On venues that send price levels, `passive_fills_by_evidence` also splits the
+passive fills by
+[what in the recording filled them](../concepts/simulator-fill-model/level-venues.md#what-filled-each-order):
+a trade through our price, a trade at our price, or only the book crossing it.
+
 ### Fill markouts in simulations
 
 Fill markouts are off by default so existing configs and run times stay
@@ -409,6 +414,10 @@ row = stats["markouts"][3]  # 4 seconds
 for category, fills in row["by_category"].items():
     print(category, fills["num_fills"], fills.get("net_markout_bps"))
 ```
+
+On venues that send price levels, each entry also has `passive_by_evidence`: the
+same numbers for the passive fills, split by
+[what filled them](../concepts/simulator-fill-model/level-venues.md#what-filled-each-order).
 
 - **Compare categories at 1 second or later.** At `0` seconds a passive fill has
   usually just earned part of the spread and an aggressive one has just paid it,

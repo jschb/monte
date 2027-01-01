@@ -4250,6 +4250,81 @@ fn without_book_cross_fills_an_order_waits_for_a_trade() {
     }
 }
 
+/// Each passive fill keeps what filled it until it is taken, once. Our two bids
+/// rest at 100 and 99, behind 5 each.
+#[test]
+fn level_fills_keep_their_evidence_until_it_is_taken() {
+    use FillEvidence::{BookCross, TradedAtPrice, TradedThrough};
+    let simulator = |instrument: &str, retain| {
+        let mut simulator =
+            OrderBookExchangeSimulator::new(instrument, explicit_latencies(0, 0, 0));
+        if retain {
+            simulator.retain_fill_evidence();
+        }
+        let bids = [(Side::Buy, 100.0, 5.0), (Side::Buy, 99.0, 5.0)];
+        let ask = (Side::Sell, 101.0, 1.0);
+        level_changes(&mut simulator, MS, &[bids[0], bids[1], ask]);
+        for (id, price) in [("near", 100.0), ("far", 99.0)] {
+            simulator
+                .submit_order(2 * MS, GenericOrder::new(id, Side::Buy, price, 2.0))
+                .unwrap();
+        }
+        simulator.advance_to(2 * MS);
+        simulator.poll_events();
+        simulator
+    };
+    let evidence = |simulator: &mut OrderBookExchangeSimulator| {
+        let events = simulator.poll_events();
+        let fills = events.iter().filter_map(|event| match event {
+            OrderEvent::Filled {
+                internal_order_id,
+                fill_id,
+                quantity,
+                ..
+            } => Some((internal_order_id.to_string(), fill_id.clone(), *quantity)),
+            _ => None,
+        });
+        fills
+            .map(|(order, fill_id, quantity)| {
+                let evidence = simulator.take_fill_evidence(&fill_id);
+                assert_eq!(simulator.take_fill_evidence(&fill_id), None);
+                (order, quantity, evidence)
+            })
+            .collect::<Vec<_>>()
+    };
+    let near = |quantity, evidence| ("near".to_owned(), quantity, evidence);
+    let far = |quantity, evidence| ("far".to_owned(), quantity, evidence);
+
+    // One print at 99 trades through the near bid, then reaches the far one.
+    let mut traded = simulator(BYBIT, true);
+    level_trade(&mut traded, 3 * MS, Side::Sell, 99.0, 8.0);
+    assert_eq!(
+        evidence(&mut traded),
+        [
+            near(2.0, Some(TradedThrough)),
+            far(1.0, Some(TradedAtPrice))
+        ]
+    );
+
+    // The queue at 100 trades first, then the ask comes to rest on our bid.
+    let mut crossed = simulator(BYBIT, true);
+    level_trade(&mut crossed, 3 * MS, Side::Sell, 100.0, 6.0);
+    assert_eq!(evidence(&mut crossed), [near(1.0, Some(TradedAtPrice))]);
+    level_changes(&mut crossed, 4 * MS, &[(Side::Sell, 99.5, 3.0)]);
+    assert_eq!(evidence(&mut crossed), [near(1.0, Some(BookCross))]);
+
+    // An order that takes has none.
+    let take = GenericOrder::new("take", Side::Buy, 99.5, 1.0);
+    crossed.submit_order(5 * MS, take).unwrap();
+    crossed.advance_to(5 * MS);
+    assert_eq!(evidence(&mut crossed), [("take".to_owned(), 1.0, None)]);
+
+    // Nothing is kept unless asked for.
+    let mut plain = simulator(BYBIT, false);
+    level_trade(&mut plain, 3 * MS, Side::Sell, 99.0, 1.0);
+    assert_eq!(evidence(&mut plain), [near(1.0, None)]);
+}
+
 /// A book cross fill still on its way to the strategy is not counted yet, as
 /// in `fill_count`. Venues that keep no price levels report none.
 #[test]

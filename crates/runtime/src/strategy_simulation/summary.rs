@@ -3,6 +3,7 @@ use monte_core::{InstrumentId, SignalId, Timestamp};
 use monte_execution::FillLiquidity;
 use monte_post_trade::{ActionRecord, FillRecord};
 use monte_signals::SignalSnapshot;
+use monte_simulator::FillEvidence;
 use monte_strategy::{StrategyEngine, StrategyMetrics, StrategyRuntime};
 use serde::Serialize;
 use std::collections::BTreeMap;
@@ -99,6 +100,10 @@ pub(crate) struct InstrumentStats {
     /// `num_fills` and `volume` split by category: every category, except
     /// `Unknown` when it has no fills.
     pub(crate) fills_by_category: BTreeMap<FillCategory, CategoryFills>,
+    /// The passive fills split by what in the recording filled them, by
+    /// [`FillEvidence::id`]. Only on a level venue.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) passive_fills_by_evidence: Option<BTreeMap<&'static str, CategoryFills>>,
     pub(crate) num_submit_attempts: usize,
     pub(crate) num_submit_rejects: usize,
     pub(crate) num_submit_successes: usize,
@@ -131,6 +136,7 @@ pub(crate) struct InstrumentStatsBuilder {
     pass_volume: f64,
     aggr_volume: f64,
     fills_by_category: BTreeMap<FillCategory, CategoryFills>,
+    passive_fills_by_evidence: BTreeMap<&'static str, CategoryFills>,
     num_submit_attempts: usize,
     num_submit_rejects: usize,
     num_submit_successes: usize,
@@ -153,6 +159,9 @@ impl InstrumentStatsBuilder {
                 .filter(|category| category.always_listed())
                 .map(|category| (category, CategoryFills::default()))
                 .collect(),
+            passive_fills_by_evidence: FillEvidence::ALL
+                .map(|evidence| (evidence.id(), CategoryFills::default()))
+                .into(),
             num_submit_attempts: 0,
             num_submit_rejects: 0,
             num_submit_successes: 0,
@@ -225,6 +234,19 @@ impl SimulationSummaryBuilder {
         fills.volume += record.quantity;
     }
 
+    pub(crate) fn record_fill_evidence(&mut self, record: &FillRecord, evidence: FillEvidence) {
+        let builder = self
+            .stats
+            .entry(record.instrument.clone())
+            .or_insert_with(|| InstrumentStatsBuilder::new(0.0));
+        let fills = builder
+            .passive_fills_by_evidence
+            .entry(evidence.id())
+            .or_default();
+        fills.num_fills += 1;
+        fills.volume += record.quantity;
+    }
+
     pub(crate) fn record_response(
         &mut self,
         response: &SimulationResponseRecord,
@@ -290,6 +312,7 @@ fn finish_summary(
                 pass_volume: builder.pass_volume,
                 aggr_volume: builder.aggr_volume,
                 fills_by_category: builder.fills_by_category,
+                passive_fills_by_evidence: Some(builder.passive_fills_by_evidence),
                 num_submit_attempts: builder.num_submit_attempts,
                 num_submit_rejects: builder.num_submit_rejects,
                 num_submit_successes: builder.num_submit_successes,
