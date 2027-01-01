@@ -2196,6 +2196,40 @@ fn bid_behind_five(instrument: &str) -> OrderBookExchangeSimulator {
     simulator
 }
 
+/// A trade through our bid that the book had already shown leaves us first in
+/// line. The next trade at our price fills us whether it or its book change
+/// comes first.
+#[test]
+fn a_shown_trade_through_keeps_later_trades_at_our_price() {
+    for book_first in [false, true] {
+        let mut simulator = bid_behind_five("LIGHTER.BTCUSDCP");
+        // Our level empties, then 3 joins behind us.
+        level_changes(
+            &mut simulator,
+            3 * MS,
+            &[(Side::Buy, 100.0, 0.0), (Side::Buy, 99.0, 9.0)],
+        );
+        level_changes(&mut simulator, 30 * MS, &[(Side::Buy, 100.0, 3.0)]);
+        // The book shows 1 leave 99 before the trade that took it.
+        level_changes(&mut simulator, 60 * MS, &[(Side::Buy, 99.0, 8.0)]);
+        level_trade(&mut simulator, 61 * MS, Side::Sell, 99.0, 1.0);
+        assert_eq!(
+            filled_quantities(&simulator.poll_events()),
+            vec![("bid".to_owned(), 1.0)]
+        );
+
+        if book_first {
+            level_changes(&mut simulator, 90 * MS, &[(Side::Buy, 100.0, 2.0)]);
+        }
+        level_trade(&mut simulator, 91 * MS, Side::Sell, 100.0, 1.0);
+        assert_eq!(
+            filled_quantities(&simulator.poll_events()),
+            vec![("bid".to_owned(), 1.0)],
+            "book first: {book_first}"
+        );
+    }
+}
+
 #[test]
 fn level_deltas_count_each_trade_once_in_either_arrival_order() {
     for instrument in [

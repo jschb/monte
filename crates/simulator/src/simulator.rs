@@ -1214,7 +1214,7 @@ impl OrderBookExchangeSimulator {
             if let Some(order) = self.live_orders.get_mut(&id)
                 && let Some(position) = order.level_queue.as_mut()
             {
-                position.clear_through(None, None);
+                position.clear_through(None, None, false);
             }
         }
         self.fill_trade_through_orders(trade.timestamp, resting_side, trade.price, trade.size);

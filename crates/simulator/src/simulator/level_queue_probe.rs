@@ -44,7 +44,7 @@ impl LevelQueueEstimate {
 
     /// Clear the queue when a trade prints through this price level.
     pub fn clear_through(&mut self) {
-        self.position.clear_through(None, None);
+        self.position.clear_through(None, None, false);
     }
 
     /// Current estimated real quantity ahead of the order.

@@ -391,7 +391,7 @@ impl OrderBookExchangeSimulator {
                 if cutoff.is_none_or(|limit| order.sequence < limit)
                     && let Some(position) = order.level_queue.as_mut()
                 {
-                    position.clear_through(batch, first_excluded);
+                    position.clear_through(batch, first_excluded, cutoff.is_some());
                 }
             }
         }
@@ -541,7 +541,7 @@ impl OrderBookExchangeSimulator {
                     && print.slice != order.pendle_rest.map(|rest| rest.price)
                     && *limit_price != print.price
                 {
-                    position.clear_through(batch, cutoff);
+                    position.clear_through(batch, cutoff, cutoff.is_some());
                 }
                 let reached = position.on_trade(part, matched);
                 // Queue depth counts only real orders. If earlier fills of

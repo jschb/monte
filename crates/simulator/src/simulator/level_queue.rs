@@ -421,8 +421,15 @@ impl LevelQueuePosition {
     }
 
     /// The order's level was traded through, so the taker took everything
-    /// real on it on the way to the price it printed at.
-    pub(super) fn clear_through(&mut self, batch: Option<Timestamp>, cutoff: Option<u64>) {
+    /// real on it on the way to the price it printed at. Where the book had
+    /// already `shown` that trade, what it still shows here is behind us, and
+    /// has to stay on record for the trades that take it later.
+    pub(super) fn clear_through(
+        &mut self,
+        batch: Option<Timestamp>,
+        cutoff: Option<u64>,
+        shown: bool,
+    ) {
         if let Self::InView {
             ahead,
             drops,
@@ -433,7 +440,7 @@ impl LevelQueuePosition {
             *ahead = 0.;
             if let Some(at) = batch {
                 drops.clear_through(at, cutoff);
-            } else {
+            } else if !shown {
                 *level_quantity = 0.;
                 *joins_behind = JoinsBehind::default();
             }
