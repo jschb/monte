@@ -147,10 +147,7 @@ impl Actor for Quoter {
         }
         // Whether a negative edge crosses the Quoter's own quotes can change
         // from one tick to the next, so evaluate every one.
-        let baseline = self
-            .params
-            .baseline_edge_bps
-            .filter(|&edge| edge >= 0.0)?;
+        let baseline = self.params.baseline_edge_bps.filter(|&edge| edge >= 0.0)?;
         let grid = self.level_spacing.unwrap_or(tick);
         if !(grid > 0.0 && grid.is_finite()) {
             return None;
@@ -518,14 +515,7 @@ impl Quoter {
                 && improves_quote(side, resting.price, desired_price))
             || resting.remaining_quantity > desired_quantity
         {
-            self.reprice_side(
-                ctx,
-                side,
-                resting,
-                desired_price,
-                desired_quantity,
-                intents,
-            );
+            self.reprice_side(ctx, side, resting, desired_price, desired_quantity, intents);
         }
     }
 
